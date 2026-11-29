@@ -159,7 +159,8 @@ class Keys(ServerCase):
         report = {"seconds": 300, "requests": 700, "failed": 1, "refused": 0,
                   "lists": [[20, 3, 1700, 1900, 60, 1], [100, 30, 9000, 12000, 2950, 2]],
                   "match": [270, 60, 80], "calls": [60, 950, 1400], "paused": 0, "rested": 0,
-                  "idle": 4, "expired": 0, "fast": 1, "flight": 3, "most": 4}
+                  "idle": 4, "expired": 0, "fast": 1, "flight": 3, "most": 4, "nomem": [2, 1],
+                  "memory": [45, 2310, 812], "client": [95, 118, 21340, 2310], "pc": [88, 16300, 18900, 512]}
         sent = dict(report, name="Somebody#123", calls=[60, 950, "x"], extra={"a": 1})      # only numbers we know stay
         headers["X-Collector-Pace"] = json.dumps(sent)
         self.assertEqual(self.client.get("/v1/policy", headers=headers).status_code, 200)
@@ -170,7 +171,9 @@ class Keys(ServerCase):
         for junk in ("x" * 900, "{", "[1, 2]", '"text"', json.dumps({"requests": "many"}), json.dumps({"requests": -1}),
                      json.dumps({"requests": 1.5}), json.dumps({"requests": True}), "[" * 500,
                      json.dumps({"lists": [[100, 30, 9000, 12000, 2950]]}), json.dumps({"lists": [[1, 2, 3, 4, 5, "6"]]}),
-                     json.dumps({"lists": [[1] * 6] * 9}), json.dumps({"lists": {"100": 1}})):
+                     json.dumps({"lists": [[1] * 6] * 9}), json.dumps({"lists": {"100": 1}}),
+                     json.dumps({"memory": [45, 2310]}), json.dumps({"pc": [88, "C:\\Users", 18900, 512]}),
+                     json.dumps({"client": {"name": 1}}), json.dumps({"nomem": [1, -1]})):
             headers["X-Collector-Pace"] = junk
             self.assertEqual(self.client.get("/v1/policy", headers=headers).status_code, 200, junk[:20])
         self.assertEqual(self.count("contributor_pace"), 1)
@@ -183,6 +186,10 @@ class Keys(ServerCase):
         self.assertIn("300 s: 700 requests (1 failed, 0 refused), 3 at once (most 4)", shown)
         self.assertIn("matches 270 x 60 ms (slow 80)", shown)
         self.assertIn("lists of 100: 30 x 9000 ms (slow 12000), 0.092 s a match listed, 2 more from the saved copy", shown)
+        self.assertIn("private MB: collector 45, LeagueClient 2310, its windows 812; LeagueClient up 95 min, and since "
+                      "this collector connected to it 118 lists (21340 matches listed) and 2310 matches; PC: 88% of "
+                      "16300 MB RAM in use, at least 512 MB left of the 18900 MB all programs may take; "
+                      "NO MEMORY for the program list: 2 times for the log, 1 to find the client", shown)
         self.assertIn("No pace numbers received from bob.", self.admin("pace", "bob"))
         self.now += (ingest.KEEP_PACE_DAYS + 1) * 86400                    # old ones go when a new one arrives
         headers["Authorization"] = "Bearer " + self.key
@@ -2646,6 +2653,7 @@ class EndToEnd(WithServer):
                 contextlib.redirect_stdout(io.StringIO()):
             made.run()
         self.assertEqual(told[-1][:2], ("error", "error.runtimeerror.step"))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM contributor_pace").fetchone()[0], 1)  # its last numbers
         self.assertIn("发生意外错误", str(raised.exception))
         sent = len(told)
         self.assertFalse(made.closing(2))               # the window closed afterwards: the error stays what we see
@@ -3385,9 +3393,9 @@ class SeveralAtOnce(SlowAnswers):
         for report in reports:
             self.assertEqual(sorted(report), sorted(["seconds", "requests", "failed", "refused", "lists", "match",
                                                      "calls", "paused", "rested", "idle", "expired", "fast", "flight",
-                                                     "most"]))
+                                                     "most", "nomem"]))
             for name, value in report.items():
-                numbers = [value] if name not in ("lists", "match", "calls") else value
+                numbers = [value] if name not in ("lists", "match", "calls", "nomem") else value
                 for number in [n for row in numbers for n in row] if name == "lists" else numbers:
                     self.assertIs(type(number), int, name)
             self.assertTrue(295 <= report["seconds"] <= 310)
@@ -3401,6 +3409,47 @@ class SeveralAtOnce(SlowAnswers):
             self.assertTrue(1 <= report["most"] <= report["flight"] <= collector.FAST_MAX_FLIGHT, report)
         self.assertEqual(reports[0]["lists"][-1][5], 1)                   # my own list: saved by the first look at it
         self.assertGreater(reports[1]["flight"], 1)
+
+    def test_it_tells_arenasweats_about_memory(self):
+        # Why: these reports are to settle what uses up the memory on volunteers' PCs: wrong or missing, they mislead.
+        started = self.real_start + self.clock.now() - 3600
+        table = {pid: collector.Running(pid, name, started, 0, megabytes << 20, 0) for pid, name, megabytes in (
+            (os.getpid(), "collector.exe", 45), (4141, "LeagueClient.exe", 2310), (4242, "LeagueClientUx.exe", 300),
+            (4243, "LeagueClientUxRender.exe", 512))}
+        left = iter([4 << 30, 512 << 20])
+        for name, value in (("process_table", lambda: table),
+                            ("pc_memory", lambda: (88, 16300 << 20, 18900 << 20, next(left, 1 << 30)))):
+            self.addCleanup(setattr, collector, name, getattr(collector, name))
+            setattr(collector, name, value)
+        made = self.run_collector(minutes=11, server=self.server())
+        first, second = [json.loads(row[0]) for row in self.db.execute("SELECT report FROM contributor_pace ORDER BY at")]
+        self.assertEqual((first["memory"], first["nomem"]), ([45, 2310, 812], [0, 0]))
+        self.assertEqual(first["pc"], [88, 16300, 18900, 512])                  # the least left since the last report
+        self.assertEqual(second["pc"], [88, 16300, 18900, 1024])
+        self.assertIn(first["client"][0], (64, 65))        # as it was at the last look, up to 5 seconds before
+        self.assertIn(second["client"][0], (69, 70))
+        for name in range(1, 4):                                                 # counted since it connected
+            self.assertTrue(0 < first["client"][name] < second["client"][name], (first, second))
+        self.assertLessEqual(second["client"][3], made.stats["matches"])
+        self.assertLessEqual(len(json.dumps(second, separators=(",", ":"))), ingest.MAX_PACE_BYTES)
+
+    def test_the_longest_report_fits(self):
+        # Why: the endpoint drops a report over its limit whole, without a word, and its numbers would be lost.
+        made = self.collector(server=self.server())
+        made.pace_lists = {1000 - number: [[99.999] * 999, 99999, 9999] for number in range(8)}
+        made.pace_times = {"match": [99.999] * 9999, "call": [99.999] * 9999}
+        made.pace.update({name: 99999 for name in ("requests", "failed", "refused", "paused", "rested", "idle",
+                                                   "expired", "most")})
+        made.pace_at -= 99999
+        made.watch.memory, made.watch.client_minutes = [99999] * 3, 99999
+        made.client_gave.update(lists=99999, listed=9999999, matches=999999)
+        made.watch.pc = (100, 999999 << 20, 999999 << 20, 0)
+        made.watch.least_left = 999999 << 20
+        self.addCleanup(collector.tables_without_memory.clear)
+        collector.tables_without_memory.update(log=9999, search=9999)
+        text = json.dumps(made.pace_report(), separators=(",", ":"))
+        self.assertLess(len(text), ingest.MAX_PACE_BYTES)
+        self.assertEqual(ingest.clean_pace(text), json.loads(text))
 
     def test_real_requests_overlap_in_fast_mode_only(self):
         # The other tests here use pretend time; this one proves the real threads keep the same two promises.

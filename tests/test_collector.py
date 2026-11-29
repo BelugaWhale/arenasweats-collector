@@ -44,7 +44,7 @@ class CollectorCase(unittest.TestCase):
         # collector would report and act on. As off Windows (None), unless a test says otherwise.
         for name, value in (("process_table", lambda: {}), ("running_programs", lambda: []),
                             ("installer_dirs", lambda: []), ("installed_dirs", lambda: []),
-                            ("is_elevated", lambda: None)):
+                            ("pc_memory", lambda: None), ("is_elevated", lambda: None)):
             original = getattr(collector, name)
             setattr(collector, name, value)
             self.addCleanup(setattr, collector, name, original)
@@ -692,6 +692,29 @@ class ProgramList(unittest.TestCase):
         self.assertIsNone(collector.next_table_size(1 << 20, 0xFFFFFFF0))
         self.assertIsNone(collector.next_table_size(collector.TABLE_MAX_BYTES, 100))
 
+    def test_no_memory_for_the_list_is_logged_and_counted_and_the_list_left_out(self):
+        # Why: MemoryError here ended collection on three PCs (26-29 Nov 2026); unlogged, the cause would stay unseen.
+        answers = [MemoryError(), MemoryError(), {1: "a program"}, MemoryError()]
+        with unittest.mock.patch.object(collector, "process_table", side_effect=answers), \
+                unittest.mock.patch.object(collector, "tables_without_memory", collections.Counter()), \
+                unittest.mock.patch.dict(collector.noted, clear=True), \
+                self.assertLogs(collector.log, "INFO") as logs:
+            self.assertEqual([collector.try_process_table(purpose) for purpose in ("log", "log", "log", "search")],
+                             [{}, {}, {1: "a program"}, {}])
+            self.assertEqual(collector.tables_without_memory, {"log": 2, "search": 1})     # told apart
+        self.assertEqual([line.split("program list for the ")[1] for line in logs.output],         # each change once
+                         ["log: no memory left to read it; going on without it", "log: read",
+                          "search: no memory left to read it; going on without it"])
+
+    @unittest.skipUnless(os.name == "nt", "asks Windows")
+    def test_windows_says_how_much_memory_the_pc_has(self):
+        # Why: these numbers decide whether the PC or the collector runs out of memory, so a slip in reading them
+        # would point at the wrong cause.
+        used, ram, limit, left = collector.pc_memory()
+        self.assertTrue(0 < used <= 100, used)
+        self.assertGreater(ram, 1 << 30)
+        self.assertTrue(ram // 2 < limit and 0 < left < limit, (ram, limit, left))
+
 
 class ClientPrograms(CollectorCase):
     """The Tencent client: its lockfile is empty, so the port and password come from
@@ -792,6 +815,28 @@ class ClientPrograms(CollectorCase):
         self.assertIn("memory 300 MB, private 350 MB, 900 handles; LeagueClientUx pid 4242 up 1h", lines[-1])
         self.assertIn("2 LeagueClientUxRender programs, memory 250 MB", lines[-1])
         self.assertIn("requests to the client", lines[-1])
+
+    def test_no_memory_for_the_program_list_does_not_end_collection(self):
+        # Why: one failed read of a list kept only for the log and for finding the client ended the whole run.
+        with unittest.mock.patch.object(collector, "process_table", side_effect=MemoryError), \
+                unittest.mock.patch.object(collector, "tables_without_memory", collections.Counter()):
+            made = self.run_collector()
+            self.assertGreater(collector.tables_without_memory["log"], 100)
+            self.assertGreater(collector.tables_without_memory["search"], 0)
+        self.assertEqual(self.stored_ids(made), self.fake.arena_ids())      # the client was found and all was collected
+
+    def test_memory_is_measured_and_logged(self):
+        # Why: whether the client, this program or the PC runs out of memory is what these numbers are to settle.
+        self.programs[os.getpid()] = collector.Running(os.getpid(), "collector.exe", self.wall(), 60 << 20, 45 << 20, 300)
+        left = iter([4 << 30, 1 << 30])                 # what the PC has left: least at the second look
+        pc = lambda: (80, 16 << 30, 20 << 30, next(left, 2 << 30))
+        with unittest.mock.patch.object(collector, "pc_memory", pc):
+            made, output = self.run_logged(minutes=5)
+        self.assertEqual((made.watch.memory, made.watch.client_minutes), ([45, 350, 600], 64))
+        self.assertEqual(made.watch.least_left, 1 << 30)
+        lines = [line for line in output if "League client: LeagueClient pid" in line]
+        self.assertIn("PC memory: 80% of 16384 MB RAM in use, 4096 MB left of the 20480 MB all programs together may "
+                      "take. Collector (private 45 MB): ", lines[0])
 
     def test_the_moment_the_client_closes_is_logged_with_what_the_collector_was_doing(self):
         self.clock.at(self.clock.now() + 120, self.close_client)

@@ -43,7 +43,10 @@ Windows may warn that the program is from an unknown publisher. Choose "More inf
   more than four at once, or less than 0.2 seconds between them.
 - **Your account stays private.** It never reads or sends your password or login. It sends
   Arena match results, your player ID, which is already in your match records, and a
-  little about the collector itself: what it is doing and how fast.
+  little about how the collector is running: what it is doing and how fast, how much memory
+  your PC has, how much of it the collector, the League client and the whole PC use, and how
+  long the client has been running. All it says about how it is running is numbers and
+  short fixed codes.
 - **Nothing to install.** No background service. Close the window and it stops. Delete its
   folder and it's gone. It runs as administrator only if you say yes when it asks (see
   below).

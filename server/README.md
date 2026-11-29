@@ -528,6 +528,28 @@ Trust covers what a match says, not its size or shape:
   client's saved copy), how long requests to ArenaSweats took, the seconds it was paused, at the normal
   pace after the client pushed back in fast mode, or had nothing to read, and how many requests fast mode
   has on their way at once. Nothing but numbers. They are kept for 14 days; `ingest.py pace` shows them.
+- **What uses up the memory.** A collector after 0.3.11 on Windows adds memory numbers to that report (whole MB),
+  because ten runs on three installs ended with MemoryError on 26-29 Nov 2026 (`error.memoryerror.process_table`)
+  and the cause was not proven:
+  - `memory`: private memory of the collector, of LeagueClient and of its window programs;
+  - `client`: the minutes LeagueClient has run and, since the collector connected to that client, the match lists it
+    fetched afresh, the matches they listed and the matches it gave in full. The minutes tell whether two runs of a
+    collector used the same client: the second run counts from 0 again, the client does not;
+  - `pc`: RAM in use (%), RAM, Windows' commit limit (the most all programs together may take: RAM and page file;
+    when something limits the collector to less, such as security software, that limit instead) and the least that
+    was left of it at a look (every 5 seconds) since the last report;
+  - `nomem`: how often there was no memory to read the list of running programs, for the log (every 5 seconds while
+    it runs) and to find the client (only while it is not connected to one). From this version on that no longer ends
+    the run, so `memoryerror.process_table` is not reported any more: look for `nomem` instead. This limits the
+    damage and is not a fix: whatever used the memory up is still there, and if the PC is out of memory, going on can
+    use up more and make the League client or other programs fail too.
+
+  A collector that stops on an unexpected error sends these numbers once more, as they are then. How to read them,
+  over a client's life: if the memory of LeagueClient (or its window programs) grows with the matches listed while
+  `pc` left falls to nothing, the client uses the memory up and the collector is a bystander. If the collector's own
+  grows, it is the collector. If only what is left falls, it is another program. If much is left while `nomem`
+  counts, it is none of these: something else stops the collector from getting memory. If the limit itself is far
+  below the PC's RAM, something limits the collector.
 
 ## Endpoints
 

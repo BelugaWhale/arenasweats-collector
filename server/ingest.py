@@ -55,7 +55,7 @@ GAMES_PER_DAY = 440000           # per key; fast mode's floor (0.2 s between req
                                  # 0.4 s: ~100k a day in fast mode, ~30k normally)
 SIGNUPS_PER_ADDRESS = 10         # new installs one internet address can sign up a day (many homes in China share one)
 SIGNUPS_PER_DAY = 500            # new installs signed up a day in all (close with: policy --signups off)
-MAX_PACE_BYTES = 800             # a collector's few numbers about its own pace (see note_pace)
+MAX_PACE_BYTES = 1000            # a collector's few numbers about its own pace and memory (see note_pace)
 KEEP_PACE_DAYS = 14              # ... are kept this long
 ME_DAYS = 30                     # /v1/me: an install's matches a day for this many days
 ME_CACHE_SECONDS = 300           # ... and its server's numbers, worked out again this often (per worker)
@@ -740,7 +740,13 @@ def check_key():
 
 
 PACE_COUNTS = ("seconds", "requests", "failed", "refused", "paused", "rested", "idle", "expired", "fast", "flight", "most")
-PACE_TIMES = ("match", "calls")  # each: [how many, the middle answer time, a slow one], in ms
+PACE_GROUPS = {"match": 3, "calls": 3,    # each: [how many, the middle answer time, a slow one], in ms
+               # From collectors after 0.3.11, on Windows (whole MB; see collector.py, pace_report):
+               "memory": 3,      # private memory of [the collector, LeagueClient, its window programs]
+               "client": 4,      # [minutes LeagueClient has run; since the collector connected to it: match lists it
+                                 # fetched afresh, the matches they listed, the matches it gave in full]
+               "pc": 4,          # [RAM in use in %, RAM, the most all programs together may take, the least left of that]
+               "nomem": 2}       # times there was no memory to read the list of programs: [for the log, to find the client]
 PACE_LISTS = 8                   # "lists": at most this many rows, one for each size of match list asked for: [the size,
                                  # how many answers, their middle time and a slow one in ms, the matches they listed in
                                  # all, how many more answers came from the client's saved copy]
@@ -758,10 +764,10 @@ def clean_pace(text):
     if not isinstance(sent, dict):
         return None
     report = {name: sent[name] for name in PACE_COUNTS if is_int(sent.get(name), 0, 10 ** 9)}
-    for name in PACE_TIMES:
-        times = sent.get(name)
-        if isinstance(times, list) and len(times) == 3 and all(is_int(number, 0, 10 ** 9) for number in times):
-            report[name] = times
+    for name, length in PACE_GROUPS.items():
+        numbers = sent.get(name)
+        if isinstance(numbers, list) and len(numbers) == length and all(is_int(number, 0, 10 ** 9) for number in numbers):
+            report[name] = numbers
     lists = sent.get("lists")
     if (isinstance(lists, list) and len(lists) <= PACE_LISTS and all(
             isinstance(row, list) and len(row) == 6 and all(is_int(number, 0, 10 ** 9) for number in row) for row in lists)):
@@ -2230,6 +2236,19 @@ def cmd_pace(db, args):
                   count("seconds"), count("requests"), count("failed"), count("refused"), count("flight"), count("most"),
                   lists, times("match"), times("calls"),
                   count("paused"), count("rested"), count("idle"), count("expired")))
+        memory = []
+        if "memory" in report:
+            memory.append("private MB: collector %d, LeagueClient %d, its windows %d" % tuple(report["memory"]))
+        if "client" in report:
+            memory.append("LeagueClient up %d min, and since this collector connected to it %d lists (%d matches listed) "
+                          "and %d matches" % tuple(report["client"]))
+        if "pc" in report:
+            memory.append("PC: %d%% of %d MB RAM in use, at least %d MB left of the %d MB all programs may take" % (
+                report["pc"][0], report["pc"][1], report["pc"][3], report["pc"][2]))
+        if any(report.get("nomem", [])):
+            memory.append("NO MEMORY for the program list: %d times for the log, %d to find the client" % tuple(report["nomem"]))
+        if memory:
+            print("    " + "; ".join(memory))
     if not rows:
         print("No pace numbers received%s." % (" from %s" % args.name if args.name else ""))
 
