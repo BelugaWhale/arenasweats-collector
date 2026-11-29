@@ -1927,8 +1927,9 @@ class Collector:
         self.lcu = lcu
         self.set_state("collecting")
         if puuid != self.me:
+            if self.me is not None:
+                self.leave_account()
             self.me, self.checked_me = puuid, False
-            self.close()        # another account: it keeps its own file, and the last one's is left as it is
             self.store = Store(os.path.join(self.data_dir, "collector-%s.db" % puuid[:8]))
             self.store.add_players([puuid], seen=0)
             self.store.retry_refused()       # offer matches the server refused before once more
@@ -1940,6 +1941,19 @@ class Collector:
         self.say(both("Collecting only while you are not playing, one request every %.1f seconds, matches since %s."
                       % (self.delay, time.strftime("%Y-%m-%d", time.gmtime(self.season_start / 1000))),
                       "只在你不玩游戏时采集。"))
+
+    def leave_account(self):
+        """Another account is logged in now, and it may be on another server (every account on a Tencent server has
+        its own player id). What is ready goes to ArenaSweats as the last account's server's. Nothing else of that
+        server's is kept: its client cannot read it, and reports sent under the new server's name would be wrong.
+        The new account's server is learned again (see work_round). The last account's file stays as it is."""
+        self.hand_in()
+        self.close()
+        log.info("another account is logged in: leaving server %s (%d match-list reports not sent)",
+                 self.platform, len(self.reports))
+        self.platform, self.introduced = None, False
+        self.reports.clear()
+        self.todo.clear()       # (hand_in may have taken in work handed out for the last server)
 
     def step(self):
         try:

@@ -2542,6 +2542,34 @@ class WithServer(CollectorCase):
 
 
 class EndToEnd(WithServer):
+    def test_an_account_on_another_server_gets_that_servers_work(self):
+        # Why: after a volunteer switched to an account on another server, the collector went on asking its client
+        # for the old server's players, and every read failed for 6.5 hours (NJ100 to HN1, 28 Nov 2026).
+        other = FakeClient(seed=8, platform="HN1", clock=self.clock)
+        self.addCleanup(other.close)
+        asked, original = [], ingest.app.view_functions["work"]
+
+        def work():                     # what each request for work said: (server, start, the reports' players)
+            sent = json.loads(gzip.decompress(ingest.request.get_data(cache=True)))
+            asked.append((sent["platform"], sent.get("start"), {report["puuid"] for report in sent["reports"]}))
+            return original()
+        ingest.app.view_functions["work"] = work
+        self.addCleanup(ingest.app.view_functions.__setitem__, "work", original)
+
+        def switch():                   # the client closes, and opens again with the other account logged in
+            self.fake.close()
+            other.write_lockfile(self.league_dir)
+        self.clock.at(self.clock.now() + 600, switch)
+        self.run_collector(minutes=90, server=self.server())
+        held = lambda platform: {row[0] for row in self.db.execute("SELECT game_id FROM games WHERE platform = ?", (platform,))}
+        self.assertGreater(len(held("OC1")), 5)
+        self.assertEqual(held("HN1"), other.arena_ids())
+        self.assertEqual([start for platform, start, _ in asked if platform == "HN1" and start], [other.me])
+        for platform, _, players in asked:       # and no report counts for the other server
+            self.assertLessEqual(players, set(other.players if platform == "HN1" else self.fake.players))
+        read = {path.split("/")[5] for _, path, _ in history(other.requests) if "/products/" in path}
+        self.assertLessEqual(read, set(other.players))
+
     def test_a_paused_collector_still_checks_in(self):
         states = []
         original = ingest.note_seen
