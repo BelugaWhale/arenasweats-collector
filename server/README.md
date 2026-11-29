@@ -527,7 +527,9 @@ Trust covers what a match says, not its size or shape:
   one of its requests (`X-Collector-Pace`): how many requests it made to the League client, how many
   failed or were answered 429, how long the client took to answer (matches, and match lists by the
   number of matches asked for, with how many matches they listed and how many answers came from the
-  client's saved copy), how long requests to ArenaSweats took, the seconds it was paused, at the normal
+  client's saved copy), how long requests to ArenaSweats took, the seconds it was paused (up to
+  0.3.11 without those when League was closed or not answering, so take a report of much more than 300
+  seconds as mostly that), at the normal
   pace after the client pushed back in fast mode, or had nothing to read, and how many requests fast mode
   has on their way at once. Nothing but numbers. They are kept for 14 days; `ingest.py pace` shows them.
 - **What uses up the memory.** A collector after 0.3.11 on Windows adds memory numbers to that report (whole MB),

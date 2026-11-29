@@ -1744,7 +1744,9 @@ def error_code(error):
 # The collector
 # ---------------------------------------------------------------------------
 class Collector:
-    def __init__(self, opts, data_dir, server=None, sleep=time.sleep, now=time.monotonic, wall=time.time):
+    # The pace is kept with perf_counter: on Windows, Python 3.12's monotonic moves in steps of 15.6 ms, so a gap of
+    # 0.2 s kept with it could really be 0.1875 s.
+    def __init__(self, opts, data_dir, server=None, sleep=time.sleep, now=time.perf_counter, wall=time.time):
         self.opts, self.data_dir, self.server = opts, data_dir, server
         self._sleep, self.now, self.wall = sleep, now, wall     # replaceable so tests need not wait
         self.test_run = server is None
@@ -1866,6 +1868,16 @@ class Collector:
             parts.append("last message: %s" % self.last_said)
         return "; ".join(parts)
 
+    @contextlib.contextmanager
+    def not_collecting(self):
+        """Around a wait that may last a while: pace_report counts it as paused, also when the client closes in it."""
+        began = self.now()
+        try:
+            yield
+        finally:
+            if self.now() - began >= 1:
+                self.pace["paused"] += self.now() - began
+
     # -- main loop -----------------------------------------------------------
     def run(self):
         if self.server and not self.server.key:
@@ -1906,7 +1918,8 @@ class Collector:
         """Connect to the client when it is not connected, and do one round of work."""
         try:
             if self.lcu is None:
-                self.connect()
+                with self.not_collecting():
+                    self.connect()
             self.step()
         except ClientGone as error:
             log.warning("client gone: %s. Collector: %s", error, self.doing())
@@ -1914,7 +1927,8 @@ class Collector:
             self.watch.look(self.doing)     # which of the client's programs are still running
             self.say(both("The League client closed. Waiting for it to open again.",
                           "英雄联盟客户端已关闭，等待它重新打开。"))
-            self.sleep(10)
+            with self.not_collecting():
+                self.sleep(10)
 
     def start_over(self, code):
         """After an unexpected error (its error_code): tell ArenaSweats, wait, and start over in this same program from
@@ -1933,7 +1947,8 @@ class Collector:
                       "发生意外错误，详细信息在 data 文件夹里的 collector.log 中。%d 分钟后重新开始（第 %d 次，最多 %d 次）。"
                       % (wait // 60, self.retries, len(RETRY_WAITS))))
         self.tell("retrying", code)
-        self.sleep(wait)
+        with self.not_collecting():
+            self.sleep(wait)
 
     def connect(self):
         """Wait for a running, logged-in League client."""
@@ -2143,10 +2158,8 @@ class Collector:
                 self.say("Could not tell yet which server this account is on. Trying again in a minute.", once=True)
                 self.sleep(60)
                 return
-        began = self.now()
-        self.gate()         # nothing is read or taken on while you play (a pause hands in first: see hand_in)
-        if self.now() - began >= 1:
-            self.pace["paused"] += self.now() - began
+        with self.not_collecting():
+            self.gate()     # nothing is read or taken on while you play (a pause hands in first: see hand_in)
         if self.failures:
             self.heartbeat("client_failing")
         if self.now() - self.pace_at >= PACE_SECONDS:
@@ -2870,7 +2883,8 @@ class Collector:
           lists: for each size of match list asked for, [the size, how many answers, their middle time and
             a slow one in ms, how many matches they listed in all, how many more answers came from the
             client's saved copy (those are not in the other numbers)]
-          paused: seconds not collecting (you were playing, or ArenaSweats switched collection off)
+          paused: seconds not collecting (you were playing, ArenaSweats switched collection off, the League
+            client was closed or not answering, or it waited after an unexpected error)
           rested: seconds at the normal pace because the client pushed back in fast mode
           idle: seconds with nothing to read; expired: pieces of work dropped because they waited too long
           fast: 1 when you turned fast mode on; flight: requests allowed on their way at once now; most: the

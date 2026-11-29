@@ -2589,6 +2589,27 @@ class EndToEnd(WithServer):
         self.run_collector(minutes=25, server=self.server())
         self.assertGreaterEqual(states.count("paused"), 2)  # every 10 minutes while paused
 
+    def test_time_without_a_league_client_counts_as_paused(self):
+        # Why: in the pace numbers of 28-29 Nov 2026, 12 of 41 hours were ones with League closed that no number showed,
+        # so a match seemed to take 0.52 s instead of 0.23 s, and how fast collectors may go is decided on them.
+        start = self.clock.now()
+
+        def reopen():
+            self.fake2 = FakeClient(clock=self.clock, players=100, arena=400)
+            self.addCleanup(self.fake2.close)
+            self.fake2.write_lockfile(self.league_dir)
+        self.clock.at(start + 400, lambda: setattr(self.fake, "phase", "InProgress"))
+        self.clock.at(start + 700, self.fake.close)        # the client closes while collecting is paused,
+        self.clock.at(start + 2400, reopen)                # and is opened again half an hour later
+        self.run_collector(minutes=60, server=self.server())
+        reports = [json.loads(row[0]) for row in self.db.execute("SELECT report FROM contributor_pace ORDER BY at")]
+        self.assertGreater(len(reports), 3)
+        longest = max(reports, key=lambda report: report["seconds"])
+        self.assertTrue(1980 <= longest["paused"] <= 2040, longest)     # the game, and all the time it was closed
+        for report in reports:
+            self.assertLessEqual(report["seconds"] - report["paused"], 330, report)
+            self.assertTrue(report is longest or not report["paused"], report)
+
     def told(self):
         """Every (state, detail, pretend time) the collector sent with its requests, from the server's side."""
         told = []

@@ -3,6 +3,7 @@
 import argparse
 import collections
 import contextlib
+import inspect
 import io
 import json
 import os
@@ -297,6 +298,18 @@ class FastMode(CollectorCase):
         os.makedirs(self.data_dir)
         self.run_collector(minutes=10, fast=True, delay=0.0)                  # asking for less changes nothing
         self.assertGreaterEqual(min(self.gaps(self.fake.requests)), collector.FAST_MIN_DELAY - 0.001)
+
+    def test_the_pace_is_kept_with_an_exact_clock(self):
+        # Why: with Windows' monotonic clock (steps of 15.6 ms) 1 in 27 requests started less than 0.2 s after the one
+        # before, down to 0.19 s: volunteers' accounts depend on that floor, and nothing else would show it broken.
+        now = inspect.signature(collector.Collector).parameters["now"].default
+        steps = []
+        for _ in range(20):
+            began = later = now()
+            while later == began:
+                later = now()
+            steps.append(later - began)
+        self.assertLess(max(steps), 0.005)
 
     def test_reads_more_in_the_same_time(self):
         self.fake.close()
