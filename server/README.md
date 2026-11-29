@@ -467,7 +467,8 @@ Trust covers what a match says, not its size or shape:
 - Every request records when that install was last seen and what it was doing
   (`X-Collector-State`: starting (signed up, no League client found yet; collectors up to 0.3.7
   say collecting here), collecting, paused, waiting_for_client, client_unreachable,
-  client_failing, switched_off, and as it stops error or stopped; with `_fast` added when its
+  client_failing, switched_off, after an unexpected error retrying (until it starts over by itself: after
+  0.3.11, at most three times a run, after 2, 10 and 30 minutes), and as it stops error or stopped; with `_fast` added when its
   user turned the beta fast mode on, such as collecting_fast). Collectors after 0.3.7 also say
   why they are not collecting (`X-Collector-Detail`), as a short fixed code, never a path, a
   name or an error message:
@@ -499,8 +500,9 @@ Trust covers what a match says, not its size or shape:
     administrator), `admin_no` (asked, and answered no or nothing; or started with
     `--no-admin`), `admin_declined` (answered yes, but Windows' permission box was declined or
     failed). A yes is remembered, so that install's next copies report `admin`.
-  - error: `error.`, the kind of error and the collector's function it happened in, such as
-    `error.keyerror.work_round` (the details are in the volunteer's collector.log); stopped:
+  - error (the run ended) and retrying (it starts over): `error.`, the kind of error and the collector's
+    function it happened in (after 0.3.11, after the one that called it), such as
+    `error.keyerror.step.work_round` (the details are in the volunteer's collector.log); stopped:
     `ctrl_c`; closed: `window`, `logoff` or `shutdown` (sent in the seconds Windows gives a
     program whose window is closed).
 
@@ -544,7 +546,7 @@ Trust covers what a match says, not its size or shape:
     damage and is not a fix: whatever used the memory up is still there, and if the PC is out of memory, going on can
     use up more and make the League client or other programs fail too.
 
-  A collector that stops on an unexpected error sends these numbers once more, as they are then. How to read them,
+  A collector sends these numbers once more at an unexpected error, as they are then (state retrying or error). How to read them,
   over a client's life: if the memory of LeagueClient (or its window programs) grows with the matches listed while
   `pc` left falls to nothing, the client uses the memory up and the collector is a bystander. If the collector's own
   grows, it is the collector. If only what is left falls, it is another program. If much is left while `nomem`

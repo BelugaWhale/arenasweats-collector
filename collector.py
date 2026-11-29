@@ -145,6 +145,9 @@ UPLOAD_BATCH = 20      # matches per upload
 POLICY_SECONDS = 600   # how often to ask the server whether collection should continue
 PACE_SECONDS = 300     # how often ArenaSweats is told a few numbers about this collector's own pace (see pace_report)
 CHANGE_SECONDS = 10    # before collection starts, a change in why it has not is told at once, but not more often
+RETRY_WAITS = (120, 600, 1800)     # after an unexpected error, wait this long (seconds) and start over: after the
+                       # first in a run, the second and the third. One more ends the run. (The first is longer than a
+                       # list of 200 may take to be answered, so no earlier request is still on its way.)
 TEST_MINUTES = 15      # length of a test run (no upload address set)
 MAX_LCU_BYTES = 16 * 1024 * 1024    # largest answer read from the client (a list of 1,000: about 4.5 MB)
 
@@ -1729,10 +1732,11 @@ def phase_code(status, phase):
 
 
 def error_code(error):
-    """An unexpected error: its kind and the collector's function it happened in, such as error.keyerror.work_round."""
+    """An unexpected error: its kind and the collector's function it happened in, after the one that called it, such
+    as error.keyerror.step.work_round."""
     here = [frame.name for frame in traceback.extract_tb(error.__traceback__)
             if os.path.basename(frame.filename) == os.path.basename(__file__)]
-    code = "error." + type(error).__name__.lower() + ("." + here[-1].lower() if here else "")
+    code = ".".join(["error", type(error).__name__] + here[-2:]).lower()
     return re.sub(r"[^a-z0-9_.]", "", code)[:64]
 
 
@@ -1791,6 +1795,7 @@ class Collector:
         self.watch, self.last_lcu = ClientWatch(now, wall), None     # for the log and pace_report: the client's programs
         self.idle_at = float("-inf")       # last time the client was seen idle
         self.ended = False                 # why it stops has been told to ArenaSweats (tell_end)
+        self.retries = 0                   # how often it has started over after an unexpected error (see RETRY_WAITS)
         self.elevated = is_elevated()      # this copy runs as administrator (None: not Windows)
         self.found_code = ""               # which step of the search found the client in use (report_found)
         # Administrator rights (asked at start, see main), for the reason codes: this copy runs as administrator;
@@ -1873,17 +1878,18 @@ class Collector:
             self.refresh_policy(first=True)     # a wrong key stops here, before anything is read
         try:
             while True:
+                code = None
                 try:
-                    if self.lcu is None:
-                        self.connect()
-                    self.step()
-                except ClientGone as error:
-                    log.warning("client gone: %s. Collector: %s", error, self.doing())
-                    self.last_lcu, self.lcu = self.lcu, None
-                    self.watch.look(self.doing)     # which of the client's programs are still running
-                    self.say(both("The League client closed. Waiting for it to open again.",
-                                  "英雄联盟客户端已关闭，等待它重新打开。"))
-                    self.sleep(10)
+                    self.turn()
+                except (Done, Fatal):
+                    raise
+                except Exception as error:
+                    if self.test_run or self.retries == len(RETRY_WAITS):    # (a test run's file says what happened)
+                        raise
+                    log.exception("unexpected error")
+                    code = error_code(error)
+                if code:        # not in the except block: until that ends, the error keeps all it was working on in memory
+                    self.start_over(code)
         except Done:
             self.say("Time limit reached.")
         except Fatal:
@@ -1895,6 +1901,39 @@ class Collector:
                              "发生意外错误。详细信息在 data 文件夹里的 collector.log 中。", 0)) from error
         finally:
             self.finish()
+
+    def turn(self):
+        """Connect to the client when it is not connected, and do one round of work."""
+        try:
+            if self.lcu is None:
+                self.connect()
+            self.step()
+        except ClientGone as error:
+            log.warning("client gone: %s. Collector: %s", error, self.doing())
+            self.last_lcu, self.lcu = self.lcu, None
+            self.watch.look(self.doing)     # which of the client's programs are still running
+            self.say(both("The League client closed. Waiting for it to open again.",
+                          "英雄联盟客户端已关闭，等待它重新打开。"))
+            self.sleep(10)
+
+    def start_over(self, code):
+        """After an unexpected error (its error_code): tell ArenaSweats, wait, and start over in this same program from
+        finding the client, at most len(RETRY_WAITS) times a run. A PC that is out of memory may still be then, and
+        going on can use up more (see try_process_table); this limit is also the limit to that."""
+        wait = RETRY_WAITS[self.retries]
+        self.retries += 1
+        # Answers still on their way are not looked at. What was being sent to ArenaSweats is still held, and is sent
+        # again; what it handed out is left to other collectors.
+        self.flights, self.asking, self.sending = Flights(), None, None
+        self.flying.clear()
+        self.todo.clear()
+        self.last_lcu, self.lcu = self.lcu or self.last_lcu, None
+        self.say(both("Unexpected error. Details are in collector.log in the data folder. Starting over in %d min "
+                      "(%d of %d times)." % (wait // 60, self.retries, len(RETRY_WAITS)),
+                      "发生意外错误，详细信息在 data 文件夹里的 collector.log 中。%d 分钟后重新开始（第 %d 次，最多 %d 次）。"
+                      % (wait // 60, self.retries, len(RETRY_WAITS))))
+        self.tell("retrying", code)
+        self.sleep(wait)
 
     def connect(self):
         """Wait for a running, logged-in League client."""
@@ -2715,14 +2754,20 @@ class Collector:
             self.refresh_policy()
 
     def tell_end(self, state, detail):
-        """One last check-in as the collector stops, so ArenaSweats sees why it stopped (after an error, with the
-        numbers of pace_report up to then); only the first reason counts (closing the window after an error must
-        not hide the error). If that fails too, it only goes to the log: the collector is stopping anyway."""
+        """One last check-in as the collector stops, so ArenaSweats sees why it stopped; only the first reason
+        counts (closing the window after an error must not hide the error)."""
         if self.ended or not (self.server and self.server.key):
             return
         self.ended = True
+        self.tell(state, detail)
+
+    def tell(self, state, detail):
+        """Tell ArenaSweats at once what the collector does now, and after an error (`detail` is its code) also the
+        numbers of pace_report up to now. If that fails, it only goes to the log: the error itself is there too."""
+        if not (self.server and self.server.key):
+            return
         self.set_state(state, detail)
-        if state == "error":        # with the numbers up to now: how much memory was left, above all
+        if detail.startswith("error."):     # how much memory was left, above all
             try:
                 self.watch.look(self.doing)
                 self.server.pace = json.dumps(self.pace_report(), separators=(",", ":"))
@@ -2730,9 +2775,9 @@ class Collector:
                 log.exception("the last numbers cannot go with it")
         try:
             status, _, _ = self.server.call("GET", "/v1/policy", timeout=5)     # not keeping the person waiting
-            log.info("told ArenaSweats the collector stops (%s %s): status %s", state, detail, status)
+            log.info("told ArenaSweats: %s %s (status %s)", state, detail, status)
         except Exception:
-            log.exception("could not tell ArenaSweats the collector stops")
+            log.exception("could not tell ArenaSweats: %s %s", state, detail)
 
     def closing(self, event):
         """Windows is closing the window (event 2), or the user signs out or Windows shuts down (5, 6): tell

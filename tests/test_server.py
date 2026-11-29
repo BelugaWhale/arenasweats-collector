@@ -2648,18 +2648,51 @@ class EndToEnd(WithServer):
             raise RuntimeError("boom for the test")
         self.addCleanup(setattr, collector.Collector, "work_round", collector.Collector.work_round)
         collector.Collector.work_round = explode
-        made = self.collector(minutes=5, server=self.server())
+        made = self.collector(minutes=0, server=self.server())
         with self.assertRaises(collector.Fatal) as raised, self.assertLogs(collector.log, "ERROR"), \
                 contextlib.redirect_stdout(io.StringIO()):
             made.run()
-        self.assertEqual(told[-1][:2], ("error", "error.runtimeerror.step"))
-        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM contributor_pace").fetchone()[0], 1)  # its last numbers
+        code = "error.runtimeerror.turn.step"
+        ends = [(state, when) for state, detail, when in told if detail == code]
+        self.assertEqual([state for state, _ in ends], ["retrying"] * len(collector.RETRY_WAITS) + ["error"])
+        for wait, (_, before), (_, after) in zip(collector.RETRY_WAITS, ends, ends[1:]):     # a limit, and longer waits
+            self.assertAlmostEqual(after - before, wait, delta=5)
+        self.assertEqual(told[-1][:2], ("error", code))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM contributor_pace").fetchone()[0], len(ends))  # each with numbers
         self.assertIn("发生意外错误", str(raised.exception))
         sent = len(told)
         self.assertFalse(made.closing(2))               # the window closed afterwards: the error stays what we see
         self.assertEqual(len(told), sent)
         self.collector(server=self.server()).closing(2)            # a window closed while it ran, as such
         self.assertEqual(told[-1][:2], ("closed", "window"))
+
+    def test_after_an_unexpected_error_it_waits_and_goes_on(self):
+        # Why: one unexpected error ended collection until somebody was back at the PC, hours later (33 hours in all,
+        # 26-29 Nov 2026); starting over must lose nothing, read nothing twice, and not go unseen.
+        told, failed = self.told(), []
+        original = collector.Collector.take_list
+
+        def take_list(made, read, data):         # out of memory once, on an answer, with other work in hand
+            if made.introduced and made.todo and not failed:
+                failed.append(self.clock.now())
+                raise MemoryError()
+            return original(made, read, data)
+        self.addCleanup(setattr, collector.Collector, "take_list", original)
+        collector.Collector.take_list = take_list
+        with self.assertLogs(collector.log, "ERROR") as logs:
+            made = self.run_collector(minutes=90, server=self.server())
+        self.assertIn("MemoryError", "\n".join(logs.output))
+        self.assertEqual(made.retries, 1)
+        self.assertIn("Starting over in 2 min (1 of 3 times)", self.output.getvalue())
+        self.assertIn("2 分钟后重新开始（第 1 次，最多 3 次）", self.output.getvalue())
+        (code,) = {detail for state, detail, _ in told if state == "retrying"}
+        self.assertTrue(code.startswith("error.memoryerror."), code)
+        self.assertNotIn("error", [state for state, _, _ in told])
+        quiet = [when for _, _, when in history(self.fake.requests) if failed[0] < when < failed[0] + 119]
+        self.assertEqual(quiet, [])                                              # nothing is asked while it waits
+        self.assertEqual(self.server_ids(), self.fake.arena_ids())               # and everything still arrives
+        fetched = self.fetched()
+        self.assertEqual(len(fetched), len(set(fetched)))
 
     def test_a_new_install_signs_up_and_uploads(self):
         saved = {}
