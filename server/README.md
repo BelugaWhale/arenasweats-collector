@@ -92,6 +92,7 @@ Live at `https://arenasweats.lol/collector/` on the website server.
     install that reported a read of it, or an answer from its copy, in the last day
     (`COPY_SECONDS`; the `copies` table), nor to its last reader. So with few installs on a
     server a list's next window can wait a day for one whose client has not read it.
+    (The trial of repeat reads, below, is the one exception, and it is off until switched on.)
   - Windows are ranked with first reads, by what they should show (`worths`, below), in step
     3; lists due again still go first.
   - The collector says which places its client said its answer holds (`window`) and whether
@@ -332,6 +333,93 @@ What it says, and how far to trust it:
   held each. Those lists were pages of 20, so this leans on players who play little; the
   share held in `seen_days`, once lists of 200 are read, is the better measure.
 
+## When an install reads a list again, and the trial of that
+
+A window is not handed to an install whose client may hold a copy of that list, for a day
+(`COPY_SECONDS`). On one OC1 client (30 Nov 2026) a copy was gone 5 to 6 minutes after it was
+**fetched**, and asking again did not keep it longer. If Tencent's clients do the same, an install
+can read a list's blocks one after the other a few minutes apart. That has not been measured: no
+install has been handed the block after one it read that day.
+
+**What is kept, always** (it adds no reads):
+
+- `repeats`: one row each time an install reports a list it had reported in the last day: the
+  install, its server, the seconds between the two reports, the first places asked for, the places
+  the client named, `cached`, how long it took, the matches listed, whether it failed, the matches
+  no list had shown, and whether the install said anything in between that may mean League
+  restarted (a restart clears the copies). Nothing about whose list it was. Kept for 14 days. A
+  report sent again (its token is the same) is not a second read. `earlier_saved` is 1 when the
+  earlier answer itself came from the copy, which is then older than the gap says.
+- `copy_reads`: what the read behind each row of `copies` was. **It is not a column of `copies`:**
+  the version of 28 Nov writes that table without naming its columns, so with one more it would
+  answer every list report with an error, also while it still runs after `git pull`. A row of
+  `copy_reads` counts only while its `copy_at` is its `copies` row's `at`. The version before moves
+  only that one on, so once it has, the older row is not used.
+
+**The trial** (`policy --repeat-trial on`; off until then). An install that is being handed an
+ordinary deeper window is handed one of the trial's **in its place**:
+
+- It is the window that follows on from this install's own read of that list, which was fetched
+  afresh, listed all it was asked for, and is what the list's waiting window was set by. Its report
+  arrived 6, 10 or 15 minutes ago (`TRIAL_WAITS`), and no more than 4 minutes before that
+  (`TRIAL_SPREAD`). Each list has one of these waits, by its hash, and is tried once.
+- Never one more read: at most one in an answer, and only instead of a window that was going out.
+  **Over time too:** at least 300 other windows must be waiting that the install could be given
+  (`TRIAL_STOCK`). That is more than one run of a client can hold (27 GB at the 0.45 MB a new list
+  entry took on OC1), so no run of a client reads more new entries because of the trial. Without
+  this, a helper who had run out of windows would read up to 30 more.
+- Every other limit holds: places a request, the season's start, `MAX_DEPTH`, leases, due times,
+  `--deeper`, a server's own stop, collectors that send `windows`, and one server only. Lists that
+  are being read or are failing are left out. So is everything an install read since 5 minutes
+  before something it said that may mean a restart. (A quick restart does not show: an install
+  that has collected checks in every 10 minutes.)
+- Limits, counted from the database inside `work`'s write lock, so gunicorn's four workers share
+  them: 30 reads for each wait, with those still out; at most 40 handed out for each wait, with
+  ones for those that got no answer in 15 minutes; 30 to an install in all.
+
+What an answer does:
+
+| answer | counted as | the list |
+| --- | --- | --- |
+| it names the place asked for as its first, not `cached`, took at least 0.3 s and 0.01 s a match listed, and goes further back than the earlier read | `fresh` | read, like any window: its next one waits, or it ends |
+| `cached`, in under 0.3 s | `copy` | unchanged; another install can have the window at once |
+| anything else (failed, nothing listed, other places, not clear) | `other` | unchanged; another install can have the window at once |
+
+The matches any answer shows are wanted, as always. The trial's reads are never counted in
+`deep_days`: they can neither stop a server's windows nor hide that those should stop. An answer
+sent twice counts once. An answer that comes after the trial was switched off, or after another
+install was handed the list, is still counted, but then changes nothing about the list.
+
+It stops by itself: each wait after 30 answers or 3 copies. All of it stops when more than 25% of
+at least 12 answers are `other`. It then stays stopped until it is switched on again (which does
+nothing while that is still so). `policy --deeper off` switches it off too, and it does not come
+back with `--deeper on`. Its results stay in `repeat_trial` (at most 120 rows, with a hash in
+place of the player).
+
+`ingest.py repeats` opens the database read-only. For each wait it shows how many were handed out,
+fresh, from the copy, other, still out and expired, with the gaps, answer times, entries and new
+matches. It shows the same for the other repeats by gap, and the trial's reads for each install.
+Answers after a possible restart are counted but left out of the gaps and times: they say nothing
+about the copy.
+
+To switch it on, look, and switch it off:
+
+```
+python server/ingest.py policy --repeat-trial on
+python server/ingest.py repeats
+python server/ingest.py policy --repeat-trial off    # in force from the next request for work
+```
+
+To go back to the version before, first switch it off and **wait 15 minutes** (until no read is
+"still out"). The version before does not know the trial's reads: it would take an answer that is
+still to come for an ordinary window's, and count it in `deep_days`. Its own tables need nothing
+else. To remove the new ones, once the version before runs (they hold nothing else):
+
+```
+DROP TABLE copy_reads; DROP TABLE repeats; DROP TABLE repeat_trial;
+DELETE FROM settings WHERE name = 'repeat_trial';
+```
+
 ## What is still checked
 
 Trust covers what a match says, not its size or shape:
@@ -463,6 +551,8 @@ python server/ingest.py policy --fast-flight 2 # fast mode has at most 2 request
 python server/ingest.py policy --signups off  # new installs can no longer get a key
 python server/ingest.py policy --block 100    # collectors are asked for at most 100 matches of a list at once (20: a page)
 python server/ingest.py policy --deeper off   # no deeper windows of lists for anybody (on: again, unless stopped per server)
+python server/ingest.py policy --repeat-trial on   # the trial of repeat reads (off: from the next request for work)
+python server/ingest.py repeats               # how clients answered lists they had read before, and the trial (read-only)
 python server/ingest.py policy --on --delay 3 --message "thanks!"
 python server/ingest.py stats                 # per server: matches held, still to fetch, players to read
 python server/ingest.py pace                  # the newest pace numbers installs sent (pace NAME --last 50: one install's)

@@ -2276,8 +2276,9 @@ def cmd_repeats(db, _args):
         print("Nothing kept yet: the service has not been restarted on this version.")
         return
     counts, columns = trial_counts(db, now), "took_ms, listed, new, failed, restarted"
-    print("The trial of repeat reads (policy --repeat-trial) is %s. Gaps are from report to report (the client's are "
-          "usually 1-4 minutes longer)." % TRIAL_STATES[trial_state(db, counts)])
+    print("The trial of repeat reads (policy --repeat-trial) is %s.\nGaps are from report to report. A read is reported "
+          "up to a few minutes after it, so the client's own gap may be a little shorter or longer; in the trial it is "
+          "always longer than the wait." % TRIAL_STATES[trial_state(db, counts)])
     for wait, count in counts.items():
         print("  %d minutes: %d handed out: %d fresh, %d from the copy, %d other, %d still out, %d expired with no "
               "answer%s" % (wait, count["handed"], count["fresh"], count["copy"], count["other"], count["out"],
