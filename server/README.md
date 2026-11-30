@@ -364,10 +364,15 @@ ordinary deeper window is handed one of the trial's **in its place**:
   arrived 6, 10 or 15 minutes ago (`TRIAL_WAITS`), and no more than 4 minutes before that
   (`TRIAL_SPREAD`). Each list has one of these waits, by its hash, and is tried once.
 - Never one more read: at most one in an answer, and only instead of a window that was going out.
-  **Over a whole run of League too:** at least 600 other windows must be waiting that the install
-  could be given (`TRIAL_STOCK`). Helpers' clients have ended after 19,000-27,000 list entries,
-  about 135 windows at most, so four installs could each fill a run without using those up. Without
-  this, a helper who ran out of windows would then read up to 30 more than without the trial.
+  **Over time, too, however long a client runs** (`kept_out`): for a day, that install is not handed
+  the window the trial read took the place of, as if it had read that. For two days it gets no
+  other window of the list it read instead: without the trial, that window would have waited a day
+  for this install, and the next one a day more. Others can have both lists all the while. Played
+  for six days with one helper and 24 lists, it was never handed more windows than without the
+  trial at any step, whatever the lists' lengths. With neither rule it got up to 20 more, and with
+  the first alone up to 8 more. (Until 30 Nov this rested on a guess at how many windows one run of
+  a client can use up. Production showed that can be far more than that: one client listed about
+  100,000 entries or more in one run.) This holds when the trial is off as well.
 - Every other limit holds: places a request, the season's start, `MAX_DEPTH`, leases, due times,
   `--deeper`, a server's own stop, collectors that send `windows`, and one server only. Lists that
   are being read or are failing are left out. So is everything an install read since 5 minutes

@@ -1498,8 +1498,6 @@ class RepeatTrial(ServerCase):
         super().setUp()
         self.keys = {"alice": self.key, "bob": self.add_key("bob"), "carol": self.add_key("carol")}
         self.ids = dict(self.db.execute("SELECT name, id FROM contributors"))
-        self.addCleanup(setattr, ingest, "TRIAL_STOCK", ingest.TRIAL_STOCK)
-        ingest.TRIAL_STOCK = 2                                            # (this many windows waiting will do here)
         self.made = 0
 
     def sql(self, statement, *values):
@@ -1558,9 +1556,9 @@ class RepeatTrial(ServerCase):
 
     def fill(self, wait, outcome, count, who="bob", handed_ago=60):
         """Put reads of the trial that were handed out before in the database."""
-        self.db.executemany("INSERT INTO repeat_trial(list, job, platform, contributor_id, wait, earlier, earlier_at, "
-                            "older_than, begin, handed_at, answered_at, outcome) VALUES(?, ?, 'OC1', ?, ?, 0, 0, 1, 200, "
-                            "?, ?, ?)", [("%s-%d" % (outcome, self.made + n), "job-%d" % (self.made + n), self.ids[who],
+        self.db.executemany("INSERT INTO repeat_trial(list, job, platform, contributor_id, wait, instead, earlier, "
+                            "earlier_at, older_than, begin, handed_at, answered_at, outcome) "
+                            "VALUES(?, ?, 'OC1', ?, ?, '', 0, 0, 1, 200, ?, ?, ?)", [("%s-%d" % (outcome, self.made + n), "job-%d" % (self.made + n), self.ids[who],
                                           wait, int(self.now) - handed_ago, int(self.now) if outcome else None, outcome)
                                          for n in range(count)])
         self.made += count
@@ -1598,6 +1596,82 @@ class RepeatTrial(ServerCase):
         self.assertEqual([item["puuid"] for item in self.ask()], ["never-read-0000000000000"])
         self.assertEqual(self.trial_rows(), [])
 
+    def windows_handed(self, on, ends, days=6, lists=24):
+        """The deeper windows one lone helper has been handed by each request of `days` days, on a server of `lists`
+        lists that nobody else reads: it asks every 3 minutes, for 2 at a time, and reads all it is handed at once,
+        afresh. `ends`: the place the n-th list ends after."""
+        self.sql("DELETE FROM players")
+        for table in ("copies", "copy_reads", "repeats", "repeat_trial", "deep_days", "seen_days", "wanted"):
+            self.sql("DELETE FROM " + table)
+        self.admin("policy", "--repeat-trial", "on" if on else "off")
+        ingest.recent.clear()                                             # (the clock goes back for the second run)
+        self.made, start, counts, total, length = 5000, self.now, [], 0, {}
+        for number in range(lists):                                       # (their first reads are spread over 2 hours)
+            self.now, puuid = start + number * 300, self.named(ingest.TRIAL_WAITS[number % 3])
+            length[puuid] = ends(number)
+            self.read_first(puuid)
+        for step in range(days * 480):
+            self.now = start + 7200 + step * 180
+            self.sql("UPDATE players SET leased_until = 0, due_at = ?", int(self.now) + 10 ** 6)    # (no re-reads)
+            ingest.fits.clear() if step % 4 == 0 else None
+            reports = []
+            for item in self.work(key=self.key, block=1000, windows=1, lists=2)["players"]:
+                total += bool(item["begin"])
+                places = item["count"] if item["begin"] < length[item["puuid"]] else 40
+                reports.append(self.answer(item["puuid"], item["job"], item["begin"], item["count"],
+                                           10 + 5 * item["begin"] / 200, listed=places))      # (5 days for 200 places)
+            if reports:
+                self.work(reports, more=False, key=self.key, block=1000, windows=1)
+            counts.append(total)
+        tried = self.count("repeat_trial")
+        self.now = start
+        return counts, tried
+
+    def test_a_helper_on_a_server_with_few_windows_is_never_handed_more_of_them_for_the_trial(self):
+        # Why: each window takes a volunteer's League client memory that it does not free, so one read more for each
+        # trial read would add up to a crash for the lone helper of a small server, whose client may stay open for days.
+        for name, ends in (("all as long", lambda number: 1000),          # (with lists that end while others go on, the
+                           ("every other one short", lambda number: 200 if number % 2 else 1200),    # one read instead
+                           ("two in three short", lambda number: 200 if number % 3 else 1600)):      # could get ahead)
+            with self.subTest(name):
+                off, none = self.windows_handed(False, ends)
+                on, tried = self.windows_handed(True, ends)
+                self.assertEqual(none, 0)
+                self.assertGreater(tried, 5)                              # (the trial did run,
+                self.assertGreater(off[-1], 60)                           # and there were windows to run out of)
+                self.assertEqual([step for step, (one, other) in enumerate(zip(on, off)) if one > other], [])
+
+    def test_the_window_a_trial_read_took_the_place_of_waits_a_day_for_that_install_and_its_own_list_two(self):
+        # Why: this is what keeps the trial from adding reads, however long a client runs; if either list came back to the
+        # same install sooner, it would read one more.
+        self.ordinary(3)
+        mine = self.named(6)
+        self.read_first(mine)
+        self.admin("policy", "--repeat-trial", "on")
+        self.now += 7 * 60
+        off = {item["puuid"] for item in self.ask("bob", lists=20)}       # (bob could have them all)
+        handed = {item["puuid"] for item in self.ask(lists=2)}
+        self.assertIn(mine, handed)
+        (instead,) = {puuid for puuid in off if ingest.list_hash("OC1", puuid) ==
+                      self.db.execute("SELECT instead FROM repeat_trial").fetchone()[0]}
+        self.assertTrue(instead.startswith("ordinary-") and instead not in handed)
+        job = self.db.execute("SELECT job FROM repeat_trial").fetchone()[0]
+        self.sql("UPDATE players SET job = ? WHERE puuid = ?", job, mine)
+        self.send_report("alice", self.answer(mine, job, 200, 200, 25))   # read afresh: its next window waits
+        self.assertEqual(self.deep(mine)[0], 400)
+        self.admin("policy", "--repeat-trial", "off")                     # (it holds with the trial off, too)
+        start = self.now
+        for hours, alices, bobs in ((0.1, set(), {instead, mine}), (23, set(), {instead, mine}),
+                                    (25, {instead}, {instead, mine}), (47, {instead}, {instead, mine}),
+                                    (49, {instead, mine}, {instead, mine})):
+            with self.subTest(hours=hours):
+                self.now = start + hours * 3600
+                self.sql("DELETE FROM copies WHERE at < ?", int(self.now) - ingest.COPY_SECONDS)
+                self.assertEqual({i["puuid"] for i in self.ask(lists=20)} & {instead, mine}, alices)
+                self.assertEqual({i["puuid"] for i in self.ask("bob", lists=20)} & {instead, mine}, bobs)
+        self.assertNotIn(mine, json.dumps(self.db.execute("SELECT * FROM repeat_trial").fetchall()))    # (only hashes)
+        self.assertNotIn(instead, json.dumps(self.db.execute("SELECT * FROM repeat_trial").fetchall()))
+
     def test_a_trial_read_goes_only_to_the_install_and_the_list_it_is_meant_for(self):
         # Why: a trial read for another install, another server or a list in trouble would tell us nothing, or the wrong
         # thing, about Tencent's copies, and break the limits every other window keeps to.
@@ -1633,16 +1707,16 @@ class RepeatTrial(ServerCase):
                 ("League may have restarted since", lambda: sql(
                     "INSERT INTO contributor_history VALUES(?, ?, 'waiting_for_client_fast', '', '')", alice, now - 60)),
                 ("it was tried before", lambda: sql(
-                    "INSERT INTO repeat_trial(list, job, platform, contributor_id, wait, earlier, earlier_at, older_than, "
-                    "begin, handed_at) VALUES(?, 'x', 'OC1', ?, 6, 0, 0, 0, 200, 0)", ingest.list_hash("OC1", puuid), bob)),
-                ("too few other windows are waiting", lambda: setattr(ingest, "TRIAL_STOCK", 8)),
+                    "INSERT INTO repeat_trial(list, job, platform, contributor_id, wait, instead, earlier, earlier_at, "
+                    "older_than, begin, handed_at) VALUES(?, 'x', 'OC1', ?, 6, '', 0, 0, 0, 200, 0)",
+                    ingest.list_hash("OC1", puuid), bob)),
                 ("windows have stopped on this server", lambda: sql(
                     "INSERT INTO deep_days(day, platform, begin, copied) VALUES(?, 'OC1', 800, 30)", utc_date(self.now)))):
             with self.subTest(name):
-                depth, stock = ingest.MAX_DEPTH, ingest.TRIAL_STOCK
+                depth = ingest.MAX_DEPTH
                 change()
                 self.assertEqual(wants(), name == "as it is")
-                ingest.MAX_DEPTH, ingest.TRIAL_STOCK = depth, stock
+                ingest.MAX_DEPTH = depth
                 back()
         sql("UPDATE players SET leased_until = ? WHERE puuid = ?", now + 60, puuid)      # being read by somebody
         ingest.fits.clear()
@@ -1818,7 +1892,7 @@ class RepeatTrial(ServerCase):
         self.admin("policy", "--repeat-trial", "on")
         script = ("import json, sys; sys.path.insert(0, %r); import ingest\n"
                   "ingest.clock = lambda: %d\n"
-                  "ingest.TRIAL_STOCK, ingest.TRIAL_SPREAD, ingest.REQUESTS_PER_MINUTE = 2, 3600, 10 ** 6\n"
+                  "ingest.TRIAL_SPREAD, ingest.REQUESTS_PER_MINUTE = 3600, 10 ** 6\n"
                   "handed = []\n"
                   "keys = %r\n"
                   "for key in keys[:1] * 12 + keys[1:] * 8:\n"           # (the first asks for far more than the others)
@@ -1863,6 +1937,34 @@ class RepeatTrial(ServerCase):
         self.send_report("alice", self.answer(puuid, None, 0, 200, 3))
         self.assertEqual(self.db.execute("SELECT gap, earlier, earlier_saved, outcome FROM repeats").fetchall(),
                          [(420, None, None, "fresh")])
+
+    def test_a_trial_table_made_by_the_version_before_gets_the_safeguard_and_that_version_still_fits(self):
+        # Why: 767a027 is live with the trial off, so its table is there without `instead`: without the migration the first
+        # swap would fail every request for work, and without its default that version could not run again.
+        columns = [row[1] for row in self.db.execute("PRAGMA table_info(repeat_trial)")]
+        self.sql("DROP TABLE repeat_trial")
+        self.sql("CREATE TABLE repeat_trial(list TEXT PRIMARY KEY, job TEXT NOT NULL, platform TEXT NOT NULL, contributor_id "
+                 "INTEGER NOT NULL, wait INTEGER NOT NULL, earlier INTEGER NOT NULL, earlier_at INTEGER NOT NULL, older_than "
+                 "INTEGER NOT NULL, begin INTEGER NOT NULL, handed_at INTEGER NOT NULL, answered_at INTEGER, outcome TEXT, "
+                 "first INTEGER, last INTEGER, cached INTEGER, took_ms INTEGER, listed INTEGER, failed INTEGER, new INTEGER, "
+                 "restarted INTEGER)")
+        before = ("INSERT INTO repeat_trial(list, job, platform, contributor_id, wait, earlier, earlier_at, older_than, begin, "
+                  "handed_at) VALUES(?, 'j', 'OC1', 1, 6, 0, 0, 0, 200, ?)")       # (as 767a027 writes it)
+        self.sql(before, "a", int(self.now))
+        for _ in range(2):                                                # (the second start finds the column there)
+            ingest.prepared.clear()
+            ingest.connect().close()
+            self.assertEqual(sorted(row[1] for row in self.db.execute("PRAGMA table_info(repeat_trial)")), sorted(columns))
+        self.sql(before, "b", int(self.now))                              # that version can still write its rows,
+        self.assertEqual(self.db.execute("SELECT list, instead FROM repeat_trial ORDER BY list").fetchall(),
+                         [("a", ""), ("b", "")])
+        self.sql("DELETE FROM repeat_trial")                              # and this one swaps a window
+        self.ordinary()
+        self.read_first(self.named(6))
+        self.admin("policy", "--repeat-trial", "on")
+        self.now += 7 * 60
+        self.assertEqual(len(self.tried(self.ask())), 1)
+        self.assertEqual(len(self.db.execute("SELECT instead FROM repeat_trial").fetchone()[0]), 32)
 
     def test_repeats_are_kept_without_players_and_a_report_sent_twice_is_one_read(self):
         # Why: how long Tencent's clients keep a copy is decided from these rows; a resent report, a copy's age or a
@@ -1919,8 +2021,7 @@ class RepeatTrial(ServerCase):
     def test_choosing_a_trial_read_never_looks_through_every_player(self):
         # Why: this runs inside the database's only write lock, with 650,000 players: a search through all of them would
         # stall every upload and every request for work.
-        for sql, uses in ((ingest.TRIAL_NEXT, ("copy_reads_by_time", "autoindex_copies", "autoindex_players")),
-                          (ingest.TRIAL_WAITING, ("players_deep", "autoindex_copies"))):
+        for sql, uses in ((ingest.TRIAL_NEXT, ("copy_reads_by_time", "autoindex_copies", "autoindex_players")),):
             plan = " | ".join(row[3] for row in self.db.execute("EXPLAIN QUERY PLAN " + sql, (0,) * sql.count("?")))
             self.assertEqual([name for name in uses if name not in plan], [], plan)
             self.assertNotRegex(plan, r"SCAN (?!\(subquery|CONSTANT)")

@@ -143,11 +143,6 @@ TRIAL_INSTALL = 30               # reads handed to any one install at most, all 
 TRIAL_COPIES = 3                 # a wait stops at this many answers from the client's copy
 TRIAL_OTHER_MIN = 12             # all waits stop when, of at least this many answers,
 TRIAL_OTHER_SHARE = 0.25         # ... more than this share are neither the places asked for nor the client's copy
-TRIAL_STOCK = 600                # a trial read takes the place of an ordinary deeper window, and only while this many
-                                 # more are waiting for that install, so that nobody runs out of them during a run of
-                                 # their client and then reads more than without the trial. (Helpers' clients have ended
-                                 # after 19,000-27,000 list entries, about 135 windows at most, as of 30 Nov 2026: so four
-                                 # installs could fill a whole run each.)
 QUICK_PLACE_SECONDS = 0.01       # an answer quicker than this for each match listed was not fetched afresh, as far as we
                                  # can tell (2,450 reads of 200 on HN1 and HN10, 27-30 Nov 2026, each took over 5 s)
 
@@ -338,7 +333,9 @@ CREATE TABLE IF NOT EXISTS repeat_trial(
     begin INTEGER NOT NULL, handed_at INTEGER NOT NULL,      -- this read
     answered_at INTEGER, outcome TEXT,         -- its answer (NULL: none yet): fresh, copy or other (see trial_kind)
     first INTEGER, last INTEGER, cached INTEGER, took_ms INTEGER, listed INTEGER, failed INTEGER, new INTEGER,
-    restarted INTEGER);                        -- (as in repeats)
+    restarted INTEGER,                         -- (as in repeats)
+    instead TEXT NOT NULL DEFAULT '');         -- the list whose window it took the place of, as a hash too (see kept_out)
+                                               -- (add_columns adds it where 767a027 made the table; that one can run on)
 CREATE INDEX IF NOT EXISTS games_by_time ON games(created_ms);
 CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS games_by_arrival ON games(received_at, platform, contributor_id);
@@ -449,6 +446,8 @@ def add_columns(db):
             read_again(db, depth_below=block_limit(db))
         if "took_ms" not in {row[1] for row in db.execute("PRAGMA table_info(size_days)")}:
             db.execute("ALTER TABLE size_days ADD COLUMN took_ms INTEGER NOT NULL DEFAULT 0")
+        if "instead" not in {row[1] for row in db.execute("PRAGMA table_info(repeat_trial)")}:
+            db.execute("ALTER TABLE repeat_trial ADD COLUMN instead TEXT NOT NULL DEFAULT ''")
         if "platform" not in {row[1] for row in db.execute("PRAGMA table_info(contributors)")}:
             db.execute("ALTER TABLE contributors ADD COLUMN platform TEXT NOT NULL DEFAULT ''")
         db.execute("CREATE INDEX IF NOT EXISTS players_back ON players(platform, games) WHERE back = 0")
@@ -1098,6 +1097,7 @@ def work():
         window never to any install whose client holds a copy of that list (see `copies`), except the trial's: while it
         is on, at most one window of an answer is swapped for one of the trial's (see trial_read)."""
         copied, enough, looked = now - COPY_SECONDS, len(handed) + limit, False
+        out = kept_out(db, platform, g.contributor, now) if windows else set()
         for _, kind, value, _ in order:
             if len(handed) >= enough or sum(item["count"] for item in handed) + block > PLACES_PER_ROUND:
                 return
@@ -1105,14 +1105,17 @@ def work():
                 hand(pick(FIRST_READS_OF, platform, value, now, now, g.contributor, copied, enough - len(handed)))
             else:
                 rows, place = pick(DEEPER_OF, platform, value, now, now, g.contributor, copied, g.contributor, copied,
-                                   enough - len(handed)), len(handed)
+                                   enough - len(handed) + len(out)), len(handed)
+                if out:
+                    rows = [row for row in rows if list_hash(platform, row[0]) not in out]
+                rows = rows[:enough - len(handed)]
                 trial = trial_read(db, platform, g.contributor, now) if rows and not looked else None
                 looked = looked or bool(rows)
                 if trial:
-                    rows[0] = trial["window"]       # (the first one always goes out: there is room for its places)
+                    instead, rows[0] = rows[0][0], trial["window"]      # (the first one always goes out: there is room)
                 hand(rows)
                 if trial:
-                    start_trial(db, platform, g.contributor, now, trial, handed[place]["job"])
+                    start_trial(db, platform, g.contributor, now, trial, handed[place]["job"], instead)
                     trials.add(handed[place]["job"])
         hand(pick(FIRST_READS, platform, now, now, g.contributor, copied, enough - len(handed)))
 
@@ -1217,15 +1220,12 @@ FIRST_READS = ("SELECT " + COLUMNS + " FROM players INDEXED BY players_back WHER
                "ORDER BY games DESC, rowid DESC LIMIT ?")
 NEVER_READ = ("SELECT " + COLUMNS + " FROM players INDEXED BY players_never WHERE platform = ? AND checked_at = 0 "
               "AND due_at <= ? AND leased_until < ? ORDER BY games DESC, rowid DESC LIMIT ?")
-DEEPER_FREE = ("deep_due <= ? AND leased_until < ? AND NOT (reader = ? AND reader_at > ?) "
-               "AND NOT EXISTS (SELECT 1 FROM copies c WHERE c.platform = players.platform AND c.puuid = players.puuid "
-               "AND c.contributor_id = ? AND c.at > ?) LIMIT ?")
 DEEPER_OF = ("SELECT " + COLUMNS + ", deep FROM players INDEXED BY players_deep WHERE platform = ? AND deep > 0 "
-             "AND deep_key = ? AND " + DEEPER_FREE)
-# The trial (see trial_read): how many deeper windows an install could be given, up to a number; and the lists whose
-# waiting window follows on from this install's own read of a few minutes ago. (CROSS JOIN: in this order.)
-TRIAL_WAITING = ("SELECT COUNT(*) FROM (SELECT 1 FROM players INDEXED BY players_deep WHERE platform = ? AND deep > 0 "
-                 "AND " + DEEPER_FREE + ")")
+             "AND deep_key = ? AND deep_due <= ? AND leased_until < ? AND NOT (reader = ? AND reader_at > ?) "
+             "AND NOT EXISTS (SELECT 1 FROM copies c WHERE c.platform = players.platform AND c.puuid = players.puuid "
+             "AND c.contributor_id = ? AND c.at > ?) LIMIT ?")
+# The trial (see trial_read): the lists whose waiting window follows on from this install's own read of a few minutes
+# ago. (CROSS JOIN: in this order.)
 TRIAL_NEXT = ("SELECT r.at, r.begin, p.deep_to, p.puuid, p.read_to, p.checked_at, p.back, p.pace, p.games, p.deep "
               "FROM copy_reads r INDEXED BY copy_reads_by_time "
               "CROSS JOIN copies c ON c.platform = r.platform AND c.puuid = r.puuid AND c.contributor_id = r.contributor_id "
@@ -1600,6 +1600,17 @@ def list_hash(platform, puuid):
     return hashlib.sha256(("repeat:%s:%s" % (platform, puuid)).encode()).hexdigest()[:32]
 
 
+def kept_out(db, platform, reader, now):
+    """The lists (see list_hash) whose ordinary windows the install `reader` is not handed because of its reads of the
+    trial, so that the trial never gives it one more than it would have had, however long it collects: for a day, the
+    list whose window each of them took the place of, as if it had read that; and for two days, the list it read
+    instead. Without the trial that list's window would have waited a day for this install, and its next one a day
+    more. (Others can have them all the while. It holds when the trial is off, too: what it did before still counts.)"""
+    reads = db.execute("SELECT list, instead, handed_at FROM repeat_trial WHERE platform = ? AND contributor_id = ? AND "
+                       "handed_at > ?", (platform, reader, now - 2 * COPY_SECONDS)).fetchall()
+    return {name for name, _, _ in reads} | {instead for _, instead, at in reads if at > now - COPY_SECONDS}
+
+
 def trial_counts(db, now):
     """For each wait of the trial, its reads: handed out, answered (fresh, copy, other), still out (they may yet be
     answered) and expired (they got no answer in time)."""
@@ -1655,10 +1666,10 @@ def trial_read(db, platform, reader, now):
     the install that read the one before.) While it is on, an install that is being handed an ordinary deeper window
     gets one of the trial's in its place, at most one in an answer: the window that follows on from this install's own
     read of a list (fetched afresh, all it was asked for), whose report arrived TRIAL_WAITS minutes before (and
-    TRIAL_SPREAD seconds at most). Only the order it reads windows in changes: it gets no more of them, as TRIAL_STOCK
-    others must be waiting for it. Each list has one of the waits, by its hash, and is tried once; none is tried when
-    the install may have restarted League since its read. How the answers count: see take_trial. This is all decided
-    inside `work`'s write lock, from what the database holds, so it holds for all of gunicorn's workers together.
+    TRIAL_SPREAD seconds at most). Only the order it reads windows in changes: it gets no more of them (see kept_out).
+    Each list has one of the waits, by its hash, and is tried once; none is tried when the install may have restarted
+    League since its read. How the answers count: see take_trial. This is all decided inside `work`'s write lock, from
+    what the database holds, so it holds for all of gunicorn's workers together.
     Returns the window to hand out (as `hand` takes one) and what repeat_trial keeps of it, or None."""
     if trial_setting(db) != "1":
         return None
@@ -1675,20 +1686,17 @@ def trial_read(db, platform, reader, now):
         wait = TRIAL_WAITS[int(name[:8], 16) % len(TRIAL_WAITS)]
         if (wait in waits and wait * 60 <= now - read_at < wait * 60 + TRIAL_SPREAD and read_at - RESTART_MARGIN > restarted
                 and not db.execute("SELECT 1 FROM repeat_trial WHERE list = ?", (name,)).fetchone()):
-            copied = now - COPY_SECONDS
-            waiting = db.execute(TRIAL_WAITING, (platform, now, now, reader, copied, reader, copied, TRIAL_STOCK + 1))
-            # (the one it takes the place of, and TRIAL_STOCK more)
-            return {"window": window, "kept": (name, wait, earlier, read_at, older_than, window[-1])} if (
-                waiting.fetchone()[0] > TRIAL_STOCK) else None
+            return {"window": window, "kept": (name, wait, earlier, read_at, older_than, window[-1])}
     return None
 
 
-def start_trial(db, platform, reader, now, trial, job):
-    """Keep that this read of the trial (see trial_read) went out to the install `reader` with this token."""
+def start_trial(db, platform, reader, now, trial, job, instead):
+    """Keep that this read of the trial (see trial_read) went out to the install `reader` with this token, in place of a
+    window of the player `instead`'s list."""
     name, wait, earlier, read_at, older_than, begin = trial["kept"]
-    db.execute("INSERT INTO repeat_trial(list, job, platform, contributor_id, wait, earlier, earlier_at, older_than, begin, "
-               "handed_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-               (name, job, platform, reader, wait, earlier, read_at, older_than, begin, now))
+    db.execute("INSERT INTO repeat_trial(list, job, platform, contributor_id, wait, instead, earlier, earlier_at, older_than, "
+               "begin, handed_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               (name, job, platform, reader, wait, list_hash(platform, instead), earlier, read_at, older_than, begin, now))
 
 
 def trial_kind(report, begin, older_than):
