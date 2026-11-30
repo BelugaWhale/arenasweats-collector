@@ -19,7 +19,7 @@ Live at `https://arenasweats.lol/collector/` on the website server.
   the moment a game starts, and drops work it held past the 15 minutes. A match nobody
   could fetch after 6 tries is set apart and not asked for again.
 - **Nothing from before the season.** Lists are read back to the season's start only, and
-  an older match that is sent anyway is not kept. The start is 2026-10-06 UTC until
+  an older match that is sent anyway is not kept. The start is 2026-10-09 UTC until
   changed with `policy --season-start`. Moving it earlier makes every list read so far due
   again at once, back to the new date.
 - **A list is read in one request, and the first request decides how much of it a client
@@ -706,7 +706,7 @@ python server/ingest.py keys --history NAME   # each change of what one install 
 python server/ingest.py newcomers --days 7    # how far the installs that signed up in 7 days got, and where the others stopped
 python server/ingest.py disable-key NAME
 python server/ingest.py purge NAME
-python server/ingest.py policy --season-start 2026-10-06
+python server/ingest.py policy --season-start 2026-10-09
 python server/ingest.py policy --off          # every collector pauses within 10 minutes
 python server/ingest.py policy --fast off     # fast-mode collectors go back to the normal pace (--delay)
 python server/ingest.py policy --fast-delay 1 # fast mode keeps at least 1 s between requests (default 0.4)

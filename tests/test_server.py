@@ -2556,7 +2556,7 @@ class Policy(ServerCase):
         headers = {"Authorization": "Bearer " + self.key}
         self.assertEqual(self.client.get("/v1/policy", headers=headers).get_json(),
                          {"enabled": True, "delay": 2.0, "fast": True, "fast_delay": 0.2, "fast_flight": 4,
-                          "message": "", "season_start": ingest.date_ms("2026-10-06")})
+                          "message": "", "season_start": ingest.date_ms(ingest.DEFAULT_SEASON_START)})
         self.admin("policy", "--off", "--delay", "5", "--message", "back soon", "--season-start", "2027-01-15",
                    "--fast", "off", "--fast-delay", "1.5", "--fast-flight", "2")
         self.assertEqual(self.client.get("/v1/policy", headers=headers).get_json(),

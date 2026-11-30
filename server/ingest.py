@@ -79,7 +79,7 @@ ENTRY_MIN = 1000                 # MB for each new match is only worked out from
 SAME_START_SECONDS = 600         # reports of one LeagueClient put its start at most this far apart (they come minutes late)
 
 ARENA_MODES = {"CHERRY"}
-DEFAULT_SEASON_START = "2026-10-06"   # UTC. Change with: ingest.py policy --season-start YYYY-MM-DD
+DEFAULT_SEASON_START = "2026-10-09"   # UTC. Change with: ingest.py policy --season-start YYYY-MM-DD
 DEFAULT_FAST_DELAY = 0.2         # fast mode's shortest gap between requests, s. Change with: policy --fast-delay S
                                  # (collectors up to 0.3.8 never go under their own 0.4 s, 0.3.9 and later 0.2 s)
 DEFAULT_FAST_FLIGHT = 4          # fast mode's most requests on their way at once. Change with: policy --fast-flight N

@@ -149,7 +149,7 @@ LIST_ENTRY_SECONDS = 0.35   # this much longer for every further match (measured
                             # 0.17 s in the slowest tenth there, 0.25 s on one OC1 client),
 LCU_SECONDS_MAX = 360  # but never more than this (a list of 1,000: 6 minutes, about 80 s on a Chinese client)
 SAVED_SECONDS = 0.3    # a list answered quicker than this came from the client's saved copy, not from Riot's servers
-SEASON_START = "2026-10-06"   # UTC. Nothing older is read. The upload server's date replaces this one.
+SEASON_START = "2026-10-09"   # UTC. Nothing older is read. The upload server's date replaces this one.
 MAX_WORK_GAMES = 50    # most matches to accept from the server in one round
 MAX_WORK_PLAYERS = 20  # most match lists to accept from the server in one round
 WORK_SECONDS = 5       # least time between two requests for work
