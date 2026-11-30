@@ -21,14 +21,15 @@ Windows may warn that the program is from an unknown publisher. Choose "More inf
   you're back in the client and not in a match.
 - **Gentle.** It sends one request about two seconds after the client's last answer (never
   more than one a second), one at a time, and slows down further if the client is busy. A
-  request is for one match, or for up to 1,000 matches of one player's match history at
-  once: their latest, or (when ArenaSweats asks) older ones further down the history. The
-  client can take a minute or more to answer it.
+  request is for one match, or for part of one player's match history: their latest matches,
+  or (when ArenaSweats asks) older ones further down the history. ArenaSweats asks for up to
+  200 matches at once, the most a League client gives, and the program itself never asks for
+  more than 1,000. The client usually answers 200 within a minute.
   ArenaSweats can tell it to slow down or stop, but can never make it go faster or do
   anything else. Only you can, with fast mode.
-- **Fast mode is off unless you turn it on.** Fast mode collects about 2-3 times faster:
-  up to five requests a second, each sent at least 0.2 seconds after the last one was sent,
-  not after its answer. **BETA: Please only use with unimportant accounts for now.**
+- **Fast mode is off unless you turn it on.** Fast mode collects about 2-3 times faster: it
+  starts up to five requests a second, each at least 0.2 seconds after it started the one
+  before, not after its answer. **BETA: Please only use with unimportant accounts for now.**
   On real clients it collected about 2.2 times as many matches an hour as the normal pace
   (version 0.3.7, which kept 0.4 seconds between requests); with 0.2 seconds we estimate
   about 3 times. Up to four requests can be on their way at once, as many as ArenaSweats
@@ -40,7 +41,7 @@ Windows may warn that the program is from an unknown publisher. Choose "More inf
   the normal pace for an hour. It still never runs while you play: when you queue up it
   sends nothing more, and drops the requests that are still on their way. ArenaSweats can
   still slow it down, allow fewer requests at once or switch it off, but can never allow
-  more than four at once, or less than 0.2 seconds between them.
+  more than four at once, or less than 0.2 seconds between starting one and the next.
 - **Your account stays private.** It never reads or sends your password or login. It sends
   Arena match results, your player ID, which is already in your match records, and a
   little about how the collector is running: what it is doing and how fast, how much memory
@@ -75,9 +76,9 @@ Before those questions it asks whether to run as administrator, which League on 
 servers needs (it runs as administrator, and Windows then hides it from other programs),
 counting down 30 seconds; no answer means no, and it asks again at the next start. Just
 before it asks, it starts looking up the newest version at ArenaSweats, for the update
-question. A yes is remembered in `config.json`, and from then on it starts as administrator by itself
-(Windows asks your permission each time); to undo that, start it once with `--no-admin`, or
-delete the `"admin"` line from `config.json`. As administrator it makes exactly the same
-read-only requests, and nothing else.
+question. A yes is remembered in `config.json`, and from then on it starts as administrator
+by itself (Windows asks your permission each time); to undo that, start it once with
+`--no-admin`, or delete the `"admin"` line from `config.json`. As administrator it makes
+exactly the same read-only requests, and nothing else.
 
 MIT licence; see [`LICENSE`](LICENSE).

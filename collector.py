@@ -6,12 +6,13 @@ WHAT IT DOES
      "lockfile" in its folder or, when that cannot be found, the command line
      the client was started with (what Task Manager shows for it).
   2. While you are not playing, slowly asks that client for this season's Arena
-     match history: match lists of players (a player's latest matches, up to 1,000
-     in one request, which the client can take a minute or more to answer), and the
-     full record of Arena matches.
-     Fast mode, which you can turn on at start, sends a request about every
-     0.2 seconds, counted from the last one's start, not its answer, with at
-     most 4 on their way at once (as many as ArenaSweats allows), and fewer
+     match history: match lists of players (a part of one player's history in
+     each request: ArenaSweats asks for up to 200 matches, the most a client
+     gives, and this program never asks for more than 1,000; a client usually
+     answers 200 within a minute), and the full record of Arena matches.
+     Fast mode, which you can turn on at start, starts each request at least
+     0.2 seconds after it started the one before, not after its answer, with
+     at most 4 on their way at once (as many as ArenaSweats allows), and fewer
      whenever the client is slow to answer or fails. BETA: please only use it
      with unimportant accounts for now.
   3. Sends the matches to ArenaSweats (DEFAULT_SERVER below), which tells it which

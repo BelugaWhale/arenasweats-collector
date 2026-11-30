@@ -432,8 +432,8 @@ class FastMode(CollectorCase):
                 texts[path] = " ".join(handle.read().split())
             self.assertNotIn("throwaway", texts[path], path)
             self.assertNotIn("not sure", texts[path], path)
-        self.assertIn("Fast mode collects about 2-3 times faster: up to five requests a second, each sent at least 0.2 "
-                      "seconds after the last one was sent, not after its answer. "
+        self.assertIn("Fast mode collects about 2-3 times faster: it starts up to five requests a second, each at "
+                      "least 0.2 seconds after it started the one before, not after its answer. "
                       "**BETA: Please only use with unimportant accounts for now.**", texts["README.md"])
         self.assertEqual(collector.FAST_MAX_FLIGHT, 4)
 
