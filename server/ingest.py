@@ -1003,8 +1003,8 @@ def season_held(db, platform, now, season, held):
     of any game mode takes the server's next id. So how far the ids went up on a day, times Arena's share of that day's
     games, is the number of Arena matches played. Where the ids were at each midnight is read off the held matches
     either side of it, about 1,500 look-ups in all. The website reads it off the middle match of
-    each hour instead, as ids follow the time a match began only roughly. From 127 times on 15-30 Nov 2026 the two
-    differed by at most 0.06 points."""
+    each hour instead, as ids follow the time a match began only roughly. In 127 comparisons on the real matches of
+    15-30 Nov 2026 the two differed by at most 0.06 points."""
     if not held or platform not in CHINA_SERVERS or utc_day(season // 1000) < PATCH_STARTS[0]:
         return None
     before, last = first_and_last(db, platform, season - LEAD_IN_MS)

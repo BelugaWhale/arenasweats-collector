@@ -576,13 +576,15 @@ played. The share held is the matches held divided by the sum of those days, sin
   with a range 35% wider for those days, until the new one has been measured.
 - **Ids between matches:** where the ids were at each midnight is read off the held matches either
   side of it, and extrapolated before the first and after the last. The website uses the middle match
-  of each hour instead. From 127 times on 15-30 Nov 2026 (the real matches), the two differed by at
-  most 0.06 points. Matches of the 3 days before the season only help to find where it began.
-- **Cost:** on the live database on 30 Nov 2026 (read-only, at a low priority), 33 ms for HN1 and 21 to 35 ms for the
-  other servers, plus 39 ms and 1 to 14 ms to count their matches. Until then it took 0.2 to 0.6 ms and the
-  count took 120 ms for HN1, as MIN and MAX asked for together went through all its matches: 72 ms now,
-  120 ms before. On a local copy of the 685,000 matches it was 6 and 10 ms for HN1. Only index entries and the start
-  of single rows are read, and nothing is locked. `GET /v1/me` works it out again every 5 minutes, for each server and process.
+  of each hour instead. In 127 comparisons on the real matches (five servers, three times a day,
+  15-30 Nov 2026) the two differed by at most 0.06 points, so the rounded figures can differ: 4
+  of them did. Matches of the 3 days before the season only help to find where it began.
+- **Cost:** on the live database on 30 Nov 2026 (read-only, at a low priority), 33 ms for HN1, plus
+  39 ms to count its matches: 72 ms, where it was 120 ms before. (The count asked for MIN and MAX
+  together, which went through all its matches.) For the other servers it is 22 to 48 ms, where it was
+  2 to 46 ms. On a local copy of the 685,000 matches in memory it is 16 ms for HN1 in all. Only index
+  entries and the start of single rows are read, and nothing is locked. `GET /v1/me` works it out
+  again every 5 minutes, for each server and process.
 - **Until 30 Nov 2026** it was judged by what list reads showed, which lean towards the matches
   already held.
 
