@@ -730,6 +730,109 @@ class ProgramList(unittest.TestCase):
         self.assertTrue(ram // 2 < limit and 0 < left < limit, (ram, limit, left))
 
 
+class ClientNumbers(CollectorCase):
+    """The numbers that show whether League runs out of memory on a volunteer's PC, and after how much reading."""
+
+    def test_new_matches_are_counted_in_a_fixed_amount_of_memory(self):
+        # Why: the count runs for days on volunteers' PCs, so one that grew with every match would use up the memory
+        # it is there to watch, and one that counted too many would hide what a new match takes.
+        counter = collector.DifferentMatches()
+        bits, size = counter.bits, len(counter.bits)
+        self.assertEqual(size, 1 << 20)
+        ids = range(7 * 10 ** 9, 7 * 10 ** 9 + 10 ** 8, 170)              # 588,000 different matches of a season
+        counted = counter.add(ids)
+        self.assertTrue(0.96 * len(ids) < counted <= len(ids), counted)
+        self.assertEqual(counter.add(ids[:50000]), 0)                     # listed again: not new
+        counter.clear()
+        self.assertIs(counter.bits, bits)                                 # (no new memory is asked for)
+        self.assertEqual((len(bits), any(bits)), (size, False))
+        self.assertEqual(counter.add([5, 6, 5]), 2)
+
+    def test_what_a_client_gave_starts_again_with_another_client_only(self):
+        # Why: League's memory is judged by the new matches its own run gave: counted over two runs, or lost when
+        # only the connection dropped, it would put a memory limit in the wrong place.
+        made = self.collector(server=StubServer())
+        connect = lambda: collector.read_lockfile(os.path.join(self.league_dir, "lockfile"))
+        first, second, third = self.fake.players[1:4]
+        lists = [set(self.fake.history[player]) for player in (first, second, third)]
+
+        def use(lcu):
+            made.last_lcu, made.lcu = made.lcu or made.last_lcu, None
+            with contextlib.redirect_stdout(io.StringIO()):
+                made.use_client(lcu, self.fake.me, "test")
+
+        def read(player, took=17.0):
+            listed = collector.ListRead(player, 0, 200)
+            made.took = took
+            made.take_list(listed, connect().get(listed.path)[1])
+            return made.client_gave["listed"], made.client_gave["new"]
+        use(connect())
+        self.assertEqual(read(first), (len(lists[0]), len(lists[0])))
+        new = len(lists[0] | lists[1])
+        self.assertLess(new, len(lists[0]) + len(lists[1]))               # (they played matches together)
+        self.assertEqual(read(second), (len(lists[0]) + len(lists[1]), new))
+        self.assertEqual(read(first), (2 * len(lists[0]) + len(lists[1]), new))      # fetched again: listed, not new
+        use(connect())                                                    # only the connection had dropped
+        self.assertEqual(made.client_gave["new"], new)
+        use(collector.Lcu(self.fake.port, "another-start", "http"))       # the client was started again
+        self.assertEqual(made.client_gave, {})
+        self.assertEqual(read(third, took=0.05), (0, 0))                  # what its saved copy holds is not new to it,
+        self.assertEqual(read(third), (len(lists[2]), 0))                 # also not when it is listed afresh
+        self.assertEqual(read(first)[1], len(lists[0] - lists[2]))        # the matches of before are new to it again
+
+    def look(self, watch, *programs, left=4 << 30):
+        """One look, 5 seconds later, at these programs: (process id, name, when it started, private MB, processor
+        seconds), with that much memory left to the PC."""
+        self.clock.sleep(5)
+        table = {pid: collector.Running(pid, name, self.real_start + start, 0, size << 20, 9, cpu)
+                 for pid, name, start, size, cpu in programs}
+        with unittest.mock.patch.object(collector, "process_table", lambda: table), \
+                unittest.mock.patch.object(collector, "pc_memory", lambda: (90, 16 << 30, 20 << 30, left)), \
+                self.assertLogs(collector.log, "INFO"):
+            collector.log.info("look")
+            watch.look(lambda: "testing")
+
+    def test_an_ending_of_the_client_is_counted_with_what_the_look_before_showed(self):
+        # Why: these numbers are the only sign of League running out of memory on a volunteer's PC; an ending missed,
+        # or given another client's numbers, would put a memory limit in the wrong place.
+        made = self.collector(server=StubServer())
+        watch, began = made.watch, self.clock.now()
+        me, window = (os.getpid(), "collector.exe", 0, 45, 9.0), (77, "LeagueClientUx.exe", 0, 300, 70.0)
+        league = lambda start, size, cpu: (4141, "LeagueClient.exe", start, size, cpu)
+        self.look(watch, me, window, league(began - 6000, 900, 50.0))
+        made.client_gave.update(listed=27359, new=20512)
+        self.clock.sleep(12000)
+        self.look(watch, me, window, league(began - 6000, 9480, 60.5), left=210 << 20)
+        self.assertEqual((watch.endings, watch.peak, watch.client_cpu), (0, [45, 9480], 10.5))
+        # It ends and starts again between two looks, with the same process id (and its window programs go on). Before
+        # the next look this program connects to the new one, so it counts from 0 again.
+        restarted = self.clock.now() + 2
+        made.client_gave = collections.Counter(listed=200, new=180)
+        self.look(watch, me, window, league(restarted, 600, 1.5))
+        ending = [300, 9480, 210, 27359, 20512]
+        self.assertEqual((watch.endings, watch.ending), (1, ending))
+        self.assertEqual(watch.client_cpu, 12.0)
+        report = made.pace_report()
+        self.assertEqual((report["ended"], report["peak"], report["cpu"][1]), ([1] + ending, [45, 9480], 12000))
+        self.assertEqual((report["pc"][3], report["client"][2], report["new"]), (210, 200, 180))
+        self.look(watch, me, window, league(restarted, 600, 1.5))
+        report = made.pace_report()                                       # each ending is told once
+        self.assertEqual((report["ended"], report["peak"], report["cpu"][1]), ([0] * 6, [45, 600], 0))
+        self.look(watch, me)                                              # this one ends (after 10 s),
+        self.assertEqual((watch.endings, watch.ending), (1, [0, 600, 4096, 200, 180]))
+        self.assertEqual(made.pace_report()["client"], [0, 0, 0, 0])      # (nothing is connected: nothing was given)
+        self.look(watch, me, (5151, "LeagueClient.exe", self.clock.now(), 700, 1.0))      # and one this program never
+        self.assertEqual((made.pace_report()["client"], made.client_gave["new"]), ([0, 0, 0, 0], 180))    # connects to
+        self.look(watch, me)
+        self.assertEqual((watch.endings, watch.ending), (1, [0, 700, 4096, 0, 0]))        # has none of its numbers
+        self.look(watch)                                                  # a list that cannot be read is no ending,
+        self.look(watch, me, (6161, "LeagueClient.exe", self.clock.now(), 700, 1.0))
+        self.look(watch, left=3 << 20)
+        self.assertEqual(watch.endings, 1)
+        self.look(watch, me)                                              # and the memory left is that of the look
+        self.assertEqual((watch.endings, watch.ending), (2, [0, 700, 3, 0, 0]))           # just before, all the same
+
+
 class ClientPrograms(CollectorCase):
     """The Tencent client: its lockfile is empty, so the port and password come from
     LeagueClientUx's command line. Windows' list of running programs is pretend here."""
@@ -881,6 +984,12 @@ class ClientPrograms(CollectorCase):
         self.assertGreater(me.memory, 1 << 20)
         self.assertGreater(me.private, 1 << 20)
         self.assertGreater(me.handles, 0)
+        begins = time.process_time()                # its processor time is the one Windows says of this program
+        while time.process_time() - begins < 0.5:
+            pass
+        spent = self.original_process_table()[os.getpid()].cpu
+        self.assertAlmostEqual(spent, time.process_time(), delta=0.2)
+        self.assertGreater(spent - me.cpu, 0.3)
 
     original_process_table = staticmethod(collector.process_table)
 

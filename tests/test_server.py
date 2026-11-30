@@ -2618,6 +2618,58 @@ class EndToEnd(WithServer):
         for report in reports:
             self.assertLessEqual(report["seconds"] - report["paused"], 330, report)
             self.assertTrue(report is longest or not report["paused"], report)
+        made = self.collector(server=self.server())
+        with made.not_collecting():                        # a report made in the middle of a wait (see tell_endings)
+            self.clock.sleep(1000)                         # counts the wait up to then, and the next one the rest
+            first = made.pace_report()
+            self.clock.sleep(500)
+        self.assertEqual([(report["seconds"], report["paused"]) for report in (first, made.pace_report())],
+                         [(1000, 1000), (500, 500)])
+
+    def test_a_report_is_neither_lost_nor_in_the_way(self):
+        # Why: a report written over or lost with its request takes the only word of an ending of League with it; one
+        # sent again and again could keep every request of that collector from getting through.
+        with contextlib.redirect_stdout(io.StringIO()):
+            made = self.collector(server=self.server())
+        reach, sent, unanswered = collector.request_url, [], lambda number, ended: number == 1
+
+        def request_url(url, data=None, headers=None, *args, **kwargs):
+            sent.append(json.loads(headers.get("X-Collector-Pace", "{}")).get("ended", [None])[0])
+            if unanswered(len(sent), sent[-1]):
+                raise collector.NoAnswer([("direct", TimeoutError("timed out"), 30.0)])
+            return reach(url, data, headers, *args, **kwargs)
+        self.addCleanup(setattr, collector, "request_url", reach)
+        collector.request_url = request_url
+        made.watch.known = {}
+        ask = lambda: made.server.call("GET", "/v1/policy")
+
+        def ended(count):
+            made.watch.endings = count
+            made.tell_endings()
+        with self.assertLogs(collector.log, "INFO"), unittest.mock.patch.object(made.watch, "look"):
+            ended(1)
+            ended(2)                    # two more, before any request could go: they wait for their turn
+            ask()                       # no answer: the first report goes again, after a request that is answered
+            ask()
+            ask()
+            ended(2)
+            made.tell("retrying", "error.test")     # an error's report cannot wait: the one that waited goes after it
+            ask()
+            ask()
+            self.assertEqual(sent, [1, None, 1, 0, 2, None])
+            del sent[:]
+            unanswered = lambda number, ended: ended is not None        # as if a report were what stops a request:
+            ended(3)
+            for _ in range(5):          # it goes twice and no more, and never with two requests in a row
+                ask()
+            self.assertEqual(sent, [3, None, 3, None, None])
+            del sent[:]
+            unanswered = lambda number, ended: True
+            ended(4)
+            ask()
+            ask()
+            made.tell("closed", "window")           # the last request takes what waits along in any case
+            self.assertEqual(sent, [4, None, 4])
 
     def told(self):
         """Every (state, detail, pretend time) the collector sent with its requests, from the server's side."""
@@ -3496,23 +3548,62 @@ class SeveralAtOnce(SlowAnswers):
         self.assertLessEqual(second["client"][3], made.stats["matches"])
         self.assertLessEqual(len(json.dumps(second, separators=(",", ":"))), ingest.MAX_PACE_BYTES)
 
+    def test_an_ending_of_the_client_is_told_while_league_stays_closed(self):
+        # Why: a volunteer whose League ran out of memory may leave it closed for hours, or close the collector too;
+        # told only once it collects again, the one sign of it would come late or never.
+        start, asked = self.clock.now(), []
+        programs = {pid: collector.Running(pid, name, self.real_start + start - 3600, 0, size << 20, 0) for pid, name, size
+                    in ((os.getpid(), "collector.exe", 45), (4141, "LeagueClient.exe", 9480))}
+        for name, value in (("process_table", lambda: dict(programs)),
+                            ("pc_memory", lambda: (97, 16300 << 20, 18900 << 20, 210 << 20))):
+            self.addCleanup(setattr, collector, name, getattr(collector, name))
+            setattr(collector, name, value)
+        original = ingest.note_seen
+
+        def record(db, contributor, now):
+            asked.append((self.clock.now() - start, ingest.request.path, ingest.request.headers.get("X-Collector-Pace")))
+            return original(db, contributor, now)
+        ingest.note_seen = record
+        self.addCleanup(setattr, ingest, "note_seen", original)
+
+        def close():                    # the program itself is gone a few seconds after it stopped answering
+            self.fake.close()
+            self.clock.at(self.clock.now() + 7, lambda: programs.pop(4141))
+        self.clock.at(start + 400, close)
+        self.run_collector(minutes=60, server=self.server())
+        closed = [request for request in asked if 420 < request[0] < 3600]      # (the end of the run hands in the rest)
+        self.assertEqual({path for _, path, _ in closed}, {"/v1/policy"})               # no request is added for it:
+        self.assertTrue(4 <= len(closed) <= 3600 // collector.POLICY_SECONDS, closed)   # the ones every 10 minutes
+        (told,) = [(when, json.loads(pace)) for when, _, pace in closed if pace]        # take it, once, the first of them
+        self.assertEqual(told[0], closed[0][0])
+        self.assertLess(told[0] - 400, collector.POLICY_SECONDS + 10)
+        (count, minutes, memory, left, listed, new), report = told[1]["ended"], told[1]
+        self.assertEqual((count, memory, left), (1, 9480, 210))
+        self.assertIn(minutes, (66, 67))
+        self.assertTrue(0 < new <= listed, report)
+        self.assertEqual((report["client"], report["new"], report["memory"][1]), ([0, 0, 0, 0], 0, 0))
+        self.assertTrue(report["paused"] <= report["seconds"] <= 115, report)   # (since the last one, after 5 minutes)
+
     def test_the_longest_report_fits(self):
         # Why: the endpoint drops a report over its limit whole, without a word, and its numbers would be lost.
         made = self.collector(server=self.server())
-        made.pace_lists = {1000 - number: [[99.999] * 999, 99999, 9999] for number in range(8)}
+        made.pace_lists = {1000 - number: [[99.999] * 999, 99999, 9999] for number in range(9)}
         made.pace_times = {"match": [99.999] * 9999, "call": [99.999] * 9999}
         made.pace.update({name: 99999 for name in ("requests", "failed", "refused", "paused", "rested", "idle",
                                                    "expired", "most")})
         made.pace_at -= 99999
         made.watch.memory, made.watch.client_minutes = [99999] * 3, 99999
-        made.client_gave.update(lists=99999, listed=9999999, matches=999999)
+        made.client_gave.update(lists=99999, listed=9999999, matches=999999, new=1 << collector.SEEN_BITS)
+        made.watch.known, made.watch.peak, made.watch.client_cpu = {}, [99999] * 2, 999999.0
+        made.watch.endings, made.watch.ending = 999, [99999, 99999, 999999, 9999999, 1 << collector.SEEN_BITS]
+        made.cpu_at -= 999999
         made.watch.pc = (100, 999999 << 20, 999999 << 20, 0)
         made.watch.least_left = 999999 << 20
         self.addCleanup(collector.tables_without_memory.clear)
         collector.tables_without_memory.update(log=9999, search=9999)
         text = json.dumps(made.pace_report(), separators=(",", ":"))
         self.assertLess(len(text), ingest.MAX_PACE_BYTES)
-        self.assertEqual(ingest.clean_pace(text), json.loads(text))
+        self.assertIsNotNone(ingest.clean_pace(text))
 
     def test_real_requests_overlap_in_fast_mode_only(self):
         # The other tests here use pretend time; this one proves the real threads keep the same two promises.

@@ -145,6 +145,8 @@ OUTBOX_LIMIT = 2000    # stop collecting when this many matches are waiting to u
 UPLOAD_BATCH = 20      # matches per upload
 POLICY_SECONDS = 600   # how often to ask the server whether collection should continue
 PACE_SECONDS = 300     # how often ArenaSweats is told a few numbers about this collector's own pace (see pace_report)
+SEEN_BITS = 23         # the different matches a client's lists gave are counted in 2 to this many bits (1 MB), however
+                       # many there are (see DifferentMatches)
 CHANGE_SECONDS = 10    # before collection starts, a change in why it has not is told at once, but not more often
 RETRY_WAITS = (120, 600, 1800)     # after an unexpected error, wait this long (seconds) and start over: after the
                        # first in a run, the second and the third. One more ends the run. (The first is longer than a
@@ -428,7 +430,7 @@ def query_program(pid, command_line=False):
         k32.CloseHandle(handle)
 
 
-Running = namedtuple("Running", "pid name started memory private handles")
+Running = namedtuple("Running", "pid name started memory private handles cpu", defaults=(0.0,))
 _table_api = None
 TABLE_MAX_BYTES = 64 << 20      # the list of running programs is a few hundred KB to a few MB; never ask for more than this
 
@@ -445,8 +447,9 @@ def next_table_size(size, needed):
 def process_table():
     """Every running program as {process id: Running}, from the list Windows keeps of them (what
     Task Manager shows): its name, when it started (seconds since 1970), its memory (working set)
-    and private memory in bytes, and its handle count. No program is opened for this, so the
-    League client is not touched. Empty off Windows, or when Windows will not say."""
+    and private memory in bytes, its handle count and the processor time it has used (seconds).
+    No program is opened for this, so the League client is not touched. Empty off Windows, or
+    when Windows will not say."""
     global _table_api
     if os.name != "nt":
         return {}
@@ -496,7 +499,8 @@ def process_table():
             name = ctypes.wstring_at(info.NameBuffer, info.NameLength // 2)
         pid = info.UniqueProcessId or 0
         started = info.CreateTime / 1e7 - 11644473600 if info.CreateTime > 0 else 0.0   # 1601 -> 1970
-        table[pid] = Running(pid, name, started, info.WorkingSetSize, info.PrivatePageCount, info.HandleCount)
+        table[pid] = Running(pid, name, started, info.WorkingSetSize, info.PrivatePageCount, info.HandleCount,
+                             (info.UserTime + info.KernelTime) / 1e7)
         if not info.NextEntryOffset:
             break
         offset += info.NextEntryOffset
@@ -1050,16 +1054,30 @@ class ClientWatch:
     programs Windows keeps (nothing is opened for it): every 10 minutes their process ids, how long
     they have run, their memory, the collector's own and the PC's, and, within seconds, when one of
     them closes or starts, with what the collector was doing then. So a report of the client closing
-    comes with data. It also keeps the memory numbers for ArenaSweats (see pace_report)."""
+    comes with data. It also keeps the numbers about memory, processor time and LeagueClient's
+    endings for ArenaSweats (see pace_report)."""
 
-    def __init__(self, now, wall):
-        self.now, self.wall = now, wall
-        self.known = None            # process id -> Running: the client's programs at the last look
+    def __init__(self, now, wall, gave):
+        """`gave`: a function that gives what the client in use gave so far (Collector.client_gave: "listed", "new")."""
+        self.now, self.wall, self.gave = now, wall, gave
+        self.known = None            # process id -> Running: the client's programs at the last look that gave the list,
+        self.known_at = 0.0          # and when that was (wall)
         self.looked_at = self.described_at = float("-inf")
         # For pace_report. At the last look, when it gave the list (else None): the private memory, in MB, of this
         # program, LeagueClient and its window programs (0: not running), and how many minutes LeagueClient has run.
         self.memory = self.client_minutes = None
-        self.pc = self.least_left = None    # pc_memory at the last look; the least left at a look since the last report
+        self.pc = None               # pc_memory at the last look
+        self.gave_then = (None, 0, 0)    # gave() at the last look, and its "listed" and "new" as they were then
+        self.over = None             # gave() of the LeagueClient that ended last: it says nothing about a later one
+        self.start_count()
+
+    def start_count(self):
+        """What is counted from one report to the next starts again (see pace_report)."""
+        self.peak = self.memory[:2] if self.memory else None    # the most private memory at a look, in MB: this
+        self.least_left = self.pc[3] if self.pc else None       # program, LeagueClient; the least memory left to the PC
+        self.client_cpu = 0.0               # processor time LeagueClient used (s)
+        self.endings = 0                    # how often a LeagueClient ended, and what the last look before the latest
+        self.ending = [0, 0, 0, 0, 0]       # ending showed (see count_endings)
 
     def tick(self, doing):
         if self.now() - self.looked_at >= WATCH_SECONDS:
@@ -1075,6 +1093,9 @@ class ClientWatch:
     def look(self, doing):
         """`doing`: a function that says what the collector is doing."""
         last_look, self.looked_at = self.looked_at, self.now()
+        last_pc, (last_gave, *last_counts) = self.pc, self.gave_then
+        gave = self.gave()
+        self.gave_then = (gave, gave["listed"], gave["new"])
         self.memory = self.client_minutes = None
         self.pc = pc_memory()
         if self.pc:
@@ -1087,10 +1108,17 @@ class ClientWatch:
         windows = [p for p in client.values() if p.name.lower() != MAIN_PROGRAMS[0]]
         self.memory = [round(sum(p.private for p in programs) / 2 ** 20)
                        for programs in ([p for p in table.values() if p.pid == os.getpid()], main, windows)]
-        self.client_minutes = max([int(self.wall() - p.started) // 60 for p in main], default=0)
+        self.client_minutes = max([self.minutes(p, self.wall()) for p in main], default=0)
+        self.peak = [max(sizes) for sizes in zip(self.peak or (0, 0), self.memory)]
         if self.known is not None:
             def gone(p):
                 return p.pid not in client or client[p.pid].started != p.started
+            for p in main:              # (one that started since the last look used all its time since then)
+                last = self.known.get(p.pid)
+                self.client_cpu += p.cpu - (last.cpu if last and last.started == p.started else 0.0)
+            ended = [p for p in self.known.values() if p.name.lower() == MAIN_PROGRAMS[0] and gone(p)]
+            if ended:
+                self.count_endings(ended, last_pc, last_gave, last_counts)
             closed = [p for p in self.known.values() if p.name.lower() in MAIN_PROGRAMS and gone(p)]
             opened = [p for p in client.values() if p.name.lower() in MAIN_PROGRAMS
                       and (p.pid not in self.known or self.known[p.pid].started != p.started)]
@@ -1108,10 +1136,25 @@ class ClientWatch:
                             ", ".join(related) or "none", ", ".join(crash) or "none")
             for p in opened:
                 log.info("League client program started: %s (pid %d)", self.name(p), p.pid)
-        self.known = client
+        self.known, self.known_at = client, self.wall()
         if self.now() - self.described_at >= CLIENT_LOG_SECONDS:
             self.described_at = self.now()
             self.describe(client, doing)
+
+    @staticmethod
+    def minutes(program, at):
+        return max(0, int(at - program.started) // 60)
+
+    def count_endings(self, ended, pc, gave, counts):
+        """These LeagueClients ended (there is hardly ever more than one; another may run in its place by now). Whether
+        one crashed or was closed cannot be seen from here. Kept is what the last look before that showed: how many
+        minutes it had run, its private memory and the memory left to the PC (MB), and the matches its lists gave, all
+        and new ones (`counts`). Those are 0 for one that this program did not connect to."""
+        program = max(ended, key=lambda p: p.private)
+        self.endings += len(ended)
+        self.ending = [self.minutes(program, self.known_at), round(program.private / 2 ** 20),
+                       pc[3] // 2 ** 20 if pc else 0] + (counts if gave is not self.over else [0, 0])
+        self.over = gave
 
     def describe(self, client, doing):
         parts = ["%s pid %d up %s, memory %s, private %s, %d handles"
@@ -1188,6 +1231,34 @@ def describe(game):
 def request_kind(path):
     """Which kind of match-history request an address is: a match list ("list") or a match ("match")."""
     return "match" if "/games/" in path else "list"
+
+
+class DifferentMatches:
+    """Counts different matches in a fixed 2 ** SEEN_BITS bits (1 MB), however many there are. Each match id belongs to
+    one bit; a match whose bit is set counts as one that was there before. Now and then two matches share a bit, so it
+    counts too few: of 30,000 different matches about 0.2% are missed, of 100,000 0.6%, of 300,000 1.8%, of 500,000
+    2.9% and of a million 5.8%. It can never count too many. The memory is taken once, at start: clearing it needs no
+    more, also when the PC has none left."""
+
+    def __init__(self):
+        self.bits = bytearray(2 ** SEEN_BITS // 8)
+
+    def add(self, ids):
+        """Returns how many of these match ids were not there before."""
+        new = 0
+        for value in ids:
+            # Multiplying by this number and keeping the top bits spreads ids that follow each other evenly.
+            place = (value * 0x9E3779B97F4A7C15 & 0xFFFFFFFFFFFFFFFF) >> (64 - SEEN_BITS)
+            byte, bit = place >> 3, 1 << (place & 7)
+            if not self.bits[byte] & bit:
+                self.bits[byte] |= bit
+                new += 1
+        return new
+
+    def clear(self):
+        empty = bytes(4096)
+        for start in range(0, len(self.bits), len(empty)):
+            self.bits[start:start + len(empty)] = empty
 
 
 class ListRead:
@@ -1718,7 +1789,9 @@ class Server:
         log.info("network: %s", network_setup(self.url))
         self.fast = False           # the user turned fast mode on: "_fast" is added to the state sent
         self.pace = None            # numbers about this collector's own pace (Collector.pace_report): the next
-                                    # request takes them along, once
+                                    # request takes them along. When it gets no answer, they go along once more,
+        self.hold_pace = False      # after a request without them has been answered, so they can never be what
+        self.pace_again = False     # keeps the requests from getting through
 
     def call(self, method, path, payload=None, timeout=30):
         """Returns (status, parsed JSON or None, seconds the server asked us to wait).
@@ -1726,7 +1799,9 @@ class Server:
         headers = {"Accept": "application/json", "User-Agent": "arenasweats-collector/" + VERSION,
                    "X-Collector-State": self.state + ("_fast" if self.fast else ""), "X-Collector-Detail": self.detail}
         self.told = (self.state, self.detail)
-        pace, self.pace = self.pace, None
+        pace = None
+        if not self.hold_pace:
+            pace, self.pace = self.pace, None
         if self.key:
             headers["Authorization"] = "Bearer " + self.key
             if pace:
@@ -1738,10 +1813,15 @@ class Server:
         try:
             status, raw, answer_headers = request_url(self.url + path, body, headers, method, timeout=timeout)
         except NoAnswer as error:
-            self.problem = error.tries
+            self.problem, self.hold_pace = error.tries, True
+            if pace:
+                self.pace = self.pace or (None if self.pace_again else pace)
+                self.pace_again = not self.pace_again
             log.warning("%s %s got no answer: %s", method, path, error)
             return 0, None, 0
-        self.problem = []
+        self.problem, self.hold_pace = [], False
+        if pace:
+            self.pace_again = False
         retry = answer_headers.get("Retry-After")
         wait = int(retry) if retry and re.fullmatch(r"[0-9]{1,5}", retry) else 0
         return status, parse_json(raw), min(3600, wait)
@@ -1837,7 +1917,11 @@ class Collector:
         self.pace_times = {"match": [], "call": []}                             # answer times (s)
         self.pace_lists = {}               # ... and per size of list asked for: [answer times, matches listed, saved copies]
         self.client_gave = Counter()       # ... and what the client in use gave since we connected to it: "lists" it
-                                           # fetched afresh, the matches "listed" in them, "matches" in full
+                                           # fetched afresh, the matches "listed" in them, how many of those were "new"
+        self.client_matches = DifferentMatches()    # (no list of it had given them since then), "matches" in full
+        self.cpu_at = time.process_time()  # ... and the processor time this program had used then
+        self.waiting_since = None          # when a wait that counts as paused began, or was last counted (not_collecting)
+        self.no_memory = False             # a report says there was no memory for the list of programs: still to be said
         self.next_allowed = 0.0            # earliest time of the next match-history request
         self.failures = 0                  # match-history requests that failed in a row
         self.busy_at = float("-inf")       # last time the client was seen busy
@@ -1856,7 +1940,8 @@ class Collector:
         self.owed = {}                     # match id -> list entry, for matches still to be fetched after a failure
         self.last_said, self.last_status, self.described = None, now(), False
         self.said_working = False          # it has said that it works, which it does once a run (see gate)
-        self.watch, self.last_lcu = ClientWatch(now, wall), None     # for the log and pace_report: the client's programs
+        self.watch = ClientWatch(now, wall, lambda: self.client_gave)    # for the log and pace_report: the client's
+        self.last_lcu = None               # programs; and the client used last
         self.idle_at = float("-inf")       # last time the client was seen idle
         self.ended = False                 # why it stops has been told to ArenaSweats (tell_end)
         self.retries = 0                   # how often it has started over after an unexpected error (see RETRY_WAITS)
@@ -1932,13 +2017,21 @@ class Collector:
 
     @contextlib.contextmanager
     def not_collecting(self):
-        """Around a wait that may last a while: pace_report counts it as paused, also when the client closes in it."""
-        began = self.now()
+        """Around a wait that may last a while: pace_report counts it as paused, also when the client closes in it. (A
+        report made in the middle of it counts the wait up to then.)"""
+        self.waiting_since = self.now()
         try:
             yield
         finally:
-            if self.now() - began >= 1:
-                self.pace["paused"] += self.now() - began
+            self.count_wait()
+            self.waiting_since = None
+
+    def count_wait(self):
+        """Count the wait that is on, if any, as paused up to now (see not_collecting)."""
+        if self.waiting_since is not None:
+            waited, self.waiting_since = self.now() - self.waiting_since, self.now()
+            if waited >= 1:
+                self.pace["paused"] += waited
 
     # -- main loop -----------------------------------------------------------
     def run(self):
@@ -1987,6 +2080,7 @@ class Collector:
             log.warning("client gone: %s. Collector: %s", error, self.doing())
             self.last_lcu, self.lcu = self.lcu, None
             self.watch.look(self.doing)     # which of the client's programs are still running
+            self.tell_endings()
             self.say(both("The League client closed. Waiting for it to open again.",
                           "英雄联盟客户端已关闭，等待它重新打开。"))
             with self.not_collecting():
@@ -2098,6 +2192,7 @@ class Collector:
         last = self.last_lcu
         if last is None or (lcu.base, lcu.headers) != (last.base, last.headers):     # not the same client again
             self.client_gave = Counter()
+            self.client_matches.clear()
         self.lcu = lcu
         self.set_state("collecting")
         if puuid != self.me:
@@ -2224,13 +2319,13 @@ class Collector:
             self.gate()     # nothing is read or taken on while you play (a pause hands in first: see hand_in)
         if self.failures:
             self.heartbeat("client_failing")
-        if self.now() - self.pace_at >= PACE_SECONDS:
-            report = self.pace_report()
-            self.server.pace = json.dumps(report, separators=(",", ":"))
-            if any(report["nomem"]):
-                self.say(both("Windows had no memory left when the collector looked at the running programs, so this PC "
-                              "may be out of memory. Collection goes on.",
-                              "采集器查看正在运行的程序时，Windows 已经没有可用内存，这台电脑的内存可能不足。采集会继续。"))
+        if self.now() - self.pace_at >= PACE_SECONDS and self.server.pace is None:
+            self.send_numbers()
+        if self.no_memory:
+            self.no_memory = False
+            self.say(both("Windows had no memory left when the collector looked at the running programs, so this PC "
+                          "may be out of memory. Collection goes on.",
+                          "采集器查看正在运行的程序时，Windows 已经没有可用内存，这台电脑的内存可能不足。采集会继续。"))
         self.send_matches()
         self.ask_ahead()
         self.start_request()
@@ -2707,13 +2802,15 @@ class Collector:
         # Fewer than asked for: the end of the list (or a smaller saved copy). One too old: `since` is reached.
         read.more = len(games) >= read.count and len(fresh) == len(games) and not read.cached
         times = self.pace_lists.setdefault(read.count, [[], 0, 0])      # for pace_report
-        if saved:
+        new = self.client_matches.add(filter(None, map(match_id, games)))
+        if saved:                       # (the client held what is in its saved copy already: none of it counts as new)
             times[2] += 1
         else:
             times[0].append(read.took)
             times[1] += len(games)
             self.client_gave["lists"] += 1
             self.client_gave["listed"] += len(games)
+            self.client_gave["new"] += new
 
     def get_game(self, game_id, platform):
         """Ask the client for one match in full. Returns (the record, None) or (None, why not)."""
@@ -2824,6 +2921,7 @@ class Collector:
         self.set_state(state, detail)
         if not (self.server and self.server.key):
             return
+        self.tell_endings()
         since = self.now() - self.policy_at
         if since >= POLICY_SECONDS or (not self.introduced and since >= CHANGE_SECONDS
                                        and self.server.told != (state, detail)):
@@ -2843,17 +2941,22 @@ class Collector:
         if not (self.server and self.server.key):
             return
         self.set_state(state, detail)
+        waiting = None                      # (a report that still waited for a request goes with the one after this)
         if detail.startswith("error."):     # how much memory was left, above all
             try:
                 self.watch.look(self.doing)
-                self.server.pace = json.dumps(self.pace_report(), separators=(",", ":"))
+                report = json.dumps(self.pace_report(), separators=(",", ":"))
+                waiting, self.server.pace = self.server.pace, report
             except Exception:
                 log.exception("the last numbers cannot go with it")
+        self.server.hold_pace = False       # (this may be the last request: the numbers that wait go with it)
         try:
             status, _, _ = self.server.call("GET", "/v1/policy", timeout=5)     # not keeping the person waiting
             log.info("told ArenaSweats: %s %s (status %s)", state, detail, status)
         except Exception:
             log.exception("could not tell ArenaSweats: %s %s", state, detail)
+        if waiting:
+            self.server.pace = self.server.pace or waiting
 
     def closing(self, event):
         """Windows is closing the window (event 2), or the user signs out or Windows shuts down (5, 6): tell
@@ -2937,6 +3040,20 @@ class Collector:
             return False
         return True
 
+    def send_numbers(self):
+        """Let the next request to ArenaSweats, whichever that is, take the numbers of pace_report up to now along."""
+        report = self.pace_report()
+        self.server.pace = json.dumps(report, separators=(",", ":"))
+        self.no_memory = self.no_memory or any(report["nomem"])
+
+    def tell_endings(self):
+        """After a LeagueClient has ended, let the next request take the numbers along, whichever that is. Otherwise
+        they are only made every PACE_SECONDS while it collects, and League may stay closed for hours. No request is
+        made for it: while it waits, it checks in every POLICY_SECONDS (see heartbeat), and as its window is closed. A
+        report that still waits goes first: the ending is in the next one."""
+        if self.server and self.watch.endings and self.server.pace is None:
+            self.send_numbers()
+
     def pace_report(self):
         """A few numbers about this collector's own pace since the last report, so ArenaSweats can see where
         the time goes. Nothing but counts, seconds and milliseconds:
@@ -2954,8 +3071,18 @@ class Collector:
             most there were
         And what may use up the PC's memory (Windows only, as far as Windows says; whole MB):
           memory: private memory of [this program, the League client (LeagueClient), its window programs]
+          peak: the most private memory that [this program, the League client] used at a look (every WATCH_SECONDS)
+            since the last report
           client: [minutes the client has run; and since this program connected to it, the match lists it fetched
             afresh, the matches they listed, and the matches it gave in full]
+          new: of the matches they listed, the different ones: that no list had given since this program connected to
+            that client (a little too few: see DifferentMatches). Each takes memory in the client (about 0.45 MB on
+            OC1); one listed again takes none.
+          ended: [times a League client ended since the last report; and as the last look before the latest ending
+            showed it: the minutes it had run, its private memory, the PC's memory left (pc's last number then), the
+            matches listed and the new ones, as above]. It may have crashed or been closed: the numbers do not say.
+          cpu: processor time since the last report, in ms, of [this program, the League client (what you do in it
+            included)]: 1,000 is one processor core for a second
           pc: [RAM in use in %, RAM, the most all programs together may take (RAM and page file; less when something
             limits this program, see pc_memory), the least of that left since the last report]
           nomem: times there was no memory to read the list of running programs, [for the log, to find the client]
@@ -2965,6 +3092,7 @@ class Collector:
                 return [0, 0, 0]
             times = sorted(times)
             return [len(times), round(1000 * times[len(times) // 2]), round(1000 * times[len(times) * 9 // 10])]
+        self.count_wait()
         pace, times = self.pace, self.pace_times
         lists = [[size] + answers(seconds) + [listed, saved]
                  for size, (seconds, listed, saved) in sorted(self.pace_lists.items())[:8]]
@@ -2973,16 +3101,24 @@ class Collector:
                   "match": answers(times["match"]), "calls": answers(times["call"]), "paused": int(pace["paused"]),
                   "rested": int(pace["rested"]), "idle": int(pace["idle"]), "expired": pace["expired"],
                   "fast": int(self.fast), "flight": self.flight_limit, "most": pace["most"]}
-        watch = self.watch
+        watch, cpu = self.watch, time.process_time()
         if watch.memory:
-            gave = self.client_gave
+            # (Not connected, and the client used last has ended: another one gave nothing yet.)
+            gave = Counter() if self.lcu is None and self.client_gave is watch.over else self.client_gave
             report["memory"] = watch.memory
             report["client"] = [watch.client_minutes, gave["lists"], gave["listed"], gave["matches"]]
+            report["new"] = gave["new"]
+        if watch.peak:
+            report["peak"] = watch.peak
+        if watch.known is not None:         # (Windows gave the list of running programs)
+            report["ended"] = [watch.endings] + watch.ending
+            report["cpu"] = [round(1000 * (cpu - self.cpu_at)), round(1000 * watch.client_cpu)]
         if watch.pc:
             report["pc"] = [watch.pc[0]] + [size // 2 ** 20 for size in (watch.pc[1], watch.pc[2], watch.least_left)]
         report["nomem"] = [tables_without_memory[purpose] for purpose in ("log", "search")]
         tables_without_memory.clear()
-        watch.least_left = watch.pc[3] if watch.pc else None
+        watch.start_count()
+        self.cpu_at = cpu
         self.pace, self.pace_at, self.pace_lists = Counter(), self.now(), {}
         self.pace_times = {kind: [] for kind in times}
         return report

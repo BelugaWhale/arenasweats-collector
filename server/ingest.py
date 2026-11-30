@@ -55,7 +55,9 @@ GAMES_PER_DAY = 440000           # per key; fast mode's floor (0.2 s between req
                                  # 0.4 s: ~100k a day in fast mode, ~30k normally)
 SIGNUPS_PER_ADDRESS = 10         # new installs one internet address can sign up a day (many homes in China share one)
 SIGNUPS_PER_DAY = 500            # new installs signed up a day in all (close with: policy --signups off)
-MAX_PACE_BYTES = 1000            # a collector's few numbers about its own pace and memory (see note_pace)
+MAX_PACE_BYTES = 1200            # a collector's few numbers about its own pace and PC (see note_pace): more than any report
+                                 # whose numbers are taken (with all of them at their most it is 1,196 long), and well
+                                 # under what a header may have: 8,190 bytes in gunicorn, 8 KB in nginx
 KEEP_PACE_DAYS = 14              # ... are kept this long
 ME_DAYS = 30                     # /v1/me: an install's matches a day for this many days
 ME_CACHE_SECONDS = 300           # ... and its server's numbers, worked out again this often (per worker)
