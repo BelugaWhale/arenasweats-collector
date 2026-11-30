@@ -3716,14 +3716,22 @@ def load_config(folder):
 
 def write_file(path, data):
     """Write a whole file, or leave the one that is there as it was: the new one only gets its name once all of it is
-    on the disk."""
+    on the disk. Windows refuses that while another program, such as a virus scanner, reads the one that is there: then
+    it is tried again for a second."""
     part = "%s.%d.part" % (path, threading.get_ident())
     try:
         with open(part, "wb") as out:
             out.write(data)
             out.flush()
             os.fsync(out.fileno())
-        os.replace(part, path)
+        for left in reversed(range(11)):
+            try:
+                os.replace(part, path)
+                break
+            except PermissionError:
+                if not left:
+                    raise
+                time.sleep(0.1)
     finally:
         if os.path.exists(part):
             os.remove(part)
@@ -4197,7 +4205,7 @@ class DesktopDancer:
     def close(self):
         self.closing = True
         self.wake.set()
-        self.thread.join(5)
+        self.thread.join(2)
 
     # -- everything below happens in the dancer's own thread -----------------------------------------------------
     def run(self):
@@ -5067,6 +5075,7 @@ class Window:
         # What is shown.
         self.rates, self.level, self.state, self.working = Rates(), 0, "starting", False
         self.asked, self.beat, self.visible, self.closed = None, 0, False, False
+        self.mistake = None                 # the last one in its own code (window_failed)
         self.drawn, self.hots = {}, {}      # what each part was drawn from; the places that can be clicked
         self.over = self.pressed = None     # the one under the mouse, and the one being pressed
         self.menu = self.box = None         # the open champion menu, the open details
@@ -5121,6 +5130,11 @@ class Window:
         self.every(1000, self.pulse)
         self.every(170, self.sweat)
         self.every(6500, self.blink)
+        if os.name == "nt":
+            # When another program, such as one that shares the screen, asks the window to draw itself just as Tk looks
+            # for its messages, Tk waits for another one without end, and its own timers are none. (Tk 8.6 on Windows
+            # 11 stopped 6 times in 77 s of that.) So Windows sends this thread one every second (WM_TIMER).
+            ctypes.WinDLL("user32").SetTimer(None, 0, 1000, None)
         title_bar(root)
         root.deiconify()
 
@@ -5791,8 +5805,9 @@ class Window:
         return time.perf_counter() - facts["idle_at"] < CLEAR_SECONDS
 
     def guide_dancer(self):
-        """Have the dancer do what it should do now, and keep its place when it was dropped somewhere else."""
-        scene, found = STATES[self.state][1], self.dancer_file
+        """Have the dancer do what it should do now, and keep its place when it was dropped somewhere else. (None
+        without a Collector: a second copy that says the collector already runs must not bring another one.)"""
+        scene, found = STATES[self.state][1] if self.told or self.opts.demo else None, self.dancer_file
         wanted = found + (scene,) if self.dancer_on and scene and found and found[1] == self.champion() else (None,)
         try:
             if wanted != self.guided and (self.dancer or wanted[0]):
@@ -5834,10 +5849,12 @@ class Window:
             self.made.closing(6)                # (Tk does not say whether Windows signs out or shuts down)
 
     def window_failed(self, kind, error, trace):
-        """A mistake in the window's own code: never kept quiet."""
-        log.error("error in the window", exc_info=(kind, error, trace))
-        self.hear("".join(traceback.format_exception(kind, error, trace)))
-        self.unread = True
+        """A mistake in the window's own code: never kept quiet, but said once when it happens again and again."""
+        text = "".join(traceback.format_exception(kind, error, trace))
+        if text != self.mistake:
+            self.mistake, self.unread = text, True
+            log.error("error in the window: %s", text)
+            self.hear(text)
 
     def run(self):
         """Show the window until it is closed. Returns the exit code."""

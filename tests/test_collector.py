@@ -1858,6 +1858,16 @@ class SavedChoices(unittest.TestCase):
         with unittest.mock.patch.object(collector.json, "load", side_effect=PermissionError(13, "cannot be read now")):
             self.assertIn("cannot be read now", self.save(careful=True, dancer_at=[1, 2]))
         self.assertEqual((self.read(), os.listdir(self.tmp.name)), (whole, ["config.json"]))     # nothing left behind
+        tries, replace = [], os.replace
+
+        def busy(source, target):           # (as while a virus scanner reads it: it is free again soon)
+            tries.append(target)
+            if len(tries) < 4:
+                raise PermissionError(13, "another program is using it")
+            replace(source, target)
+        with unittest.mock.patch.object(collector.os, "replace", busy):
+            self.assertEqual(self.save(careful=True, dancer_at=[5, 6]), "")
+        self.assertEqual((collector.load_config(self.tmp.name)["dancer_at"], len(tries)), ([5, 6], 4))
         for damaged in ('{"key": "%s",' % key, "[]"):                           # edited by hand, not quite right
             with open(self.path, "w", encoding="utf-8") as handle:
                 handle.write(damaged)
@@ -2019,7 +2029,11 @@ class WindowFacts(CollectorCase):
         window.told = dict(window.told, failed=True)
         self.assertEqual(window.current(), "stopped")                   # an unexpected error: start it again
         window.told = None
-        self.assertEqual(window.current(), "failed")                    # (such as a second copy)
+        self.assertEqual(window.current(), "failed")                    # (such as a second copy, which gets no dancer)
+        champion = collector.Champion("Teemo", "Teemo", "提莫", "Teemo.dancer", 5, "0" * 64)
+        window.champions, window.dancer_file, window.state = [champion], ("nowhere", champion), "failed"
+        with unittest.mock.patch.object(collector, "DesktopDancer", self.fail):
+            window.guide_dancer()
 
         def broken():
             raise KeyError("a mistake")
@@ -2263,6 +2277,7 @@ class DancerFailures(CollectorCase):
             self.assertEqual((made.stats["uploaded"], len(lines)), (20, 1), lines)
             self.assertIn(why, lines[0])
             self.assertIn(why, window.text)
+            made.close()
             os.remove(os.path.join(self.data_dir, "collector-%s.db" % made.me[:8]))
 
     def test_no_download_or_a_damaged_file_only_says_so(self):
@@ -2391,6 +2406,38 @@ class WindowShown(CollectorCase):
             window.write_details()
         text = window.log_text.get("1.0", "end")
         self.assertTrue(text.rstrip().endswith("line 2499") and len(text) < 120000)
+
+    def test_after_an_error_the_details_open_once_the_window_is_used_and_only_then(self):
+        # Why: they say what went wrong and what to do; but a run can end while its helper plays, and a window that
+        # opened by itself then could come in front of the game.
+        for code, used, opened in ((1, False, False), (1, True, True), (0, True, False)):
+            window = self.window()
+            window.hear("The collector is already running on this computer.\n")
+            window.code = code
+            with unittest.mock.patch.object(window.root, "focus_displayof", lambda: window.root if used else None):
+                window.tick()
+                window.tick()
+            self.assertEqual(bool(window.box), opened, (code, used))
+            if opened:
+                self.assertIn("already running", window.log_text.get("1.0", "end"))
+                window.box.destroy()
+                with unittest.mock.patch.object(window.root, "focus_displayof", lambda: window.root):
+                    window.tick()
+                self.assertFalse(window.box.winfo_exists())         # (closed by its reader: it stays closed)
+            window.close()
+
+    def test_a_mistake_that_happens_again_and_again_is_said_once(self):
+        # Why: the window looks twice a second; a mistake there would push everything else out of the log within hours.
+        window = self.window()
+
+        def broken():
+            raise KeyError("a mistake")
+        with unittest.mock.patch.object(window, "guide_dancer", broken), \
+                self.assertLogs(collector.log, "ERROR") as logged:
+            self.pump(window, lambda: window.text)
+            end = time.monotonic() + 1.7
+            self.pump(window, lambda: time.monotonic() > end)
+        self.assertEqual((len(logged.output), window.text.count("KeyError: 'a mistake'"), window.unread), (1, 1, True))
 
     def test_closing_the_window_tells_arenasweats_once(self):
         # Why: a collector that somebody closed must not look like one that crashed, or that other software stopped.
