@@ -1628,9 +1628,13 @@ def take_report(db, platform, now, season, report, reader):
         depth, turned = max(depth, listed), not whole and not ended and listed >= asked and oldest > read_to
         if ended:
             back = 1                    # back to the season's start
-        elif whole:
+        elif whole and not (saved and listed < asked):
             # As far back as one request goes (2): the client listed what it gives (LIST_CAP at most, whatever was
             # asked for), or fewer (the list's end). No request from the top can see further back.
+            # Not so for a copy that lists fewer than asked for: it goes only as far as the request that made it. A
+            # collector looks at the latest 20 of its own account when it starts, to learn its server, so its client
+            # answers with those 20 when handed its own list. What they show counts, but the list is still to be read
+            # in one request (0): by any other install, or by this one after COPY_SECONDS (see back_fill).
             back = 2
         if (whole or (turned and asked >= LIST_CAP)) and not ended and listed >= asked and pace:
             # It listed all it was asked for: the places after them are the list's next deeper window (see

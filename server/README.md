@@ -56,9 +56,16 @@ Live at `https://arenasweats.lol/collector/` on the website server.
       half as many again, 20 at least.
   - Only a read whose oldest match is from before the season counts as back to the
     season's start (`back` 1). Any other read in one request is as far back as one request
-    goes (`back` 2, with how many it listed in `depth`). A read of 200 whose matches are all
-    newer than the last read stays at that too: no request reaches the ones in between. A
-    shorter one is read in one request again (`back` 0), by another install. A client
+    goes (`back` 2, with how many it listed in `depth`), except one answered from the client's
+    copy with fewer matches than asked for. That is how a helper's own list is answered: at
+    start the collector asks for the latest 20 of its own account, to learn its server, and the
+    client keeps those 20. Their matches count, but the list is still to be read in one request
+    (`back` 0), by any other install at once and by this one after a day. (Before, it was taken
+    for read, 20 deep; on 30 Nov 2026 one list was recorded like that, on TJ100, and it stays
+    so.) A helper who is alone on a server still gets no further than those 20, as each start
+    asks for them again. A read of 200 whose matches are all newer than the last read stays at
+    2 too: no request reaches the ones in between. A shorter one is read in one request again
+    (`back` 0), by another install. A client
     answers every later request for a list from the copy it made at the first, so a list
     is not handed for a read in one request to the install that read it last for a day
     (`COPY_SECONDS`: that also keeps a list a collector up to 0.3.7 read as a page of 20 off

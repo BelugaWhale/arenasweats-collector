@@ -1157,8 +1157,16 @@ class ListsInOneRequest(ServerCase):
         own = self.first("o" * 36, games=0)                               # A list nobody has read, from a client's copy
         self.assertEqual(own["count"], 200)                               # (a collector looks at its own when it starts):
         self.read(own, ids=[903, 904], listed=20, oldest_days=3, took=0.02)
-        self.assertEqual(self.state("o" * 36)[:3], (int(self.now), 2, 20))    # that is a read of what it shows
+        self.assertEqual(self.state("o" * 36)[:3], (int(self.now), 0, 20))    # that is a read of what it shows,
         self.assertEqual(self.db.execute("SELECT SUM(saved), SUM(lists) FROM read_days").fetchone(), (2, 5))
+        # Why: but not of all that one request gives. Taken for that, a helper's own list, the only one there is on a
+        # server with no data, was never read past its latest 20 matches, and nothing showed it.
+        self.assertIsNone(self.item(self.work(block=200), "o" * 36))      # this client would answer from its copy again
+        another = self.add_key("another")
+        other = self.item(self.work(block=200, key=another), "o" * 36)
+        self.assertEqual((other["count"], other["since"]), (200, self.season))
+        self.read(other, ids=list(range(903, 950)), listed=200, oldest_days=40, took=15, key=another)
+        self.assertEqual(self.state("o" * 36)[:3], (int(self.now), 2, 200))
 
     def test_players_read_as_a_page_of_20_are_read_back_first_the_ones_in_the_most_matches(self):
         self.post(self.games)                                             # 20 players in 5 to 12 held matches
