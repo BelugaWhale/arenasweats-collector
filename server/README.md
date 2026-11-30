@@ -547,10 +547,26 @@ Trust covers what a match says, not its size or shape:
   seconds as mostly that), at the normal
   pace after the client pushed back in fast mode, or had nothing to read, and how many requests fast mode
   has on their way at once. Nothing but numbers. They are kept for 14 days; `ingest.py pace` shows them.
-- **What uses up the memory.** A collector after 0.3.11 on Windows adds memory numbers to that report (whole MB),
-  because ten runs on three installs ended with MemoryError on 26-29 Nov 2026 (`error.memoryerror.process_table`)
-  and the cause was not proven:
+  A collector after 0.3.11 makes no new report while one still waits for a request, and sends one whose request got no
+  answer once more, after a request without it was answered. (So the same report can arrive twice.) While it waits for
+  League it makes a report only after a LeagueClient ended, which goes with its next check-in: 10 minutes at most.
+- **What uses up the memory.** A collector after 0.3.11 on Windows adds numbers about the PC to that report (memory in
+  whole MB), because ten runs on three installs ended with MemoryError on 26-29 Nov 2026
+  (`error.memoryerror.process_table`) and the cause was not proven. They come from the looks it takes every 5 seconds
+  at Windows' list of programs and its memory figures. On admin's client (OC1, 30 Nov 2026, not measured on a Tencent
+  one) LeagueClient's private memory grew by about 0.45 MB for each match in a list that was new to it, and was never
+  seen to fall; matches listed again and full match records added nothing.
   - `memory`: private memory of the collector, of LeagueClient and of its window programs;
+  - `peak`: the most private memory of the collector and of LeagueClient at a look since the last report;
+  - `new`: of the matches listed (in `client`), the different ones, that no list had given since the collector
+    connected to that client: what takes memory. Counted in a fixed 1 MB, so a little too few (0.2% of 30,000, 0.6%
+    of 100,000, 1.8% of 300,000, 5.8% of a million), never too many. It starts again when `client` does;
+  - `ended`: how often a LeagueClient ended since the last report (also when another had started by the next look),
+    and what the look before the latest ending showed: the minutes it had run, its private memory, what was left to the
+    PC (as in `pc`; 0 in a report without `pc` is not known), the matches its lists gave and how many were new (0 for
+    one the collector never connected to). **An ending can be a normal close:** nobody can tell it from a crash here;
+  - `cpu`: processor time of the collector and of LeagueClient since the last report, in ms (1,000 is one core for a
+    second). LeagueClient's includes what its owner does in it;
   - `client`: the minutes LeagueClient has run and, since the collector connected to that client, the match lists it
     fetched afresh, the matches they listed and the matches it gave in full. The minutes tell whether two runs of a
     collector used the same client: the second run counts from 0 again, the client does not;
@@ -569,6 +585,27 @@ Trust covers what a match says, not its size or shape:
   grows, it is the collector. If only what is left falls, it is another program. If much is left while `nomem`
   counts, it is none of these: something else stops the collector from getting memory. If the limit itself is far
   below the PC's RAM, something limits the collector.
+
+### How helpers' PCs are doing: `ingest.py pcs`
+
+`ingest.py pcs [--days 2]` prints one line for each install heard from in those days, then what to look at. It opens
+the database for reading only, and also reads one made by an earlier version. It shows no keys, addresses or player
+IDs, only install names. A `-` is a number that install's version does not send, or that is not known.
+
+| column | |
+| --- | --- |
+| collector, LeagueClient | Private memory (MB) in the newest report, and the most at any look in those days. LeagueClient 0: League was closed. |
+| PC RAM, least left | RAM, and the least that was left in those days of the memory all programs together may take (RAM and page file). |
+| new matches | What `new` says of the current run of LeagueClient; `-` when League was closed at the newest report. |
+| MB a new | How much LeagueClient's private memory grew for each new match. Only reports that follow each other about one run of one client (told by its start, by the minutes it has run and by its endings), and one start of the collector (its counts never go down), are compared, the first with the last; all such stretches are added up. Left out (`-`) with fewer than 1,000 new matches in them. Anything else that took memory meanwhile, such as its owner using the client, is in it. |
+| League ended | How often LeagueClient ended. The last column says when the latest ending was told, and what the look before it showed. |
+| no memory | How often there was no memory to read the list of programs. |
+| processor % | Processor time of the collector and of LeagueClient: 100 is one core all the time. |
+| match ms | How quickly League answered matches: the middle of the reports' middle times, and of their slow ones. |
+
+The warnings are limits at the top of `ingest.py` (`WARN_...`): less than 3,072 MB of PC memory left, LeagueClient above
+6,144 MB, the collector above 200 MB, any time there was no memory for the list of programs, and 2 or more endings of
+LeagueClient within 24 hours. They change nothing for any collector.
 
 ## Endpoints
 
@@ -649,6 +686,7 @@ python server/ingest.py repeats               # how clients answered lists they 
 python server/ingest.py policy --on --delay 3 --message "thanks!"
 python server/ingest.py stats                 # per server: matches held, still to fetch, players to read
 python server/ingest.py pace                  # the newest pace numbers installs sent (pace NAME --last 50: one install's)
+python server/ingest.py pcs --days 2          # memory, processor time and League's endings on helpers' PCs, with warnings
 python server/ingest.py export out.jsonl.gz --platform HN1   # records still held here
 python server/ingest.py relay status          # what is waiting for the rankings server, uploads per hour
 python server/ingest.py serve                 # development only

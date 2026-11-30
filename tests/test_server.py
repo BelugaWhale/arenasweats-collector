@@ -161,7 +161,8 @@ class Keys(ServerCase):
                   "lists": [[20, 3, 1700, 1900, 60, 1], [100, 30, 9000, 12000, 2950, 2]],
                   "match": [270, 60, 80], "calls": [60, 950, 1400], "paused": 0, "rested": 0,
                   "idle": 4, "expired": 0, "fast": 1, "flight": 3, "most": 4, "nomem": [2, 1],
-                  "memory": [45, 2310, 812], "client": [95, 118, 21340, 2310], "pc": [88, 16300, 18900, 512]}
+                  "memory": [45, 2310, 812], "client": [95, 118, 21340, 2310], "pc": [88, 16300, 18900, 512],
+                  "new": 20100, "peak": [47, 2400], "ended": [1, 312, 9480, 210, 27359, 20512], "cpu": [2100, 30500]}
         sent = dict(report, name="Somebody#123", calls=[60, 950, "x"], extra={"a": 1})      # only numbers we know stay
         headers["X-Collector-Pace"] = json.dumps(sent)
         self.assertEqual(self.client.get("/v1/policy", headers=headers).status_code, 200)
@@ -174,7 +175,12 @@ class Keys(ServerCase):
                      json.dumps({"lists": [[100, 30, 9000, 12000, 2950]]}), json.dumps({"lists": [[1, 2, 3, 4, 5, "6"]]}),
                      json.dumps({"lists": [[1] * 6] * 9}), json.dumps({"lists": {"100": 1}}),
                      json.dumps({"memory": [45, 2310]}), json.dumps({"pc": [88, "C:\\Users", 18900, 512]}),
-                     json.dumps({"client": {"name": 1}}), json.dumps({"nomem": [1, -1]})):
+                     json.dumps({"client": {"name": 1}}), json.dumps({"nomem": [1, -1]}),
+                     json.dumps({"new": "20100"}), json.dumps({"new": [1]}), json.dumps({"peak": [47]}),
+                     json.dumps({"ended": [1, 312, 9480, 210, 27359]}), json.dumps({"ended": [1, 312, 9480, -1, 0, 0]}),
+                     json.dumps({"ended": [1, 312, 9480, 210, 27359, "LeagueClient.exe"]}),
+                     json.dumps({"cpu": [2100, 10 ** 9 + 1]}), json.dumps({"cpu": [2100, 0.5]}),
+                     json.dumps(dict(report, extra="x" * 1000)), "\x00\xff", "9" * 1000):
             headers["X-Collector-Pace"] = junk
             self.assertEqual(self.client.get("/v1/policy", headers=headers).status_code, 200, junk[:20])
         self.assertEqual(self.count("contributor_pace"), 1)
@@ -187,10 +193,13 @@ class Keys(ServerCase):
         self.assertIn("300 s: 700 requests (1 failed, 0 refused), 3 at once (most 4)", shown)
         self.assertIn("matches 270 x 60 ms (slow 80)", shown)
         self.assertIn("lists of 100: 30 x 9000 ms (slow 12000), 0.092 s a match listed, 2 more from the saved copy", shown)
-        self.assertIn("private MB: collector 45, LeagueClient 2310, its windows 812; LeagueClient up 95 min, and since "
-                      "this collector connected to it 118 lists (21340 matches listed) and 2310 matches; PC: 88% of "
-                      "16300 MB RAM in use, at least 512 MB left of the 18900 MB all programs may take; "
-                      "NO MEMORY for the program list: 2 times for the log, 1 to find the client", shown)
+        self.assertIn("private MB: collector 45, LeagueClient 2310, its windows 812; at most since the report before: "
+                      "collector 47, LeagueClient 2400; LeagueClient up 95 min, and since "
+                      "this collector connected to it 118 lists (21340 matches listed) and 2310 matches; 20100 of the "
+                      "matches listed were new; processor time: collector 2.1 s, LeagueClient 30.5 s; PC: 88% of "
+                      "16300 MB RAM in use, at least 512 MB left of the 18900 MB all programs may take; LeagueClient "
+                      "ENDED 1 times (an ending can be a normal close); the look before the latest showed: up 312 min, "
+                      "9480 MB, 210 MB left to the PC, 27359 matches listed, 20512 of them new; NO MEMORY for the program list: 2 times for the log, 1 to find the client", shown)
         self.assertIn("No pace numbers received from bob.", self.admin("pace", "bob"))
         self.now += (ingest.KEEP_PACE_DAYS + 1) * 86400                    # old ones go when a new one arrives
         headers["Authorization"] = "Bearer " + self.key
@@ -334,6 +343,110 @@ class Keys(ServerCase):
 
     def test_health_check_needs_no_key(self):
         self.assertEqual(self.client.get("/healthz").status_code, 200)
+
+
+class Pcs(ServerCase):
+    """`ingest.py pcs`: what the reports say about helpers' PCs. Admin sets memory limits by it."""
+
+    def send_report(self, key=None, version="0.3.12", minutes_later=5, **numbers):
+        """One report, sent with a check-in, `minutes_later` after the last one."""
+        self.now += 60 * minutes_later
+        report = {"seconds": 300, "requests": 100, "match": [90, 60, 190], "nomem": [0, 0]}
+        headers = {"Authorization": "Bearer " + (key or self.key), "User-Agent": "arenasweats-collector/" + version,
+                   "X-Collector-Pace": json.dumps(dict(report, **numbers))}
+        self.assertEqual(self.client.get("/v1/policy", headers=headers).status_code, 200)
+
+    def client_report(self, up, client, new, lists=1, ended=None, left=9000, **numbers):
+        """A report about a LeagueClient that has run `up` minutes, uses `client` MB and gave `new` new matches."""
+        self.send_report(memory=[31, client, 800], peak=[33, client], client=[up, lists, new + 900, 50], new=new,
+                         pc=[70, 16300, 24500, left], cpu=[3000, 30000], ended=ended or [0] * 6, **numbers)
+
+    def shown(self, name, *args):
+        """The line and the warnings `pcs` prints about one install."""
+        lines = self.admin("pcs", *args).splitlines()
+        (row,) = [line.split() for line in lines if line.startswith(name + " ")]
+        return row, [line.strip() for line in lines if line.startswith("  " + name + ":")]
+
+    def test_memory_for_each_new_match_never_mixes_two_runs_of_the_client(self):
+        # Why: a limit on reading follows from this number, and memory compared over a restart of League, or counted
+        # from a collector started again, would make it many times too small or too big.
+        self.client_report(up=10, client=1500, new=300)
+        self.client_report(up=15, client=1590, new=500)
+        self.assertEqual(self.shown("alice")[0][7], "-")                  # too few new matches to tell
+        for step in range(1, 6):
+            self.client_report(up=15 + 5 * step, client=1590 + 90 * step, new=500 + 200 * step)
+        self.assertEqual(self.shown("alice")[0][2:8], ["31/33", "2040/2040", "16300", "9000", "1500", "0.45"])
+        self.client_report(up=45, client=2040, new=90)                    # the collector was started again, on the
+        self.client_report(up=50, client=2130, new=290)                   # same client; then
+        self.client_report(up=2, client=600, new=3000, ended=[1, 52, 2150, 8000, 1300, 310])      # another client,
+        self.client_report(up=7, client=5000, new=3000, minutes_later=60 * 9)    # one more, whose ending was not told,
+        self.client_report(up=4, client=1000, new=4000)                   # (and once more, 3 minutes later),
+        self.client_report(up=2, client=9000, new=5000, minutes_later=60)      # then one that was started again
+        self.client_report(up=4, client=1000, new=7000, ended=[1, 2, 9000, 8000, 5900, 5000])     # after 3 minutes, as
+        self.client_report(up=9, client=0, new=0)                         # only its ending shows, and League closed
+        self.assertEqual(self.shown("alice")[0][6:8], ["-", "0.45"])      # (900 MB for 2,000)
+
+    def test_what_to_look_at_is_listed_and_nothing_is_changed(self):
+        # Why: these warnings are how admin hears that a volunteer's PC is in trouble: one missed leaves it so, and one
+        # for nothing leads to a limit nobody needs. It is run on the live database, so it must not change a byte of it.
+        self.add_key("bob")
+        bob = self.add_key("carol")
+        self.send_report(key=bob, version="0.3.11", memory="no", minutes_later=0)         # an older version
+        self.client_report(up=90, client=6144, new=9000, left=3072)                       # at the limits: no warnings,
+        ending = [1, 300, 9480, 210, 27359, 20512]
+        self.client_report(up=2, client=700, new=10, left=3072, ended=ending)             # nor for one ending,
+        sent = self.db.execute("SELECT * FROM contributor_pace ORDER BY rowid DESC LIMIT 1").fetchone()
+        self.db.execute("INSERT INTO contributor_pace VALUES(?, ?, ?, ?)", (sent[0], sent[1] + 60) + sent[2:])
+        self.db.commit()                                                                  # which came twice
+        row, warnings = self.shown("alice")
+        self.assertEqual(warnings, [])
+        self.assertEqual(row[:13], ["alice", "0.3.12", "31/33", "700/6144", "16300", "3072", "10", "-", "1", "0",
+                                    "1.0/10.0", "60/190", time.strftime("%m-%d", time.localtime(sent[1]))])
+        self.assertEqual(" ".join(row[14:]), "had run 300 min, 9480 MB, 210 MB of PC memory left, 27359 matches "
+                                             "listed, 20512 new")
+        row, warnings = self.shown("carol")
+        self.assertEqual((row, warnings), (["carol", "0.3.11"] + ["-/-"] * 2 + ["-"] * 5 + ["0", "-/-", "60/190"], []))
+        shown = self.admin("pcs")
+        self.assertIn("Installs heard from in the last 2 days: 2.", shown)                # (not bob)
+        self.assertIn("An ending can be a normal close", shown)
+        self.assertIn("Warnings: none", shown)
+        self.client_report(up=5, client=6145, new=10, left=3071, nomem=[0, 1],
+                           ended=ending, minutes_later=60 * 25)
+        self.assertEqual(self.shown("alice")[1], [                                        # (two, but over a day apart)
+            "alice: only 3071 MB of PC memory left (under 3072)", "alice: LeagueClient used 6145 MB (over 6144)",
+            "alice: no memory to read the list of programs, 1 times"])
+        self.client_report(up=5, client=700, new=10, ended=[1, 600] + ending[2:], minutes_later=60 * 23)
+        self.send_report(memory=[201, 0, 0])
+        self.assertEqual(self.shown("alice", "--days", "7")[1][2:], [
+            "alice: the collector used 201 MB (over 200)", "alice: no memory to read the list of programs, 1 times",
+            "alice: LeagueClient ended 2 times within 24 hours (an ending can be a normal close)"])
+        for private in (self.key, bob, "as_"):                            # nor does it show keys
+            self.assertNotIn(private, self.admin("pcs"))
+        # It reads a database as an earlier version left it, as it is.
+        path = os.path.join(self.tmp.name, "old.db")
+        self.db.execute("VACUUM INTO ?", (path,))
+        old = ingest.sqlite3.connect(path)
+        self.addCleanup(old.close)
+        old.execute("DROP TABLE deep_days")
+        old.commit()
+        with open(path, "rb") as handle:
+            before = handle.read()
+        os.environ["INGEST_DB"] = path
+        self.assertIn("alice", self.admin("pcs", "--days", "7"))
+        with open(path, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+        db = ingest.connect_read_only()
+        self.addCleanup(db.close)
+        with self.assertRaises(ingest.sqlite3.OperationalError):
+            db.execute("DELETE FROM contributor_pace")
+
+    def test_reading_the_reports_uses_their_index(self):
+        # Why: it is run on the live server; a pass over every report held would compete with the collectors' requests.
+        plan = " ".join(row[3] for row in self.db.execute(
+            "EXPLAIN QUERY PLAN SELECT contributor_id, at, report FROM contributor_pace INDEXED BY "
+            "contributor_pace_by_time WHERE at > 0 ORDER BY at, rowid"))
+        self.assertIn("SEARCH contributor_pace USING INDEX contributor_pace_by_time (at>?)", plan)
+        self.assertNotIn("B-TREE", plan)
 
 
 class Relay(ServerCase):
@@ -3539,6 +3652,8 @@ class SeveralAtOnce(SlowAnswers):
         made = self.run_collector(minutes=11, server=self.server())
         first, second = [json.loads(row[0]) for row in self.db.execute("SELECT report FROM contributor_pace ORDER BY at")]
         self.assertEqual((first["memory"], first["nomem"]), ([45, 2310, 812], [0, 0]))
+        self.assertEqual((first["peak"], first["ended"], first["cpu"][1]), ([45, 2310], [0] * 6, 0))
+        self.assertTrue(0 < first["new"] < second["new"] <= second["client"][2], (first, second))
         self.assertEqual(first["pc"], [88, 16300, 18900, 512])                  # the least left since the last report
         self.assertEqual(second["pc"], [88, 16300, 18900, 1024])
         self.assertIn(first["client"][0], (64, 65))        # as it was at the last look, up to 5 seconds before
@@ -3603,7 +3718,14 @@ class SeveralAtOnce(SlowAnswers):
         collector.tables_without_memory.update(log=9999, search=9999)
         text = json.dumps(made.pace_report(), separators=(",", ":"))
         self.assertLess(len(text), ingest.MAX_PACE_BYTES)
-        self.assertIsNotNone(ingest.clean_pace(text))
+        self.assertEqual(ingest.clean_pace(text), json.loads(text))
+        most = dict({name: 10 ** 9 for name in ingest.PACE_COUNTS},      # nor can any other whose numbers it takes be
+                    **{name: [10 ** 9] * length for name, length in ingest.PACE_GROUPS.items()},      # over the limit
+                    lists=[[10 ** 9] * 6] * ingest.PACE_LISTS)
+        text = json.dumps(most, separators=(",", ":"))
+        self.assertLessEqual(len(text), ingest.MAX_PACE_BYTES)
+        self.assertEqual(ingest.clean_pace(text), most)
+        self.assertIsNone(ingest.clean_pace(text + " " * (ingest.MAX_PACE_BYTES + 1 - len(text))))
 
     def test_real_requests_overlap_in_fast_mode_only(self):
         # The other tests here use pretend time; this one proves the real threads keep the same two promises.

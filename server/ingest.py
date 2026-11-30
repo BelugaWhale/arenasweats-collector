@@ -67,6 +67,17 @@ HISTORY_PER_INSTALL = 100        # an install's latest changes of state kept (se
 HISTORY_DAYS = 30                # ... for this long
 COLLECTING_HOURS = 1             # newcomers: an install still collecting this long after it began did not give up early
 NEWCOMER_DAYS = 7                # ... of the installs that signed up in this many days (relay status; newcomers --days)
+
+# ---- what `ingest.py pcs` warns about (it changes nothing)
+WARN_PC_LEFT_MB = 3072           # less than this was left of the memory all programs on the PC together may take
+WARN_CLIENT_MB = 6144            # LeagueClient's private memory was above this
+WARN_COLLECTOR_MB = 200          # the collector's own was above this (it uses about 25-43)
+WARN_NO_MEMORY = 1               # this often or more there was no memory to read the list of programs
+WARN_ENDINGS = 2                 # LeagueClient ended this often or more
+WARN_ENDINGS_HOURS = 24          # ... within this many hours
+ENTRY_MIN = 1000                 # MB for each new match is only worked out from this many new matches or more
+SAME_START_SECONDS = 600         # reports of one LeagueClient put its start at most this far apart (they come minutes late)
+
 ARENA_MODES = {"CHERRY"}
 DEFAULT_SEASON_START = "2026-10-06"   # UTC. Change with: ingest.py policy --season-start YYYY-MM-DD
 DEFAULT_FAST_DELAY = 0.2         # fast mode's shortest gap between requests, s. Change with: policy --fast-delay S
@@ -741,10 +752,16 @@ def check_key():
     return None
 
 
-PACE_COUNTS = ("seconds", "requests", "failed", "refused", "paused", "rested", "idle", "expired", "fast", "flight", "most")
+PACE_COUNTS = ("seconds", "requests", "failed", "refused", "paused", "rested", "idle", "expired", "fast", "flight", "most",
+               "new")     # (on Windows: the matches in "client" that no list had given since it connected to that client)
 PACE_GROUPS = {"match": 3, "calls": 3,    # each: [how many, the middle answer time, a slow one], in ms
                # From collectors after 0.3.11, on Windows (whole MB; see collector.py, pace_report):
                "memory": 3,      # private memory of [the collector, LeagueClient, its window programs]
+               "peak": 2,        # the most of it at a look since the last report: [the collector, LeagueClient]
+               "ended": 6,       # [how often a LeagueClient ended since the last report; and as the look before the latest
+                                 # ending showed it: the minutes it had run, its private memory, the PC's memory left, the
+                                 # matches its lists gave and how many of those were new]
+               "cpu": 2,         # processor time since the last report in ms: [the collector, LeagueClient]
                "client": 4,      # [minutes LeagueClient has run; since the collector connected to it: match lists it
                                  # fetched afresh, the matches they listed, the matches it gave in full]
                "pc": 4,          # [RAM in use in %, RAM, the most all programs together may take, the least left of that]
@@ -2245,18 +2262,152 @@ def cmd_pace(db, args):
         memory = []
         if "memory" in report:
             memory.append("private MB: collector %d, LeagueClient %d, its windows %d" % tuple(report["memory"]))
+        if "peak" in report:
+            memory.append("at most since the report before: collector %d, LeagueClient %d" % tuple(report["peak"]))
         if "client" in report:
             memory.append("LeagueClient up %d min, and since this collector connected to it %d lists (%d matches listed) "
                           "and %d matches" % tuple(report["client"]))
+        if "new" in report:
+            memory.append("%d of the matches listed were new" % report["new"])
+        if "cpu" in report:
+            memory.append("processor time: collector %.1f s, LeagueClient %.1f s" % tuple(ms / 1000 for ms in report["cpu"]))
         if "pc" in report:
             memory.append("PC: %d%% of %d MB RAM in use, at least %d MB left of the %d MB all programs may take" % (
                 report["pc"][0], report["pc"][1], report["pc"][3], report["pc"][2]))
+        if report.get("ended", [0])[0]:
+            memory.append("LeagueClient ENDED %d times (an ending can be a normal close); the look before the latest "
+                          "showed: up %d min, %d MB, %d MB left to the PC, %d matches listed, %d of them new" % tuple(
+                              report["ended"]))
         if any(report.get("nomem", [])):
             memory.append("NO MEMORY for the program list: %d times for the log, %d to find the client" % tuple(report["nomem"]))
         if memory:
             print("    " + "; ".join(memory))
     if not rows:
         print("No pace numbers received%s." % (" from %s" % args.name if args.name else ""))
+
+
+def pc_reports(db, since):
+    """Each install's reports (see note_pace) that arrived after `since`, oldest first: {install: [(arrived, report)]}.
+    The same one twice is one: a collector sends a report again when its request got no answer, though it may have
+    arrived."""
+    reports, seen = defaultdict(list), set()
+    for contributor, at, text in db.execute(
+            "SELECT contributor_id, at, report FROM contributor_pace INDEXED BY contributor_pace_by_time WHERE at > ? "
+            "ORDER BY at, rowid", (since,)):
+        if (contributor, text) not in seen:
+            seen.add((contributor, text))
+            reports[contributor].append((at, json.loads(text)))
+    return reports
+
+
+def mb_per_entry(reports):
+    """How many MB LeagueClient's private memory grew for each new match its lists gave, or None. Only reports that
+    follow each other about one run of one client are compared, the first with the last, and all such stretches added
+    up: the client started at the same time (within SAME_START_SECONDS) and has not run for less time than before, it
+    gave no less than before (else the collector was started again), none ended in between, and its lists had given
+    something (the first lists take more). None
+    with fewer than ENTRY_MIN new matches in them. What else took memory meanwhile, such as its owner using the client,
+    is in it."""
+    stretches = [[]]
+    for at, report in reports:
+        if report.get("ended", [0])[0]:
+            stretches.append([])
+        if all(name in report for name in ("memory", "client", "new")) and report["memory"][1] and report["new"]:
+            numbers = report["client"] + [report["new"]]        # (the first: the minutes it has run)
+            point = (at - 60 * numbers[0], numbers, report["memory"][1])
+            before = stretches[-1][-1] if stretches[-1] else point
+            if abs(point[0] - before[0]) > SAME_START_SECONDS or any(now < then for now, then in zip(numbers, before[1])):
+                stretches.append([])
+            stretches[-1].append(point)
+    ends = [(stretch[0], stretch[-1]) for stretch in stretches if stretch]
+    entries = sum(last[1][-1] - first[1][-1] for first, last in ends)
+    return sum(last[2] - first[2] for first, last in ends) / entries if entries >= ENTRY_MIN else None
+
+
+def pc_numbers(reports):
+    """What an install's reports (see pc_reports) say about its PC (see cmd_pcs). None: not sent, or not known."""
+    sent = lambda name: [report[name] for _, report in reports if name in report]
+    newest = lambda name, place: sent(name)[-1][place] if sent(name) else None
+    most = lambda name, place, choose: choose((numbers[place] for numbers in sent(name)), default=None)
+    latest = next((report for _, report in reversed(reports) if "memory" in report), {})
+    timed = [report for _, report in reports if "cpu" in report and report.get("seconds")]
+    seconds = sum(report["seconds"] for report in timed)
+    matches = [numbers for numbers in sent("match") if numbers[0]]
+    ended = [(at, report) for at, report in reports if report.get("ended", [0])[0]]
+    last_at, last = ended[-1] if ended else (None, {})
+    return {
+        "collector": newest("memory", 0), "collector_peak": most("peak", 0, max),
+        "client": newest("memory", 1), "client_peak": most("peak", 1, max),
+        "ram": newest("pc", 1), "left": most("pc", 3, min),
+        "new": latest.get("new") if latest and latest["memory"][1] else None,     # (League is closed: no run of it)
+        "mb_per_entry": mb_per_entry(reports),
+        "endings": [(at, report["ended"][0]) for at, report in ended] if sent("ended") else None,
+        # The latest ending: when it was told, the minutes it had run, its MB, the PC's MB left, listed, new.
+        "ending": (last_at, *last["ended"][1:3], last["ended"][3] if "pc" in last else None, *last["ended"][4:])
+        if ended else None,
+        "no_memory": sum(map(sum, sent("nomem"))) if sent("nomem") else None,
+        "cpu": [sum(report["cpu"][place] for report in timed) / 10 / seconds if seconds else None for place in (0, 1)],
+        "match": [statistics.median(numbers[place] for numbers in matches) if matches else None for place in (1, 2)]}
+
+
+def pc_warnings(numbers):
+    """What to look at in an install's pc_numbers, in words."""
+    highest = lambda *names: max((numbers[name] for name in names if numbers[name] is not None), default=0)
+    endings = numbers["endings"] or []
+    most = max((sum(count for at, count in endings if 0 <= at - start < WARN_ENDINGS_HOURS * 3600)
+                for start, _ in endings), default=0)
+    return [text for wrong, text in (
+        (numbers["left"] is not None and numbers["left"] < WARN_PC_LEFT_MB,
+         "only %s MB of PC memory left (under %d)" % (numbers["left"], WARN_PC_LEFT_MB)),
+        (highest("client", "client_peak") > WARN_CLIENT_MB,
+         "LeagueClient used %d MB (over %d)" % (highest("client", "client_peak"), WARN_CLIENT_MB)),
+        (highest("collector", "collector_peak") > WARN_COLLECTOR_MB,
+         "the collector used %d MB (over %d)" % (highest("collector", "collector_peak"), WARN_COLLECTOR_MB)),
+        ((numbers["no_memory"] or 0) >= WARN_NO_MEMORY,
+         "no memory to read the list of programs, %s times" % numbers["no_memory"]),
+        (most >= WARN_ENDINGS, "LeagueClient ended %d times within %d hours (an ending can be a normal close)" % (
+            most, WARN_ENDINGS_HOURS))) if wrong]
+
+
+PC_ROW = "%-16s %-8s %9s %12s %7s %6s %7s %6s %6s %6s %11s %9s  %s"
+
+
+def cmd_pcs(db, args):
+    """Print how the PCs and League clients of the installs heard from lately are doing, and what to look at."""
+    if args.days < 1:
+        raise ValueError("--days must be 1 or more")
+    now = int(clock())
+    since = now - args.days * 86400
+    reports, warnings = pc_reports(db, since), []
+    shown = lambda *values: "/".join("-" if value is None else value if isinstance(value, str) else "%d" % round(value)
+                                     for value in values)
+    part = lambda value, digits: None if value is None else "%.*f" % (digits, value)
+    when = lambda moment: time.strftime("%m-%d %H:%M", time.localtime(moment))
+    installs = db.execute("SELECT c.id, c.name, s.version FROM contributor_seen s JOIN contributors c "
+                          "ON c.id = s.contributor_id WHERE s.seen_at > ? ORDER BY c.name", (since,)).fetchall()
+    print("Installs heard from in the last %d days: %d. Memory in MB; -: not sent (an older version), or not known." % (
+        args.days, len(installs)))
+    if installs:
+        print(PC_ROW % ("", "", "collector", "LeagueClient", "PC", "least", "new", "MB a", "League", "no", "processor %",
+                        "match ms", ""))
+        print(PC_ROW % ("install", "version", "now/peak", "now/peak", "RAM", "left", "matches", "new", "ended", "memory",
+                        "coll/League", "mid/slow", "the latest ending"))
+    for contributor, name, version in installs:
+        numbers = pc_numbers(reports[contributor])
+        ending = numbers["ending"]
+        print((PC_ROW % (
+            name, version or "-", shown(numbers["collector"], numbers["collector_peak"]),
+            shown(numbers["client"], numbers["client_peak"]), shown(numbers["ram"]), shown(numbers["left"]),
+            shown(numbers["new"]), shown(part(numbers["mb_per_entry"], 2)),
+            shown(None if numbers["endings"] is None else sum(count for _, count in numbers["endings"])),
+            shown(numbers["no_memory"]), shown(*(part(share, 1) for share in numbers["cpu"])), shown(*numbers["match"]),
+            "%s: had run %d min, %d MB, %s MB of PC memory left, %d matches listed, %d new" % (
+                (when(ending[0]),) + ending[1:3] + (shown(ending[3]),) + ending[4:]) if ending else "")).rstrip())
+        warnings += ["%s: %s" % (name, warning) for warning in pc_warnings(numbers)]
+    print("An ending can be a normal close: nobody can tell a crash from somebody closing League.")
+    print("Warnings:" if warnings else "Warnings: none")
+    for warning in warnings:
+        print("  " + warning)
 
 
 def cmd_purge(db, args):
@@ -2681,6 +2832,10 @@ def main(argv=None):
     pace_parser = commands.add_parser("pace", help="show the numbers installs sent about their own pace")
     pace_parser.add_argument("name", nargs="?", help="only this contributor's")
     pace_parser.add_argument("--last", type=int, default=20, help="how many of the newest to show (default 20)")
+    pcs_parser = commands.add_parser("pcs", help="how helpers' PCs and League clients are doing, and what to look at "
+                                     "(only reads the database)")
+    pcs_parser.add_argument("--days", type=int, default=2, help="installs heard from in the last N days (default 2; the "
+                            "numbers are kept for %d)" % KEEP_PACE_DAYS)
     policy_parser = commands.add_parser("policy", help="show or change what collectors are told")
     policy_parser.add_argument("--on", dest="enabled", action="store_const", const=1, help="collectors may collect")
     policy_parser.add_argument("--off", dest="enabled", action="store_const", const=0, help="all collectors pause")
@@ -2723,9 +2878,9 @@ def main(argv=None):
     if args.command == "serve":
         app.run(host="127.0.0.1", port=args.port)
         return 0
-    db = connect()
+    db = connect_read_only() if args.command == "pcs" else connect()
     handlers = {"add-key": cmd_add_key, "keys": cmd_keys, "newcomers": cmd_newcomers, "purge": cmd_purge,
-                "stats": cmd_stats, "pace": cmd_pace,
+                "stats": cmd_stats, "pace": cmd_pace, "pcs": cmd_pcs,
                 "policy": cmd_policy, "export": cmd_export, "relay": cmd_relay,
                 "disable-key": lambda d, a: cmd_set_key(d, a, 1), "enable-key": lambda d, a: cmd_set_key(d, a, 0)}
     try:
