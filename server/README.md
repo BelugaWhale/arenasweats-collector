@@ -543,8 +543,8 @@ Trust covers what a match says, not its size or shape:
     `--no-admin`), `admin_declined` (answered yes, but Windows' permission box was declined or
     failed). A yes is remembered, so that install's next copies report `admin`.
   - error (the run ended) and retrying (it starts over): `error.`, the kind of error and the collector's
-    function it happened in (after 0.3.11, after the one that called it), such as
-    `error.keyerror.step.work_round` (the details are in the volunteer's collector.log); stopped:
+    function it happened in (after 0.3.11, after the one that called it, and with the line there), such as
+    `error.keyerror.step.work_round.2431` (the details are in the volunteer's collector.log); stopped:
     `ctrl_c`; closed: `window`, `logoff` or `shutdown` (sent in the seconds Windows gives a
     program whose window is closed).
 

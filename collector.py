@@ -1961,12 +1961,13 @@ def memory_message(code, watch):
 
 
 def error_code(error):
-    """An unexpected error: its kind and the collector's function it happened in, after the one that called it, such
-    as error.keyerror.step.work_round."""
-    here = [frame.name for frame in traceback.extract_tb(error.__traceback__)
+    """An unexpected error: its kind, the collector's function it happened in, after the one that called it, and the
+    line there, such as error.keyerror.step.work_round.2431, so that it can be found and fixed."""
+    here = [frame for frame in traceback.extract_tb(error.__traceback__)
             if os.path.basename(frame.filename) == os.path.basename(__file__)]
-    code = ".".join(["error", type(error).__name__] + here[-2:]).lower()
-    return re.sub(r"[^a-z0-9_.]", "", code)[:64]
+    code = ".".join(["error", type(error).__name__] + [frame.name for frame in here[-2:]]).lower()
+    line = ".%d" % here[-1].lineno if here else ""
+    return re.sub(r"[^a-z0-9_.]", "", code)[:64 - len(line)] + line
 
 
 # ---------------------------------------------------------------------------

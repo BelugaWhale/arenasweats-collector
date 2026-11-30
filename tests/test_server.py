@@ -2846,7 +2846,8 @@ class EndToEnd(WithServer):
         with self.assertRaises(collector.Fatal) as raised, self.assertLogs(collector.log, "ERROR"), \
                 contextlib.redirect_stdout(io.StringIO()):
             made.run()
-        code = "error.runtimeerror.turn.step"
+        (code,) = {detail for state, detail, _ in told if state == "error"}
+        self.assertRegex(code, r"^error\.runtimeerror\.turn\.step\.[0-9]+$")      # with the line, so it can be found
         ends = [(state, when) for state, detail, when in told if detail == code]
         self.assertEqual([state for state, _ in ends], ["retrying"] * len(collector.RETRY_WAITS) + ["error"])
         for wait, (_, before), (_, after) in zip(collector.RETRY_WAITS, ends, ends[1:]):     # a limit, and longer waits
