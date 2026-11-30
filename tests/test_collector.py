@@ -833,6 +833,93 @@ class ClientNumbers(CollectorCase):
         self.assertEqual((watch.endings, watch.ending), (2, [0, 700, 3, 0, 0]))           # just before, all the same
 
 
+class StopAndStart(unittest.TestCase):
+    """When match lists stop for want of memory and when they start again (collector.MemoryLimit), look by look."""
+
+    def setUp(self):
+        self.time = 1000.0
+        self.limit = collector.MemoryLimit(lambda: self.time)
+
+    def look(self, league=1000, left=9000, client=(4141, 5.0), seconds=5):
+        """A look `seconds` later, and the check after it: whether lists may be read, and what is told (the limits
+        reached, and "again" when lists start again). `league`, `left`: MB (None: not known); `client`: None: closed."""
+        self.time += seconds
+        pc = None if left is None else (80, 16 << 30, 24 << 30, left << 20)
+        self.limit.looked(pc)
+        watch = argparse.Namespace(memory=None if league is None else [30, league if client else 0, 500], pc=pc,
+                                   running={client} if client else set())
+        reached, again = self.limit.check(watch)
+        return not self.limit.stopped, sorted(reached) + ["again"] * again
+
+    def test_after_leagues_limit_only_another_league_starts_them_again(self):
+        # Why: LeagueClient keeps its memory until it ends; lists started again on the same one would go on until the
+        # volunteer's League, or the whole PC, runs out of memory.
+        self.assertEqual(self.look(league=6143), (True, []))
+        self.assertEqual(self.look(league=6144), (False, ["league_memory"]))
+        for league in (6200, 6143, 900, None):                            # told once; even if its memory fell, the same
+            self.assertEqual(self.look(league=league, seconds=600), (False, []), league)      # one does not do
+        self.assertEqual(self.look(client=None), (False, []))             # League is closed,
+        self.assertEqual(self.look(league=6144, client=(77, 9.0)), (False, []))      # another one is as big already,
+        self.assertEqual(self.look(league=900, client=(77, 9.0)), (False, []))
+        self.assertEqual(self.look(league=900, left=3071, client=(77, 12.0)), (False, ["pc_memory"]))     # (the same
+        self.assertEqual(self.look(league=900, left=4096, client=(77, 12.0)), (False, []))      # process id, another
+        self.assertEqual(self.look(league=900, left=4096, client=(77, 12.0), seconds=119), (False, []))      # start)
+        self.assertEqual(self.look(league=900, left=4096, client=(77, 12.0), seconds=1), (True, ["again"]))   # both are
+        self.assertEqual(self.look(league=900, left=4096, client=(77, 12.0)), (True, []))          # clear; told once
+        self.assertEqual(self.look(league=6144, client=(77, 12.0)), (False, ["league_memory"]))
+        self.assertEqual(self.look(league=900, left=3072, client=(88, 20.0)), (True, ["again"]))     # (only this limit)
+
+    def test_after_the_pcs_limit_they_start_again_after_two_steady_minutes(self):
+        # Why: memory left goes up and down all the time; lists that stopped and started with it would push a PC that
+        # is short of memory over the edge again and again, and fill the volunteer's window with messages.
+        self.assertEqual(self.look(left=3072), (True, []))
+        self.assertEqual(self.look(left=3071), (False, ["pc_memory"]))
+        told = []
+        for left in [3071, 3500, 4095] * 200:                             # 50 minutes up and down, never enough
+            told += [self.look(left=left)]
+        self.assertEqual(set(map(str, told)), {"(False, [])"})
+        for _ in range(3):
+            for _ in range(24):                                           # enough for nearly 2 minutes,
+                self.assertEqual(self.look(left=4096), (False, []))
+            self.assertEqual(self.look(left=4095), (False, []))           # but not at every look
+        self.assertEqual(self.look(left=4096), (False, []))
+        for _ in range(23):
+            self.assertEqual(self.look(left=4096), (False, []))
+        self.assertEqual(self.look(left=4096, client=(99, 50.0)), (True, ["again"]))      # (any League will do)
+        self.assertEqual([self.look(left=left) for left in (3500, 3072, 3071, 9000)],     # a little less does not stop
+                         [(True, []), (True, []), (False, ["pc_memory"]), (False, [])])    # them again at once
+
+    def test_a_number_that_is_not_known_stops_nothing(self):
+        # Why: where Windows does not give a number, as for a volunteer not on Windows, collection must not stop.
+        for league, left in ((None, None), (None, 9000), (1000, None)):
+            self.assertEqual(self.look(league, left, seconds=600), (True, []), (league, left))
+        self.assertEqual(self.look(None, 3071), (False, ["pc_memory"]))   # the other limit still holds,
+        self.assertEqual(self.look(None, 4096), (False, []))              # ends as always,
+        self.assertEqual(self.look(None, 4096, seconds=120), (True, ["again"]))
+        self.assertEqual(self.look(6144, None), (False, ["league_memory"]))
+        self.assertEqual(self.look(None, None, client=(77, 9.0), seconds=600), (False, []))     # and nothing is taken
+        self.assertEqual(self.look(900, None, client=(77, 9.0)), (True, ["again"]))             # for enough unseen
+        self.assertEqual(self.look(900, 3071, client=(77, 9.0)), (False, ["pc_memory"]))
+        self.assertEqual(self.look(900, 4096, client=(77, 9.0)), (False, []))
+        self.assertEqual(self.look(900, None, client=(77, 9.0), seconds=110), (False, []))      # (2 minutes from here)
+        self.assertEqual(self.look(900, 4096, client=(77, 9.0)), (False, []))
+        self.assertEqual(self.look(900, 4096, client=(77, 9.0), seconds=115), (False, []))
+        self.assertEqual(self.look(900, 4096, client=(77, 9.0)), (True, ["again"]))
+
+    def test_arenasweats_can_move_the_limits_only_within_their_ranges(self):
+        # Why: these limits protect volunteers' PCs; a slip in ArenaSweats' settings must never turn them off.
+        limits = lambda policy: self.limit.set(policy) or (self.limit.league, self.limit.pc, self.limit.enough)
+        self.assertEqual(limits({}), (6144, 3072, 4096))
+        self.assertEqual(limits({"league_memory": 3072, "pc_memory": 2048}), (3072, 2048, 4096))
+        self.assertEqual(limits({"league_memory": 8192, "pc_memory": 8192}), (8192, 8192, 9216))     # (above the limit)
+        self.assertEqual(limits({"league_memory": 4000}), (4000, 3072, 4096))        # the other one's own again
+        for league, pc in ((3071, 2047), (8193, 8193), (0, 0), (-1, -1), (10 ** 30, 10 ** 30), ("4000", "4000"), (None, None),
+                           (True, True), (4000.0, 4000.5), ([4000], {"mb": 4000}), (float("inf"), float("nan"))):
+            self.assertEqual(limits({"league_memory": league, "pc_memory": pc}), (6144, 3072, 4096), (league, pc))
+        self.limit.set({"league_memory": 3072, "pc_memory": 8192})
+        self.assertEqual(self.look(league=3072, left=8191), (False, ["league_memory", "pc_memory"]))
+
+
 class ClientPrograms(CollectorCase):
     """The Tencent client: its lockfile is empty, so the port and password come from
     LeagueClientUx's command line. Windows' list of running programs is pretend here."""
@@ -1103,6 +1190,11 @@ class DeepLists(CollectorCase):
         self.assertEqual(hold(4, 200, matches=10), (6, True))        # lists of 200, as before
         self.assertEqual(hold(10, 200), (0, True))
         self.assertEqual(made.work_request()["lists"], 0)
+        self.assertEqual([hold(0, 200, matches)[1] for matches in (5, 6, 30)], [True, True, True])      # no lists are
+        self.assertEqual(made.work_request()["lists"], 10)                                        # held: it asks for some,
+        made.limit.stopped.add("league_memory")                           # but not while they are stopped: then only
+        self.assertEqual([hold(0, 200, matches)[1] for matches in (5, 6, 30)], [True, False, False])    # when few
+        self.assertEqual(made.work_request()["lists"], 0)                 # matches are left, or it would ask all the time
 
 
 class Windows(CollectorCase):

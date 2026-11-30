@@ -15,6 +15,12 @@ WHAT IT DOES
      at most 4 on their way at once (as many as ArenaSweats allows), and fewer
      whenever the client is slow to answer or fails. BETA: please only use it
      with unimportant accounts for now.
+     Match lists take memory in the client. When it uses 6,144 MB, or less
+     than 3,072 MB is left to the PC, no more are read until there is enough
+     again; matches still are (see MemoryLimit). Only the short list of your
+     own latest matches, which shows the account's server, is read even then.
+     ArenaSweats can move both limits within fixed ranges; nothing can turn
+     them off.
   3. Sends the matches to ArenaSweats (DEFAULT_SERVER below), which tells it which
      players and matches to read next, so no two collectors read the same thing.
      The first time, it asks ArenaSweats for this install's own upload key and
@@ -148,6 +154,16 @@ PACE_SECONDS = 300     # how often ArenaSweats is told a few numbers about this 
 SEEN_BITS = 23         # the different matches a client's lists gave are counted in 2 to this many bits (1 MB), however
                        # many there are (see DifferentMatches)
 CHANGE_SECONDS = 10    # before collection starts, a change in why it has not is told at once, but not more often
+# No more match lists are read when the League client or the PC is short of memory (whole MB; see MemoryLimit).
+# ArenaSweats can move both limits (policy "league_memory", "pc_memory"), each only within its range here. Nothing
+# turns them off.
+LEAGUE_MEMORY = 6144   # LeagueClient's private memory has reached this,
+LEAGUE_MEMORY_RANGE = (3072, 8192)
+PC_MEMORY = 3072       # or less than this is left to the PC (see pc_memory). After that they start again once at least
+PC_MEMORY_RANGE = (2048, 8192)
+PC_ENOUGH = 4096       # this much was left, and at least
+PC_SPARE = 1024        # this much more than the limit (so that they do not stop again at once),
+PC_ENOUGH_SECONDS = 120    # at every look for this long
 RETRY_WAITS = (120, 600, 1800)     # after an unexpected error, wait this long (seconds) and start over: after the
                        # first in a run, the second and the third. One more ends the run. (The first is longer than a
                        # list of 200 may take to be answered, so no earlier request is still on its way.)
@@ -1049,6 +1065,65 @@ def short_path(path):
     return re.sub(PUUID, lambda found: found.group(0)[:8], path)
 
 
+class MemoryLimit:
+    """When no more match lists may be read, because the League client or the PC is short of memory. Only lists are
+    stopped: each match in them that is new to the client takes memory in it, which it was never seen to give back
+    before it ended, and matches read in full take none (measured on OC1, 30 Nov 2026).
+
+    Lists stop (`stopped`, see check) when the last look showed
+      league_memory: LeagueClient's private memory at `league` MB or more, or
+      pc_memory: less than `pc` MB left to the PC.
+    They start again when the last look shows neither and, after league_memory, another LeagueClient runs than then;
+    after pc_memory, at least `enough` MB was left at every look for PC_ENOUGH_SECONDS; after both, both. A number that
+    is not known (not Windows, Windows does not say, no memory for the list of programs) stops nothing. Nor does it
+    start anything again: whether the client was started again, or the PC has enough, cannot be seen then."""
+    CODES = {"league_memory": 1, "pc_memory": 2}     # each limit as pace_report gives it (both: 3)
+
+    def __init__(self, now):
+        self.now = now
+        self.stopped = set()         # the limits that stop lists now (codes); none: lists may be read
+        self.full = set()            # the LeagueClients (process id, start) that ran when league_memory was reached
+        self.enough_since = None     # since when `enough` was left at every look
+        self.set({})
+
+    def set(self, policy):
+        """Take ArenaSweats' limits from its policy. One that is missing, or out of its range, is the program's own."""
+        def limit(name, default, least_and_most):
+            value = policy.get(name)
+            good = isinstance(value, int) and not isinstance(value, bool)
+            return value if good and least_and_most[0] <= value <= least_and_most[1] else default
+        self.league = limit("league_memory", LEAGUE_MEMORY, LEAGUE_MEMORY_RANGE)
+        self.pc = limit("pc_memory", PC_MEMORY, PC_MEMORY_RANGE)
+        self.enough = max(PC_ENOUGH, self.pc + PC_SPARE)
+
+    def looked(self, pc):
+        """Called at every look, also while you play: `pc` is pc_memory then."""
+        if pc is None or pc[3] < self.enough << 20:
+            self.enough_since = None
+        elif self.enough_since is None:
+            self.enough_since = self.now()
+
+    def check(self, watch):
+        """Take in what the last look showed, when a list could be read next. (Not while you play: a game takes memory,
+        and nothing is read then.) Returns the limits reached that had not stopped lists yet, and whether lists start
+        again now."""
+        reached = set()
+        if watch.memory and watch.memory[1] >= self.league:
+            reached.add("league_memory")
+            self.full |= watch.running
+        if watch.pc and watch.pc[3] < self.pc << 20:
+            reached.add("pc_memory")
+        new, before = reached - self.stopped, bool(self.stopped)
+        self.stopped |= reached
+        another = bool(watch.memory and watch.running - self.full)
+        enough = self.enough_since is not None and self.now() - self.enough_since >= PC_ENOUGH_SECONDS
+        if reached or ("league_memory" in self.stopped and not another) or ("pc_memory" in self.stopped and not enough):
+            return new, False
+        self.stopped.clear()
+        self.full.clear()
+        return new, before
+
+
 class ClientWatch:
     """Writes to the log how the League client's programs are doing, from the list of running
     programs Windows keeps (nothing is opened for it): every 10 minutes their process ids, how long
@@ -1057,15 +1132,17 @@ class ClientWatch:
     comes with data. It also keeps the numbers about memory, processor time and LeagueClient's
     endings for ArenaSweats (see pace_report)."""
 
-    def __init__(self, now, wall, gave):
-        """`gave`: a function that gives what the client in use gave so far (Collector.client_gave: "listed", "new")."""
-        self.now, self.wall, self.gave = now, wall, gave
+    def __init__(self, now, wall, gave, looked):
+        """`gave`: a function that gives what the client in use gave so far (Collector.client_gave: "listed", "new").
+        `looked`: one that is told pc_memory at every look (MemoryLimit.looked)."""
+        self.now, self.wall, self.gave, self.looked = now, wall, gave, looked
         self.known = None            # process id -> Running: the client's programs at the last look that gave the list,
         self.known_at = 0.0          # and when that was (wall)
         self.looked_at = self.described_at = float("-inf")
         # For pace_report. At the last look, when it gave the list (else None): the private memory, in MB, of this
         # program, LeagueClient and its window programs (0: not running), and how many minutes LeagueClient has run.
         self.memory = self.client_minutes = None
+        self.running = set()         # the LeagueClients at that look: (process id, start)
         self.pc = None               # pc_memory at the last look
         self.gave_then = (None, 0, 0)    # gave() at the last look, and its "listed" and "new" as they were then
         self.over = None             # gave() of the LeagueClient that ended last: it says nothing about a later one
@@ -1098,6 +1175,7 @@ class ClientWatch:
         self.gave_then = (gave, gave["listed"], gave["new"])
         self.memory = self.client_minutes = None
         self.pc = pc_memory()
+        self.looked(self.pc)
         if self.pc:
             self.least_left = self.pc[3] if self.least_left is None else min(self.least_left, self.pc[3])
         table = try_process_table("log")
@@ -1108,6 +1186,7 @@ class ClientWatch:
         windows = [p for p in client.values() if p.name.lower() != MAIN_PROGRAMS[0]]
         self.memory = [round(sum(p.private for p in programs) / 2 ** 20)
                        for programs in ([p for p in table.values() if p.pid == os.getpid()], main, windows)]
+        self.running = {(p.pid, p.started) for p in main}
         self.client_minutes = max([self.minutes(p, self.wall()) for p in main], default=0)
         self.peak = [max(sizes) for sizes in zip(self.peak or (0, 0), self.memory)]
         if self.known is not None:
@@ -1872,6 +1951,25 @@ def pause_message(status, phase):
                 "已暂停：%s。采集器可以一直开着：%s稍等片刻就会自动继续采集。" % (why[1], ends[1]))
 
 
+def memory_message(code, watch):
+    """Why match lists stopped, and what starts them again, for the window (see MemoryLimit)."""
+    if code == "league_memory":
+        size = watch.memory[1] / 1024
+        return both("League is using about %.1f GB of memory, so the collector has stopped reading match lists. It keeps "
+                    "collecting the matches that are waiting. Restart League when it suits you: match lists then start "
+                    "again by themselves." % size,
+                    "英雄联盟客户端已占用约 %.1f GB 内存，所以采集器已停止读取对局列表，但会继续采集等待中的对局。"
+                    "请在方便的时候重启英雄联盟客户端，之后采集器会自动恢复读取对局列表。" % size)
+    left = watch.pc[3] / 2 ** 30
+    return both("This PC has only about %.1f GB of memory left (page file included), so the collector has stopped reading "
+                "match lists. It keeps collecting the matches that are waiting. Please close programs you don't need, or "
+                "restart League if it is using a lot of memory. Match lists start again by themselves once there is "
+                "enough." % left,
+                "这台电脑只剩约 %.1f GB 内存（含虚拟内存），所以采集器已停止读取对局列表，但会继续采集等待中的对局。"
+                "请关闭不需要的程序；如果英雄联盟客户端占用内存较多，也可以重启它。内存足够后，采集器会自动恢复读取对局列表。"
+                % left)
+
+
 def error_code(error):
     """An unexpected error: its kind and the collector's function it happened in, after the one that called it, such
     as error.keyerror.step.work_round."""
@@ -1940,8 +2038,9 @@ class Collector:
         self.owed = {}                     # match id -> list entry, for matches still to be fetched after a failure
         self.last_said, self.last_status, self.described = None, now(), False
         self.said_working = False          # it has said that it works, which it does once a run (see gate)
-        self.watch = ClientWatch(now, wall, lambda: self.client_gave)    # for the log and pace_report: the client's
-        self.last_lcu = None               # programs; and the client used last
+        self.limit, self.limits_met = MemoryLimit(now), set()      # (the limits that stopped lists since the last report)
+        self.watch = ClientWatch(now, wall, lambda: self.client_gave, self.limit.looked)     # the client's programs,
+        self.last_lcu = None               # for the log, pace_report and the limit; and the client used last
         self.idle_at = float("-inf")       # last time the client was seen idle
         self.ended = False                 # why it stops has been told to ArenaSweats (tell_end)
         self.retries = 0                   # how often it has started over after an unexpected error (see RETRY_WAITS)
@@ -2253,7 +2352,9 @@ class Collector:
             if self.fetch_game(summary):
                 del self.owed[game_id]
         puuid = self.store.next_player(self.wall() - RECHECK_HOURS * 3600) if self.checked_me else self.me
-        if puuid is None:
+        if puuid is not None:
+            self.wait_turn()            # (so that the memory is checked just before the list is asked for)
+        if puuid is None or not self.check_memory():
             self.say("Nothing new to read right now. Looking again in a minute.", once=True)
             self.sleep(60)
             return
@@ -2317,6 +2418,7 @@ class Collector:
                 return
         with self.not_collecting():
             self.gate()     # nothing is read or taken on while you play (a pause hands in first: see hand_in)
+        self.check_memory()     # (the one list above is read all the same: without a server, nothing can be uploaded)
         if self.failures:
             self.heartbeat("client_failing")
         if self.now() - self.pace_at >= PACE_SECONDS and self.server.pace is None:
@@ -2329,12 +2431,43 @@ class Collector:
         self.send_matches()
         self.ask_ahead()
         self.start_request()
-        began, idle = self.now(), not self.todo and not self.flying
+        began, idle, off = self.now(), not self.todo and not self.flying, bool(self.limit.stopped)
         self.take(self.await_landing(self.patience()))
         if idle:
             self.pace["idle"] += self.now() - began
+        if off:
+            self.pace["off"] += self.now() - began
         if self.fast and self.fast_allowed and self.now() < self.fast_rest_until:
             self.pace["rested"] += self.now() - began
+
+    def check_memory(self):
+        """Whether match lists may be read now (see MemoryLimit). Checked before every one, by a look that is at most
+        WATCH_SECONDS old, and never while you play. When they stop, the person is told once for each limit, and once
+        when they start again. The lists still to be read are dropped without a word to ArenaSweats, so that nothing
+        counts as read or failed: the time it gave this collector for them (15 minutes) runs out, and then another one
+        gets them, as if they had never been handed out. One that is on its way is still taken in."""
+        self.watch.tick(self.doing)
+        reached, again = self.limit.check(self.watch)
+        for code in sorted(reached):
+            self.say(memory_message(code, self.watch))
+        if again:
+            self.say(both("There is enough memory again, so match lists are being read again.",
+                          "内存已经足够，采集器已恢复读取对局列表。"))
+        self.limits_met |= self.limit.stopped
+        dropped = len(self.todo)
+        if self.limit.stopped:
+            self.todo = deque(job for job in self.todo if not isinstance(job, ListRead))
+        if len(self.todo) < dropped:
+            log.info("%d match lists are left to other collectors", dropped - len(self.todo))
+        self.set_state(*self.collecting_state())
+        return not self.limit.stopped
+
+    def collecting_state(self):
+        """The state and its detail while it collects: collecting and how the client was found, or lists_paused and the
+        limits that stop match lists (it goes on collecting matches)."""
+        if self.limit.stopped:
+            return "lists_paused", ".".join(sorted(self.limit.stopped))
+        return "collecting", self.found_code
 
     def patience(self):
         """How long to wait for an answer before looking again at what may be sent: until the pace allows
@@ -2558,19 +2691,22 @@ class Collector:
             matches = len(self.todo) - lists
             held = self.lists_held()
             return lists <= 2 * FAST_LISTS and (matches <= FAST_AHEAD or (
-                matches <= MAX_WORK_GAMES and len(held) < FAST_LISTS // 2
+                not self.limit.stopped and matches <= MAX_WORK_GAMES and len(held) < FAST_LISTS // 2
                 and sum(read.count for read in held) < FAST_PLACES // 2))
         return not self.todo and not self.flying and self.sending is None
 
     def work_request(self, more=True):
         """What a request for work says: the match-list reports that are waiting, whether more work is wanted,
         the largest list this collector reads in one request, that it reads a list from the place it is told
-        ("windows"; up to 0.3.10 from the top whatever the place) and, in fast mode, how many lists it has room for."""
+        ("windows"; up to 0.3.10 from the top whatever the place) and, in fast mode, how many lists it has room for
+        ("lists"). While lists are stopped (see check_memory) that is none, at the normal pace too."""
         request = {"version": VERSION, "platform": self.platform, "reports": self.reports[:MAX_WORK_PLAYERS],
                    "more": more, "block": MAX_BLOCK, "windows": 1}
         if not self.introduced:         # a server that knows no players yet starts from this account's list
             request["start"] = self.me
-        if more and self.fast_on:
+        if more and self.limit.stopped:
+            request["lists"] = 0
+        elif more and self.fast_on:
             request["lists"] = self.list_room()
         self.asking, self.last_work = (len(request["reports"]), self.now()), self.now()
         return request
@@ -2613,7 +2749,10 @@ class Collector:
         """Queue what ArenaSweats handed out: matches to fetch, then match lists to read. A piece that has
         not been asked of the client when its time is nearly up is dropped (see skip_stale)."""
         games = [i for i in as_list(work.get("games"))[:MAX_WORK_GAMES] if match_id({"gameId": i})]
-        players = [as_dict(item) for item in as_list(work.get("players"))[:MAX_WORK_PLAYERS]]
+        # (Lists handed out all the same while they are stopped are not taken on: see check_memory. With no matches,
+        # the next request then waits as when there is nothing, so that no more and more of them are handed out.)
+        players = [] if self.limit.stopped else [
+            as_dict(item) for item in as_list(work.get("players"))[:MAX_WORK_PLAYERS]]
         lease = work.get("lease")
         lease = lease if isinstance(lease, int) and not isinstance(lease, bool) and 120 <= lease <= 3600 else 900
         jobs = [MatchFetch(game_id) for game_id in games]
@@ -2689,7 +2828,7 @@ class Collector:
         """Return only when collecting is allowed: you are not playing and ArenaSweats has not switched it off."""
         while True:
             self.wait_until_idle()
-            self.set_state(*(("collecting", self.found_code) if self.enabled else ("switched_off",)))
+            self.set_state(*(self.collecting_state() if self.enabled else ("switched_off",)))
             if self.server and self.now() - self.policy_at >= POLICY_SECONDS:
                 self.refresh_policy()
                 continue                # that took a moment, so look at the client again
@@ -2705,8 +2844,8 @@ class Collector:
             self.hand_in()
             self.sleep(60)
 
-    def history_get(self, path, timeout=LCU_SECONDS):
-        """One match-history request: paced, and only while collecting is allowed. None on failure."""
+    def wait_turn(self):
+        """Return only when a match-history request may be sent: the pace allows it, and collecting is allowed."""
         while True:                     # wait out the pace, looking at the client at least every 5 seconds
             self.sleep(min(5.0, self.next_allowed - self.now()))
             if self.failures:
@@ -2714,6 +2853,10 @@ class Collector:
             self.gate()
             if self.now() >= self.next_allowed:
                 break
+
+    def history_get(self, path, timeout=LCU_SECONDS):
+        """One match-history request: paced, and only while collecting is allowed. None on failure."""
+        self.wait_turn()
         started, status, data, gone = self.now(), 0, None, None
         try:
             status, data = self.lcu.get(path, timeout)
@@ -2843,7 +2986,8 @@ class Collector:
     # -- uploading ---------------------------------------------------------------
     def apply_policy(self, policy):
         """What the server can set: pause, go slower, switch fast mode off, slow it down or let it send
-        fewer requests at once, show a short message, the date the season began."""
+        fewer requests at once, the memory limits for match lists (within their ranges: see MemoryLimit), show a
+        short message, the date the season began."""
         if not isinstance(policy, dict):
             return
         self.policy_at = self.now()
@@ -2856,6 +3000,7 @@ class Collector:
         if fast_allowed != self.fast_allowed:
             self.flight = 1         # when fast mode comes back, it starts with one request at a time again
         self.fast_allowed = fast_allowed
+        self.limit.set(policy)
         season = policy.get("season_start")
         if isinstance(season, int) and not isinstance(season, bool) and 0 < season < 2 ** 53:
             self.season_start = season
@@ -3069,6 +3214,8 @@ class Collector:
           idle: seconds with nothing to read; expired: pieces of work dropped because they waited too long
           fast: 1 when you turned fast mode on; flight: requests allowed on their way at once now; most: the
             most there were
+          off: [seconds of collecting without match lists, because the League client or the PC was short of memory
+            (paused is not in it); the limits that did it (see MemoryLimit): 1 the League client's, 2 the PC's, 3 both]
         And what may use up the PC's memory (Windows only, as far as Windows says; whole MB):
           memory: private memory of [this program, the League client (LeagueClient), its window programs]
           peak: the most private memory that [this program, the League client] used at a look (every WATCH_SECONDS)
@@ -3100,7 +3247,8 @@ class Collector:
                   "refused": pace["refused"], "lists": lists,
                   "match": answers(times["match"]), "calls": answers(times["call"]), "paused": int(pace["paused"]),
                   "rested": int(pace["rested"]), "idle": int(pace["idle"]), "expired": pace["expired"],
-                  "fast": int(self.fast), "flight": self.flight_limit, "most": pace["most"]}
+                  "fast": int(self.fast), "flight": self.flight_limit, "most": pace["most"],
+                  "off": [int(pace["off"]), sum(MemoryLimit.CODES[code] for code in self.limits_met)]}
         watch, cpu = self.watch, time.process_time()
         if watch.memory:
             # (Not connected, and the client used last has ended: another one gave nothing yet.)
@@ -3118,7 +3266,7 @@ class Collector:
         report["nomem"] = [tables_without_memory[purpose] for purpose in ("log", "search")]
         tables_without_memory.clear()
         watch.start_count()
-        self.cpu_at = cpu
+        self.cpu_at, self.limits_met = cpu, set(self.limit.stopped)
         self.pace, self.pace_at, self.pace_lists = Counter(), self.now(), {}
         self.pace_times = {kind: [] for kind in times}
         return report

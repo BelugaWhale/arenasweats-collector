@@ -25,8 +25,30 @@ Windows may warn that the program is from an unknown publisher. Choose "More inf
   or (when ArenaSweats asks) older ones further down the history. ArenaSweats asks for up to
   200 matches at once, the most a League client gives, and the program itself never asks for
   more than 1,000. The client usually answers 200 within a minute.
-  ArenaSweats can tell it to slow down or stop, but can never make it go faster or do
-  anything else. Only you can, with fast mode.
+  ArenaSweats can tell it to slow down or stop, and can move its two memory limits within
+  the ranges below, but can never make it go faster or do anything else. Only you can make
+  it go faster, with fast mode.
+- **Stops reading match lists when memory runs low.** Each new match in a list takes memory
+  in the League client (about 0.45 MB on the one client we measured, a Riot one, not a
+  Chinese one), which it was not seen to give back until it was closed. Single matches took
+  none. So the collector reads no more match lists when
+  - the League client uses 6,144 MB of memory (6 GB) or more, or
+  - your PC has less than 3,072 MB (3 GB) of memory left, page file included.
+
+  It tells you why, and keeps fetching and sending the matches that are waiting. When none
+  are, it keeps asking ArenaSweats for some at its normal pace (a test run waits until its
+  time is up). A list it is already reading is finished. Lists start again by themselves
+  when neither limit is reached any more and, after the first, you have restarted League;
+  after the second, at least 4,096 MB, and 1,024 MB more than the limit, has been left for
+  two minutes. If Windows does not give one of these numbers, that limit stops nothing, but
+  lists it has already stopped wait until the number is there again. The collector never
+  closes or restarts League or any other program.
+  **ArenaSweats can change both limits**, but only between 3,072 and 8,192 MB for the League
+  client, and between 2,048 and 8,192 MB for what is left to your PC. Neither ArenaSweats nor
+  the collector can turn them off.
+  One short list is read even then: your own latest 20 matches, when the collector has to
+  learn which server your account is on. Without it nothing can be uploaded. (A test run
+  uploads nothing and does not read it.)
 - **Fast mode is off unless you turn it on.** Fast mode collects about 2-3 times faster: it
   starts up to five requests a second, each at least 0.2 seconds after it started the one
   before, not after its answer. **BETA: Please only use with unimportant accounts for now.**

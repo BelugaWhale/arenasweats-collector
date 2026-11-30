@@ -55,8 +55,8 @@ GAMES_PER_DAY = 440000           # per key; fast mode's floor (0.2 s between req
                                  # 0.4 s: ~100k a day in fast mode, ~30k normally)
 SIGNUPS_PER_ADDRESS = 10         # new installs one internet address can sign up a day (many homes in China share one)
 SIGNUPS_PER_DAY = 500            # new installs signed up a day in all (close with: policy --signups off)
-MAX_PACE_BYTES = 1200            # a collector's few numbers about its own pace and PC (see note_pace): more than any report
-                                 # whose numbers are taken (with all of them at their most it is 1,196 long), and well
+MAX_PACE_BYTES = 1250            # a collector's few numbers about its own pace and PC (see note_pace): more than any report
+                                 # whose numbers are taken (with all of them at their most it is 1,226 long), and well
                                  # under what a header may have: 8,190 bytes in gunicorn, 8 KB in nginx
 KEEP_PACE_DAYS = 14              # ... are kept this long
 ME_DAYS = 30                     # /v1/me: an install's matches a day for this many days
@@ -83,6 +83,11 @@ DEFAULT_SEASON_START = "2026-10-06"   # UTC. Change with: ingest.py policy --sea
 DEFAULT_FAST_DELAY = 0.2         # fast mode's shortest gap between requests, s. Change with: policy --fast-delay S
                                  # (collectors up to 0.3.8 never go under their own 0.4 s, 0.3.9 and later 0.2 s)
 DEFAULT_FAST_FLIGHT = 4          # fast mode's most requests on their way at once. Change with: policy --fast-flight N
+# The memory limits at which collectors after 0.3.11 stop reading match lists (see README.md), MB: their own default,
+# and the range each can be moved in. Change with: policy --league-memory MB, --pc-memory MB. A collector keeps to the
+# same ranges whatever this says. Until one is changed it is not sent, so each version has its own default.
+MEMORY_LIMITS = {"league_memory": (6144, 3072, 8192),    # LeagueClient's private memory has reached this,
+                 "pc_memory": (3072, 2048, 8192)}        # less than this is left to the PC
 
 # ---- passing matches on to the rankings server (it pulls them over SSH: see `relay` below)
 RELAY_BATCH = 5000               # most matches handed over in one pull
@@ -559,9 +564,10 @@ def get_policy(db):
     """What collectors are told: whether to collect, the slowest pace we ask for, whether fast mode is allowed,
     its shortest gap (collectors whose user turned it on wait a fifth as long, a tenth since 0.3.9, never under
     fast_delay, nor under their own floor: 0.4 s up to 0.3.8, 0.2 s since) and how many requests it may have on their way at once (never more
-    than their own 4), a short message, the season."""
+    than their own 4), a short message, the season, and the memory limits for match lists that were changed."""
     values = dict(db.execute("SELECT name, value FROM settings"))
-    return {"enabled": values.get("enabled", "1") == "1",
+    return {**{name: int(values[name]) for name in MEMORY_LIMITS if name in values},
+            "enabled": values.get("enabled", "1") == "1",
             "delay": float(values.get("delay", "2")),
             "fast": values.get("fast", "1") == "1",
             "fast_delay": float(values.get("fast_delay", DEFAULT_FAST_DELAY)),
@@ -755,6 +761,8 @@ def check_key():
 PACE_COUNTS = ("seconds", "requests", "failed", "refused", "paused", "rested", "idle", "expired", "fast", "flight", "most",
                "new")     # (on Windows: the matches in "client" that no list had given since it connected to that client)
 PACE_GROUPS = {"match": 3, "calls": 3,    # each: [how many, the middle answer time, a slow one], in ms
+               "off": 2,         # (after 0.3.11) [seconds of collecting without match lists, for want of memory; the limits
+                                 # that did it: 1 LeagueClient's memory, 2 the PC's, 3 both]
                # From collectors after 0.3.11, on Windows (whole MB; see collector.py, pace_report):
                "memory": 3,      # private memory of [the collector, LeagueClient, its window programs]
                "peak": 2,        # the most of it at a look since the last report: [the collector, LeagueClient]
@@ -2133,6 +2141,8 @@ def cmd_set_key(db, args, disabled):
     print("%s: %s" % (args.name, ("switched off" if disabled else "switched on") if changed else "no such contributor"))
 
 
+COLLECTING = ("collecting", "lists_paused")    # the start of the states an install says while it collects (lists_paused:
+                                                # only matches, as League or the PC is short of memory)
 ADMIN_ANSWERS = ("admin", "admin_no", "admin_declined")    # the end of a detail: the administrator question's answer
 STOPS = ("closed", "stopped", "error")                       # states an install says as it stops
 
@@ -2152,7 +2162,7 @@ def newcomer(db, contributor, created):
     # collecting lasts until it said something else, or, for the last thing it said, until it was last seen.
     began, lasted = None, False
     for number, (at, state, _) in enumerate(steps):
-        if state.startswith("collecting"):
+        if state.startswith(COLLECTING):
             began = at if began is None else began
             until = steps[number + 1][0] if number + 1 < len(steps) else (seen[0] if seen else at)
             lasted = lasted or until - began >= COLLECTING_HOURS * 3600
@@ -2278,12 +2288,20 @@ def cmd_pace(db, args):
             memory.append("LeagueClient ENDED %d times (an ending can be a normal close); the look before the latest "
                           "showed: up %d min, %d MB, %d MB left to the PC, %d matches listed, %d of them new" % tuple(
                               report["ended"]))
+        if report.get("off", [0, 0])[1]:
+            memory.append("%d s of collecting without match lists, for want of memory: %s" % (
+                report["off"][0], limits_shown(report["off"][1])))
         if any(report.get("nomem", [])):
             memory.append("NO MEMORY for the program list: %d times for the log, %d to find the client" % tuple(report["nomem"]))
         if memory:
             print("    " + "; ".join(memory))
     if not rows:
         print("No pace numbers received%s." % (" from %s" % args.name if args.name else ""))
+
+
+def limits_shown(number):
+    """The limits that stopped match lists, as "off" in a report gives them."""
+    return "+".join(name for bit, name in ((1, "League"), (2, "PC")) if number & bit) or "-"
 
 
 def pc_reports(db, since):
@@ -2332,6 +2350,9 @@ def pc_numbers(reports):
     latest = next((report for _, report in reversed(reports) if "memory" in report), {})
     timed = [report for _, report in reports if "cpu" in report and report.get("seconds")]
     seconds = sum(report["seconds"] for report in timed)
+    met = 0
+    for _, number in sent("off"):
+        met |= number
     matches = [numbers for numbers in sent("match") if numbers[0]]
     ended = [(at, report) for at, report in reports if report.get("ended", [0])[0]]
     last_at, last = ended[-1] if ended else (None, {})
@@ -2346,6 +2367,7 @@ def pc_numbers(reports):
         "ending": (last_at, *last["ended"][1:3], last["ended"][3] if "pc" in last else None, *last["ended"][4:])
         if ended else None,
         "no_memory": sum(map(sum, sent("nomem"))) if sent("nomem") else None,
+        "off": (sum(seconds for seconds, _ in sent("off")), met) if sent("off") else None,
         "cpu": [sum(report["cpu"][place] for report in timed) / 10 / seconds if seconds else None for place in (0, 1)],
         "match": [statistics.median(numbers[place] for numbers in matches) if matches else None for place in (1, 2)]}
 
@@ -2369,7 +2391,7 @@ def pc_warnings(numbers):
             most, WARN_ENDINGS_HOURS))) if wrong]
 
 
-PC_ROW = "%-16s %-8s %9s %12s %7s %6s %7s %6s %6s %6s %11s %9s  %s"
+PC_ROW = "%-16s %-8s %9s %12s %7s %6s %7s %6s %6s %6s %11s %11s %9s  %s"
 
 
 def cmd_pcs(db, args):
@@ -2388,10 +2410,10 @@ def cmd_pcs(db, args):
     print("Installs heard from in the last %d days: %d. Memory in MB; -: not sent (an older version), or not known." % (
         args.days, len(installs)))
     if installs:
-        print(PC_ROW % ("", "", "collector", "LeagueClient", "PC", "least", "new", "MB a", "League", "no", "processor %",
-                        "match ms", ""))
+        print(PC_ROW % ("", "", "collector", "LeagueClient", "PC", "least", "new", "MB a", "League", "no", "lists off",
+                        "processor %", "match ms", ""))
         print(PC_ROW % ("install", "version", "now/peak", "now/peak", "RAM", "left", "matches", "new", "ended", "memory",
-                        "coll/League", "mid/slow", "the latest ending"))
+                        "min:limit", "coll/League", "mid/slow", "the latest ending"))
     for contributor, name, version in installs:
         numbers = pc_numbers(reports[contributor])
         ending = numbers["ending"]
@@ -2400,7 +2422,9 @@ def cmd_pcs(db, args):
             shown(numbers["client"], numbers["client_peak"]), shown(numbers["ram"]), shown(numbers["left"]),
             shown(numbers["new"]), shown(part(numbers["mb_per_entry"], 2)),
             shown(None if numbers["endings"] is None else sum(count for _, count in numbers["endings"])),
-            shown(numbers["no_memory"]), shown(*(part(share, 1) for share in numbers["cpu"])), shown(*numbers["match"]),
+            shown(numbers["no_memory"]), shown(numbers["off"] and "%d:%s" % (
+                numbers["off"][0] // 60, limits_shown(numbers["off"][1]))),
+            shown(*(part(share, 1) for share in numbers["cpu"])), shown(*numbers["match"]),
             "%s: had run %d min, %d MB, %s MB of PC memory left, %d matches listed, %d new" % (
                 (when(ending[0]),) + ending[1:3] + (shown(ending[3]),) + ending[4:]) if ending else "")).rstrip())
         warnings += ["%s: %s" % (name, warning) for warning in pc_warnings(numbers)]
@@ -2586,13 +2610,17 @@ def cmd_policy(db, args):
         raise ValueError("--fast-delay must be between 0 and 60 seconds")
     if args.fast_flight is not None and not 1 <= args.fast_flight <= 100:
         raise ValueError("--fast-flight must be between 1 and 100")
+    for name, (_, least, most) in MEMORY_LIMITS.items():
+        if getattr(args, name) is not None and not least <= getattr(args, name) <= most:
+            raise ValueError("--%s must be between %d and %d (MB)" % (name.replace("_", "-"), least, most))
     with db:
         before, block = get_policy(db)["season_start"], block_limit(db)
         signups, fast = {"on": 1, "off": 0}.get(args.signups), {"on": 1, "off": 0}.get(args.fast)
         deeper = {"on": 1, "off": 0}.get(args.deeper)
         for name, value in (("enabled", args.enabled), ("delay", args.delay), ("message", args.message),
                             ("season_start", season), ("signups", signups), ("fast", fast),
-                            ("fast_delay", args.fast_delay), ("fast_flight", args.fast_flight), ("deeper", deeper)):
+                            ("fast_delay", args.fast_delay), ("fast_flight", args.fast_flight), ("deeper", deeper),
+                            *((name, getattr(args, name)) for name in MEMORY_LIMITS)):
             if value is not None:
                 db.execute("INSERT OR REPLACE INTO settings VALUES(?, ?)", (name, str(value)))
         if args.block is not None and args.block != block:
@@ -2623,9 +2651,11 @@ def cmd_policy(db, args):
                                "WHERE deep > 0 AND deep_to > 0 AND deep_to <= ? AND leased_until < ?",
                                (now, season, now)).rowcount
             print("The season now starts later: %d match lists have already been read back to the new date." % ended)
-    print("Policy: %s, new installs %s; up to %d matches of a list in one request; deeper windows %s" % (
-        get_policy(db), "can sign up" if signups_open(db) else "cannot sign up", block_limit(db),
-        "off" if deeper_off(db) else "on"))
+    print("Policy: %s, new installs %s; up to %d matches of a list in one request; deeper windows %s; match lists stop "
+          "when LeagueClient uses %d MB, or less than %d MB is left to the PC" % ((
+              get_policy(db), "can sign up" if signups_open(db) else "cannot sign up", block_limit(db),
+              "off" if deeper_off(db) else "on") + tuple(
+                  get_policy(db).get(name, default) for name, (default, _, _) in MEMORY_LIMITS.items())))
 
 
 def cmd_export(db, args):
@@ -2848,6 +2878,12 @@ def main(argv=None):
     policy_parser.add_argument("--fast-flight", type=int, metavar="N",
                                help="how many requests fast mode may have on their way at once (default %d; "
                                     "collectors never go above 4 whatever this says)" % DEFAULT_FAST_FLIGHT)
+    policy_parser.add_argument("--league-memory", type=int, metavar="MB",
+                               help="collectors after 0.3.11 stop reading match lists when LeagueClient uses this much "
+                                    "private memory (default %d, from %d to %d)" % MEMORY_LIMITS["league_memory"])
+    policy_parser.add_argument("--pc-memory", type=int, metavar="MB",
+                               help="... or when less than this is left of the memory all programs on the PC may take "
+                                    "(default %d, from %d to %d)" % MEMORY_LIMITS["pc_memory"])
     policy_parser.add_argument("--message", help="short message shown to every collector ('' to clear)")
     policy_parser.add_argument("--signups", choices=("on", "off"),
                                help="whether new installs can get their own key automatically")

@@ -241,6 +241,32 @@ Live at `https://arenasweats.lol/collector/` on the website server.
   after the list went to someone else still adds the matches it saw to the wanted list,
   but cannot move the list's progress backwards or forwards.
 
+### When a collector stops reading lists for want of memory
+
+A collector after 0.3.11 reads no more match lists when LeagueClient's private memory is 6,144 MB or more
+(`league_memory`) or less than 3,072 MB is left to the PC (`pc_memory`: what is left of the memory all programs may take
+together, RAM and page file). It checks before each list, by a look at most 5 seconds old. A number it does not have
+stops nothing. (Private memory is what Task Manager's Details page calls the commit size. The memory on its Processes
+page can be much less.)
+
+- **Matches go on**, the waiting ones and new ones. The next requests for work say there is room for no list
+  (`"lists": 0`, which collectors in fast mode have always said when theirs are full), so only matches are handed out, by
+  this endpoint and by the ones before it. With none waiting, it asks again after a minute, as always.
+- **Lists handed out before that are dropped, and nothing is reported about them**, so nothing counts as read, failed or
+  ended. Only their lease is left (15 minutes from when they were handed out); their due times are unchanged, so
+  another install gets them once it runs out. (With one install on a server nobody else can, until it reads lists
+  again.) A list on its way is finished and reported. One that a server handed out all the same would be dropped too,
+  and with no matches beside it the next request waits a minute, so that it cannot take more and more of them.
+- **Lists start again** when neither limit is reached and, after `league_memory`, another LeagueClient runs (another
+  start time: it was never seen to give memory back while it ran); after `pc_memory`, at least 4,096 MB (and 1,024 MB
+  more than the limit) was left at every look for 2 minutes; after both, both. A new limit does not itself end a stop.
+- The list of the account's own latest 20 matches, which shows its server, is read whatever the limits.
+- It says so in its state (below), in `off` of its 5-minute report, and in `ingest.py pcs`.
+- **Changing them without a release:** `policy --league-memory MB` (3,072-8,192) and `policy --pc-memory MB`
+  (2,048-8,192) reach collectors with their next answer (10 minutes at most). A collector uses its own number for a
+  missing or wrong one, or one outside these ranges, so nothing here can turn a limit off. Until a limit is changed it is
+  not sent. To go back, set the default again. Only collectors after 0.3.11 look at them.
+
 ### What the order and the sizes were tried on
 
 `python server/tools/simulate.py` (about half an hour; `--quick` for fewer cases) plays
@@ -481,7 +507,8 @@ Trust covers what a match says, not its size or shape:
   get through). If a version ever must stop collecting, this server has to refuse it, not count on the update.
 - Every request records when that install was last seen and what it was doing
   (`X-Collector-State`: starting (signed up, no League client found yet; collectors up to 0.3.7
-  say collecting here), collecting, paused, waiting_for_client, client_unreachable,
+  say collecting here), collecting, lists_paused (after 0.3.11: collecting matches but no match lists, for want of
+  memory), paused, waiting_for_client, client_unreachable,
   client_failing, switched_off, after an unexpected error retrying (until it starts over by itself: after
   0.3.11, at most three times a run, after 2, 10 and 30 minutes), and as it stops error or stopped; with `_fast` added when its
   user turned the beta fast mode on, such as collecting_fast). Collectors after 0.3.7 also say
@@ -510,6 +537,8 @@ Trust covers what a match says, not its size or shape:
     `英雄联盟...`, `LOL` or `League of Legends` in a drive's top, `WeGameApps`, `腾讯游戏`,
     `Program Files`, ...), `scan` (the drives searched), `cmdline` (the client's command line),
     `typed` (only the folder the person typed in led to it). Never the folder itself.
+  - lists_paused: the limits that stopped match lists (see "When a collector stops reading lists"): `league_memory`,
+    `pc_memory` or both, as `league_memory.pc_memory`.
   - Administrator rights (asked at start), at the end of the waiting_for_client and
     client_unreachable codes and as the detail of starting: `admin` (this copy runs as
     administrator), `admin_no` (asked, and answered no or nothing; or started with
@@ -531,7 +560,8 @@ Trust covers what a match says, not its size or shape:
   install's. `ingest.py newcomers [--days 7]` shows how far the installs that signed up in those
   days got: whether they answered the administrator question (the last answer they told: `admin`,
   `admin_no` or `admin_declined`), found the League client (`found_` and the step), sent a first
-  match, and were still collecting an hour after they began; and for the others what they said
+  match, and were still collecting an hour after they began (lists_paused counts as
+  collecting); and for the others what they said
   last, or before they closed (`closed window` after `waiting_for_client no_client.admin_no`
   is somebody who closed the collector while it waited for a League client it never found).
   `relay status` gives the counts of the last 7 days under `newcomers`: `signed_up`, `admin`
@@ -547,6 +577,8 @@ Trust covers what a match says, not its size or shape:
   seconds as mostly that), at the normal
   pace after the client pushed back in fast mode, or had nothing to read, and how many requests fast mode
   has on their way at once. Nothing but numbers. They are kept for 14 days; `ingest.py pace` shows them.
+  A collector after 0.3.11 also sends `off`: the seconds it collected without match lists for want of memory, and the
+  limits that did it (1 the League client's, 2 the PC's, 3 both; 0 none), also when that was while it was paused.
   A collector after 0.3.11 makes no new report while one still waits for a request, and sends one whose request got no
   answer once more, after a request without it was answered. (So the same report can arrive twice.) While it waits for
   League it makes a report only after a LeagueClient ended, which goes with its next check-in: 10 minutes at most.
@@ -600,6 +632,7 @@ IDs, only install names. A `-` is a number that install's version does not send,
 | MB a new | How much LeagueClient's private memory grew for each new match. Only reports that follow each other about one run of one client (told by its start, by the minutes it has run and by its endings), and one start of the collector (its counts never go down), are compared, the first with the last; all such stretches are added up. Left out (`-`) with fewer than 1,000 new matches in them. Anything else that took memory meanwhile, such as its owner using the client, is in it. |
 | League ended | How often LeagueClient ended. The last column says when the latest ending was told, and what the look before it showed. |
 | no memory | How often there was no memory to read the list of programs. |
+| lists off | The minutes it collected without match lists, and the limits that did it: `League`, `PC` or both (`-`: none). |
 | processor % | Processor time of the collector and of LeagueClient: 100 is one core all the time. |
 | match ms | How quickly League answered matches: the middle of the reports' middle times, and of their slow ones. |
 
@@ -678,6 +711,7 @@ python server/ingest.py policy --off          # every collector pauses within 10
 python server/ingest.py policy --fast off     # fast-mode collectors go back to the normal pace (--delay)
 python server/ingest.py policy --fast-delay 1 # fast mode keeps at least 1 s between requests (default 0.4)
 python server/ingest.py policy --fast-flight 2 # fast mode has at most 2 requests on their way at once (default 4, 1 = one at a time)
+python server/ingest.py policy --league-memory 5120 --pc-memory 4096 # stop match lists at these limits (MB; see above)
 python server/ingest.py policy --signups off  # new installs can no longer get a key
 python server/ingest.py policy --block 100    # collectors are asked for at most 100 matches of a list at once (20: a page)
 python server/ingest.py policy --deeper off   # no deeper windows of lists for anybody (on: again, unless stopped per server)
