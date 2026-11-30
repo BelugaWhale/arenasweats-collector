@@ -1607,7 +1607,8 @@ class RepeatTrial(ServerCase):
                 ("another place is waiting than the one after", lambda: sql("UPDATE players SET deep = 400 WHERE puuid = ?", puuid)),
                 ("somebody's read moved the list on", lambda: sql("UPDATE players SET deep_to = 5 WHERE puuid = ?", puuid)),
                 ("it was read by another install", lambda: sql("UPDATE copy_reads SET contributor_id = ?", bob)),
-                ("it was read on another server", lambda: sql("UPDATE copy_reads SET platform = 'HN1'")),
+                ("it was read on another server", lambda: [sql("UPDATE %s SET platform = 'HN1' WHERE puuid = ?" % table, puuid)
+                                                           for table in ("players", "copies", "copy_reads")]),
                 ("the version before has taken a report since", lambda: sql("UPDATE copies SET at = at + 1 WHERE puuid = ?", puuid)),
                 ("League may have restarted since", lambda: sql(
                     "INSERT INTO contributor_history VALUES(?, ?, 'waiting_for_client_fast', '', '')", alice, now - 60)),
@@ -1654,6 +1655,7 @@ class RepeatTrial(ServerCase):
                                                                       "cached": True, "window": [0, 0]}),
                 ("other", "failed", {"failed": True}),
                 ("other", "a report for the list's top", {"begin": 0, "window": [0, 199]}),
+                ("other", "a report for the list's top that names the window's places", {"begin": 0}),
                 ("other", "a report that does not say what was asked", {"asked": None}),
                 ("fresh", "the places asked for", {}),
                 ("fresh", "the places asked for, which end the list", {"listed": 80, "took": 7.0})):
@@ -1671,13 +1673,19 @@ class RepeatTrial(ServerCase):
                 report = dict(self.answer(puuid, item["job"], 200, 200, 25, ids=[901, 902]), **changes)
                 if report["oldest"] is None:                              # (no further back than the block before)
                     report["oldest"] = self.deep(puuid)[1]
-                for _ in range(2):                                        # (our answer was lost: it is sent again)
-                    self.send_report("alice", report)
+                said = "SELECT answered_at, new FROM repeat_trial"
+                self.send_report("alice", report)
+                first, played = self.db.execute(said).fetchall(), self.db.execute("SELECT * FROM seen_days").fetchall()
+                self.assertEqual(first, [(int(self.now), 2)])
+                self.now += 30                                            # (our answer was lost: it is sent again)
+                self.send_report("alice", report)
+                self.assertEqual(self.db.execute(said).fetchall(), first)
+                self.assertEqual(self.db.execute("SELECT * FROM seen_days").fetchall(), played)
                 self.assertEqual(self.trial_rows(), [(6, self.ids["alice"], outcome)])
                 self.assertEqual(self.db.execute(today).fetchall(), counted)    # never among the ordinary windows
                 self.assertEqual(self.count("wanted"), 2)                 # what it showed is wanted all the same
                 if outcome == "fresh":
-                    self.assertEqual(self.deep(puuid)[:2], (0 if "listed" in changes else 400, self.ms(25)))
+                    self.assertEqual(self.deep(puuid)[:2], (0 if "listed" in changes else 400, report["oldest"]))
                 else:
                     self.assertEqual(self.db.execute(state, (puuid,)).fetchone(), before[:-1] + (None,))    # as it was,
                     bobs = self.ask("bob", lists=20)                      # and another install has it at once
@@ -1784,7 +1792,7 @@ class RepeatTrial(ServerCase):
         self.ordinary(500, days_ago=5)                                    # (these go before the others' lists)
         for name in installs:
             for wait in ingest.TRIAL_WAITS:
-                for _ in range(12):
+                for _ in range(14):
                     self.read_first(self.named(wait), name)
         self.sql("UPDATE copy_reads SET at = at - 600")                   # (the lists of every wait are due at once)
         self.admin("policy", "--repeat-trial", "on")
@@ -1792,11 +1800,11 @@ class RepeatTrial(ServerCase):
                   "ingest.clock = lambda: %d\n"
                   "ingest.TRIAL_STOCK, ingest.TRIAL_SPREAD, ingest.REQUESTS_PER_MINUTE = 2, 3600, 10 ** 6\n"
                   "handed = []\n"
-                  "for _ in range(8):\n"
-                  "    for key in %r:\n"
-                  "        answer = ingest.app.test_client().post('/v1/work', json={'platform': 'OC1', 'reports': [], "
+                  "keys = %r\n"
+                  "for key in keys[:1] * 12 + keys[1:] * 8:\n"           # (the first asks for far more than the others)
+                  "    answer = ingest.app.test_client().post('/v1/work', json={'platform': 'OC1', 'reports': [], "
                   "'block': 200, 'windows': 1, 'lists': 2}, headers={'Authorization': 'Bearer ' + key}).get_json()\n"
-                  "        handed.append([item['job'] for item in answer['players']])\n"
+                  "    handed.append([item['job'] for item in answer['players']])\n"
                   "print(json.dumps(handed))\n") % (os.path.join(ROOT, "server"), int(self.now) + 400,
                                                     [self.keys[name] for name in installs])
         workers = [subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True) for _ in range(4)]
@@ -1811,7 +1819,8 @@ class RepeatTrial(ServerCase):
         waits = collections.Counter(wait for wait, *_ in rows)
         each = collections.Counter(install for _, install, _ in rows)
         self.assertEqual(waits, {wait: 30 for wait in ingest.TRIAL_WAITS})    # 30 for each wait, none over,
-        self.assertLessEqual(max(each.values()), 30)                      # and no more than 30 for an install
+        self.assertEqual(each.pop(self.ids[installs[0]]), 30)             # 30 for the install that asked for most,
+        self.assertLessEqual(max(each.values()), 30)                      # and no more for the others
 
     def test_the_version_before_still_runs_on_this_database(self):
         # Why: if this version has to be taken back, the one before must go on taking reports on the live database: it

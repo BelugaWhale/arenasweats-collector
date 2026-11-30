@@ -306,7 +306,7 @@ CREATE TABLE IF NOT EXISTS copy_reads(
     saved INTEGER NOT NULL,                    -- 1: the client answered from its copy, so that is older than `at`
     following INTEGER NOT NULL,                -- fetched afresh, and all it asked for: the place after it, and when its
     oldest INTEGER NOT NULL,                   -- oldest match was played (ms). 0 otherwise.
-    PRIMARY KEY(platform, puuid, contributor_id));
+    PRIMARY KEY(platform, puuid, contributor_id)) WITHOUT ROWID;       -- (one page less to write for each report)
 CREATE INDEX IF NOT EXISTS copy_reads_by_time ON copy_reads(at, contributor_id);
 -- Each time an install read a list that it had read in the last COPY_SECONDS, for KEEP_REPEAT_DAYS (see note_read):
 -- nothing about whose list it was. The reads of the trial are in repeat_trial instead.
