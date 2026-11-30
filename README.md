@@ -64,7 +64,9 @@ three times, and says so; after one more it stops. While it runs it keeps your P
 `config.json` next to the program.
 
 When a new version is out, it asks whether to update before it starts, counting down
-10 seconds; with no answer, it updates. Then it asks whether to turn on fast mode, again
+10 seconds; with no answer, it updates. A download that is not complete after 60 seconds is
+dropped: the collector carries on with the version you have and tries again at the next
+start. Then it asks whether to turn on fast mode, again
 counting down 10 seconds; pressing Enter, or no answer, keeps it off. So it still starts by itself when nobody is at
 the PC. To skip the fast mode question, add `--fast` or `--no-fast` to the end of a
 shortcut's target. While fast mode is on, it says so every time it starts.

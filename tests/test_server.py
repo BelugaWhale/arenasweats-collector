@@ -7,6 +7,7 @@ import copy
 import gzip
 import hashlib
 import http.client
+import http.server
 import io
 import json
 import os
@@ -3861,6 +3862,49 @@ class Updates(WithServer):
         with open(self.program, "rb") as handle:
             self.assertEqual(handle.read(), b"old program")
         self.assertEqual(os.listdir(os.path.dirname(self.program)), ["ArenaSweatsCollector.exe"])
+
+    def test_a_download_that_trickles_is_dropped_in_time_and_changes_nothing(self):
+        # Why: downloads on slow lines held collecting up for up to 15 minutes; if this limit stops working, or leaves
+        # a broken program behind, helpers on those lines collect nothing and we only see that they are gone.
+        for trickles in ("headers", "body"):
+            over, closed = threading.Event(), threading.Event()
+
+            class Trickle(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    if self.path == "/latest":
+                        self.wfile.write(b"HTTP/1.0 200 OK\r\n\r\n" + json.dumps({
+                            "version": "99.0.0", "sha256": "0" * 64, "path": "/download/x.exe"}).encode())
+                        return
+                    self.wfile.write(b"HTTP/1.0 200 OK\r\nContent-Length: 10000000\r\n"
+                                     + (b"X-Long: " if trickles == "headers" else b"\r\n"))
+                    try:
+                        while not over.wait(0.02):          # far more often than any timeout
+                            self.wfile.write(b"x")
+                    except OSError:
+                        closed.set()
+
+                def log_message(self, *args):
+                    pass
+
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Trickle)
+            server.daemon_threads = True
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            with self.subTest(trickles=trickles), unittest.mock.patch.object(sys, "executable", self.program), \
+                    unittest.mock.patch.object(collector, "UPDATE_SECONDS", 1), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                began = time.monotonic()
+                self.assertFalse(collector.offer_update("http://127.0.0.1:%d" % server.server_address[1],
+                                                        ask=lambda prompt: "y", spawn=self.fail))
+                self.assertLess(time.monotonic() - began, 5)
+                self.assertIn("The download took longer than 1 seconds, so it was stopped.", output.getvalue())
+                self.assertEqual(os.listdir(os.path.dirname(self.program)), ["ArenaSweatsCollector.exe"])
+                with open(self.program, "rb") as handle:
+                    self.assertEqual(handle.read(), b"old program")
+                if trickles == "body":
+                    self.assertTrue(closed.wait(10))            # it does not go on in the background
+            over.set()
+            server.shutdown()
+            server.server_close()
 
     def test_latest_and_download_need_no_key(self):
         self.assertEqual(self.http_get("/latest")[0], 404)

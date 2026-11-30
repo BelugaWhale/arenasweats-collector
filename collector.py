@@ -1620,12 +1620,29 @@ class NoAnswer(OSError):
         self.tries = tries
 
 
-def request_url(url, data=None, headers=None, method=None, timeout=30, limit=65536):
+def read_in_pieces(response, limit, progress):
+    """Up to `limit` bytes of an answer's body, read as they arrive: after each piece, `progress` is called with the
+    bytes so far and the whole size (None: the answer does not say)."""
+    size = response.headers.get("Content-Length") or ""
+    size = int(size) if re.fullmatch(r"[0-9]{1,12}", size) else None
+    body = bytearray()
+    while len(body) < limit:
+        piece = response.read1(min(65536, limit - len(body)))
+        if not piece:
+            break
+        body += piece
+        progress(len(body), size)
+    return bytes(body)
+
+
+def request_url(url, data=None, headers=None, method=None, timeout=30, limit=65536, progress=None):
     """Send one request to ArenaSweats. Returns (status, up to `limit` bytes of the body, headers).
     It goes the way Windows' internet settings say: through their proxy when one is set. When that
     gets no answer it tries directly, and whichever way answered goes first from then on, so a
     proxy that is switched off or broken does not cut the collector off. Never follows a redirect.
-    Raises NoAnswer when no way got an answer."""
+    Raises NoAnswer when no way got an answer. `timeout` is for each wait for the network, not for all of them.
+    `progress`, if given, is called before each way is tried (with 0 and None) and as the body arrives (see
+    read_in_pieces); an error it raises that is not an OSError ends the request."""
     global _way
     proxy = system_proxy(url)
     ways = ["proxy", "direct"] if proxy else ["direct"]
@@ -1638,10 +1655,13 @@ def request_url(url, data=None, headers=None, method=None, timeout=30, limit=655
             urllib.request.HTTPSHandler(context=https_context()), NoRedirect())
         request = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
         started = time.monotonic()
+        if progress:
+            progress(0, None)
         try:
             try:
                 with opener.open(request, timeout=timeout) as response:
-                    answer = response.status, response.read(limit), response.headers
+                    body = read_in_pieces(response, limit, progress) if progress else response.read(limit)
+                    answer = response.status, body, response.headers
             except urllib.error.HTTPError as error:         # an answer too, just not a happy one
                 answer = error.code, error.read(limit), error.headers
         except (OSError, http.client.HTTPException) as error:
@@ -3030,6 +3050,11 @@ def program_dir():
 
 
 MAX_UPDATE_BYTES = 60 * 1024 * 1024
+UPDATE_SECONDS = 60    # a new program that has not arrived in full this long after its download began is dropped
+
+
+class TooSlow(Exception):
+    """The new program did not arrive in full within UPDATE_SECONDS."""
 
 
 def version_tuple(text):
@@ -3053,14 +3078,45 @@ def latest_release(base_url):
     return None
 
 
+def download(url):
+    """Get the new program, showing how much of it has arrived. Returns request_url's answer, or raises TooSlow once
+    UPDATE_SECONDS have passed. Only the thread of the request waits for the network, so nothing there can hold this up
+    for longer: no address look-up, no stalled connection and none that sends a byte now and then (a timeout begins
+    again with every byte). When the time is up, that thread stops at the next bytes it gets and tries no other way.
+    The program is kept in memory only, so nothing of it is left."""
+    ends, arrived, shown = time.monotonic() + UPDATE_SECONDS, "0.0 MB", None
+
+    def progress(done, size):           # called in the request's thread
+        nonlocal arrived
+        if time.monotonic() >= ends:
+            raise TooSlow
+        arrived = ("%.1f / %.1f MB (%d%%)" % (done / 1e6, size / 1e6, 100 * done // size) if size
+                   else "%.1f MB" % (done / 1e6))
+
+    request, landed = Flights(), None
+    request.start("download", lambda: request_url(
+        url, headers={"User-Agent": "arenasweats-collector/" + VERSION}, timeout=UPDATE_SECONDS,
+        limit=MAX_UPDATE_BYTES + 1, progress=progress))
+    while landed is None and time.monotonic() < ends:
+        if arrived != shown:            # (written over the last one)
+            shown = arrived
+            print("\r  " + shown.ljust(30), end="", flush=True)
+        landed = request.land(min(0.5, max(0.0, ends - time.monotonic())))
+    print("\r  " + arrived.ljust(30))
+    if landed is None or isinstance(landed[1], TooSlow):
+        raise TooSlow("%s in %d s" % (arrived, UPDATE_SECONDS))
+    if isinstance(landed[1], Exception):
+        raise landed[1]
+    return landed[1]
+
+
 def install_update(release, exe_path):
-    """Download the new program beside this one, check it against its SHA-256 and put it in this
+    """Download the new program, check it against its SHA-256, write it beside this one and put it in this
     one's place. The running program is renamed to <name>.old (Windows allows that), not deleted;
     it is removed on the next start. Raises on any problem, leaving this program as it was."""
     temp = os.path.join(os.path.dirname(exe_path), ".ArenaSweatsCollector.update")
     old = exe_path + ".old"
-    status, body, _ = request_url(release["url"], headers={"User-Agent": "arenasweats-collector/" + VERSION},
-                                  timeout=60, limit=MAX_UPDATE_BYTES + 1)
+    status, body, _ = download(release["url"])
     if status != 200:
         raise ValueError("the download answered with status %d" % status)
     if len(body) > MAX_UPDATE_BYTES:
@@ -3184,13 +3240,26 @@ def offer_update(base_url, ask=timed_input, spawn=subprocess.Popen):
     if answer not in ("", "y", "yes", "是"):
         print("Keeping version %s." % VERSION)
         return False
-    print("Downloading %s ..." % release["version"])
+    print(both("Downloading version %s. If it takes longer than %d seconds, the collector carries on with version %s."
+               % (release["version"], UPDATE_SECONDS, VERSION),
+               "正在下载 %s 版本。如果 %d 秒内没有下载完，采集器会继续使用 %s 版本。"
+               % (release["version"], UPDATE_SECONDS, VERSION), 0))
     try:
         install_update(release, sys.executable)
-    except (OSError, ValueError, http.client.HTTPException) as error:
-        print("The update did not work (%s). Carrying on with version %s." % (error, VERSION))
+    except TooSlow as error:
+        early_notes.append("the download of %s was dropped: %s" % (release["version"], error))
+        print(both("The download took longer than %d seconds, so it was stopped. Carrying on with version %s.\n"
+                   "It tries again at the next start. You can also download the new version from arenasweats.lol."
+                   % (UPDATE_SECONDS, VERSION),
+                   "下载超过了 %d 秒，已停止。采集器会继续使用 %s 版本。\n"
+                   "下次启动时会再试一次。你也可以到 arenasweats.lol 下载新版本。" % (UPDATE_SECONDS, VERSION), 0))
         return False
-    print("Updated to %s. Starting it ..." % release["version"])
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        early_notes.append("the update to %s did not work: %s" % (release["version"], error))
+        print(both("The update did not work (%s). Carrying on with version %s." % (error, VERSION),
+                   "更新没有成功，采集器会继续使用 %s 版本。" % VERSION, 0))
+        return False
+    print(both("Updated to %s. Starting it ..." % release["version"], "已更新到 %s，正在启动……" % release["version"], 0))
     spawn([sys.executable] + sys.argv[1:])
     return True
 
