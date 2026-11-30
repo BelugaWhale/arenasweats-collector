@@ -17,6 +17,7 @@ Manage keys / policy:  python server/ingest.py --help
 import argparse
 import base64
 import calendar
+import contextlib
 import gzip
 import hashlib
 import heapq
@@ -145,8 +146,8 @@ TRIAL_OTHER_SHARE = 0.25         # ... more than this share are neither the plac
 TRIAL_STOCK = 300                # a trial read takes the place of an ordinary deeper window, and only while this many
                                  # more are waiting for that install: 27 GB of list entries at the 0.45 MB each measured on
                                  # OC1 (30 Nov 2026), more than one run of a client can hold. So none reads more for it.
-TRIAL_PLACE_SECONDS = 0.01       # an answer quicker than this for each match listed is not an ordinary one (the fastest
-                                 # of 2,450 reads of 200 on HN1 and HN10, 27-30 Nov 2026, took over 5 s: 0.025 s each)
+QUICK_PLACE_SECONDS = 0.01       # an answer quicker than this for each match listed was not fetched afresh, as far as we
+                                 # can tell (2,450 reads of 200 on HN1 and HN10, 27-30 Nov 2026, each took over 5 s)
 
 # ---- event games the rankings server is waiting for (see relay `urgent`): handed out before anything else
 URGENT_GAME_SECONDS = 300        # such a match not held yet is handed out again this often (it may not have ended)
@@ -386,8 +387,8 @@ def connect():
     return db
 
 
-def connect_to_look():
-    """The database just as it is, read-only: no table or column is added to it (as connect may)."""
+def connect_read_only():
+    """The database for a command that only looks: nothing in it is changed, and it is not brought up to date either."""
     return sqlite3.connect(pathlib.Path(os.path.abspath(db_path())).as_uri() + "?mode=ro", uri=True, timeout=10)
 
 
@@ -1534,12 +1535,12 @@ def take_report(db, platform, now, season, report, reader):
 def answer_kind(report):
     """How a client answered a read of a list: "fresh" (fetched afresh, the places asked for as far as it says), "copy"
     (from its copy: at once, and of other places or with SAVED_COPY_PLACES matches or more) or "other" (failed, nothing
-    listed, other places fetched afresh, or not told: collectors up to 0.3.7)."""
+    listed, other places fetched afresh, too quick to tell, or not told: collectors up to 0.3.7)."""
     if report["failed"] or not report["block"] or not report["listed"]:
         return "other"
     if report["took"] < SAVED_COPY_SECONDS:
         return "copy" if report["cached"] or report["listed"] >= SAVED_COPY_PLACES else "other"
-    return "other" if report["cached"] else "fresh"
+    return "other" if report["cached"] or report["took"] < QUICK_PLACE_SECONDS * report["listed"] else "fresh"
 
 
 def maybe_restarted(db, contributor, since):
@@ -1698,7 +1699,7 @@ def trial_kind(report, begin, older_than):
     if report["cached"]:
         return "copy" if report["took"] < SAVED_COPY_SECONDS else "other"
     if (report["window"] and report["window"][0] == begin and 0 < report["oldest"] < older_than
-            and report["took"] >= max(SAVED_COPY_SECONDS, TRIAL_PLACE_SECONDS * report["listed"])):
+            and report["took"] >= max(SAVED_COPY_SECONDS, QUICK_PLACE_SECONDS * report["listed"])):
         return "fresh"
     return "other"
 
@@ -2195,54 +2196,6 @@ def cmd_stats(db, _args):
           "windows are %s (policy --deeper)" % (block_limit(db), "off" if deeper_off(db) else "on"))
 
 
-def deeper_off(db):
-    """Whether policy --deeper off has switched deeper windows off for every server."""
-    return dict(db.execute("SELECT name, value FROM settings WHERE name = 'deeper'")).get("deeper", "1") != "1"
-
-
-def cmd_policy(db, args):
-    if args.block is not None and not PAGE <= args.block <= LIST_CAP:
-        raise ValueError("--block must be between %d and %d (no client lists more)" % (PAGE, LIST_CAP))
-    season = date_ms(args.season_start) if args.season_start else None
-    if args.fast_delay is not None and not 0 <= args.fast_delay <= 60:
-        raise ValueError("--fast-delay must be between 0 and 60 seconds")
-    if args.fast_flight is not None and not 1 <= args.fast_flight <= 100:
-        raise ValueError("--fast-flight must be between 1 and 100")
-    if args.repeat_trial == "on" and (args.deeper == "off" or (args.deeper is None and deeper_off(db))):
-        raise ValueError("the trial of repeat reads needs deeper windows, which are off (policy --deeper on)")
-    with db:
-        before, block = get_policy(db)["season_start"], block_limit(db)
-        signups, fast = {"on": 1, "off": 0}.get(args.signups), {"on": 1, "off": 0}.get(args.fast)
-        deeper = {"on": 1, "off": 0}.get(args.deeper)
-        trial = 0 if deeper == 0 else {"on": 1, "off": 0}.get(args.repeat_trial)      # (off with the windows it reads)
-        for name, value in (("enabled", args.enabled), ("delay", args.delay), ("message", args.message),
-                            ("season_start", season), ("signups", signups), ("fast", fast),
-                            ("fast_delay", args.fast_delay), ("fast_flight", args.fast_flight), ("deeper", deeper),
-                            ("repeat_trial", trial)):
-            if value is not None:
-                db.execute("INSERT OR REPLACE INTO settings VALUES(?, ?)", (name, str(value)))
-        stop_unclear_trial(db, int(clock()))
-        if args.block is not None and args.block != block:
-            # In force from the next request for work. Lists whose reads failed are tried again at once, with the
-            # new number. With more allowed, the lists that one request listed fewer of than that are read in one
-            # request again, which goes further back.
-            db.execute("INSERT OR REPLACE INTO settings VALUES('block', ?)", (str(args.block),))
-            db.execute("UPDATE players SET fails = 0 WHERE fails > 0 AND back != 1")
-            again = read_again(db, depth_below=args.block) if args.block > block else 0
-            print("Collectors are now asked for up to %d matches of a list in one request%s." % (
-                args.block, "; %d match lists will be read again in one request" % again if again else ""))
-        if season is not None and season < before:
-            # Lists were only read back to the old date. Every list read so far is due again at once, and is
-            # asked for everything since the new date.
-            changed = db.execute("UPDATE players SET read_to = 0, back = 0, deep = 0, due_at = MIN(due_at, ?) "
-                                 "WHERE checked_at > 0", (int(clock()),)).rowcount
-            print("The season now starts earlier: %d match lists will be read again back to the new date." % changed)
-    print("Policy: %s, new installs %s; up to %d matches of a list in one request; deeper windows %s; the trial of "
-          "repeat reads %s" % (
-              get_policy(db), "can sign up" if signups_open(db) else "cannot sign up", block_limit(db),
-              "off" if deeper_off(db) else "on", TRIAL_STATES[trial_state(db, trial_counts(db, int(clock())))]))
-
-
 TRIAL_STATES = {"off": "off", "on": "on", "done": "done (every wait has ended)",
                 "stopped": "STOPPED by itself (more than %d%% of its answers were unclear)" % (100 * TRIAL_OTHER_SHARE)}
 REPEAT_GAPS = (5, 6, 7, 8, 10, 15, 20, 30, 60, 360, COPY_SECONDS // 60)    # repeats: up to these many minutes together
@@ -2269,7 +2222,7 @@ def show_answers(rows):
         print(line)
 
 
-def cmd_repeats(db, _args):
+def cmd_repeats(db):
     """Print how clients answered when an install read a list again (see note_read), and the trial (see trial_read)."""
     now = int(clock())
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'repeat_trial'").fetchone():
@@ -2300,6 +2253,56 @@ def cmd_repeats(db, _args):
             print("  gaps of %d-%d minutes: %d" % (least, most, len(of)))
             show_answers(of)
         least = most
+
+
+def deeper_off(db):
+    """Whether policy --deeper off has switched deeper windows off for every server."""
+    return dict(db.execute("SELECT name, value FROM settings WHERE name = 'deeper'")).get("deeper", "1") != "1"
+
+
+def cmd_policy(db, args):
+    if args.repeat_trial == "on" and (args.deeper == "off" or (args.deeper is None and deeper_off(db))):
+        raise ValueError("the trial of repeat reads needs deeper windows, which are off (policy --deeper on)")
+    if args.block is not None and not PAGE <= args.block <= LIST_CAP:
+        raise ValueError("--block must be between %d and %d (no client lists more)" % (PAGE, LIST_CAP))
+    season = date_ms(args.season_start) if args.season_start else None
+    if args.fast_delay is not None and not 0 <= args.fast_delay <= 60:
+        raise ValueError("--fast-delay must be between 0 and 60 seconds")
+    if args.fast_flight is not None and not 1 <= args.fast_flight <= 100:
+        raise ValueError("--fast-flight must be between 1 and 100")
+    with db:
+        before, block = get_policy(db)["season_start"], block_limit(db)
+        signups, fast = {"on": 1, "off": 0}.get(args.signups), {"on": 1, "off": 0}.get(args.fast)
+        deeper = {"on": 1, "off": 0}.get(args.deeper)
+        for name, value in (("enabled", args.enabled), ("delay", args.delay), ("message", args.message),
+                            ("season_start", season), ("signups", signups), ("fast", fast),
+                            ("fast_delay", args.fast_delay), ("fast_flight", args.fast_flight), ("deeper", deeper)):
+            if value is not None:
+                db.execute("INSERT OR REPLACE INTO settings VALUES(?, ?)", (name, str(value)))
+        if args.block is not None and args.block != block:
+            # In force from the next request for work. Lists whose reads failed are tried again at once, with the
+            # new number. With more allowed, the lists that one request listed fewer of than that are read in one
+            # request again, which goes further back.
+            db.execute("INSERT OR REPLACE INTO settings VALUES('block', ?)", (str(args.block),))
+            db.execute("UPDATE players SET fails = 0 WHERE fails > 0 AND back != 1")
+            again = read_again(db, depth_below=args.block) if args.block > block else 0
+            print("Collectors are now asked for up to %d matches of a list in one request%s." % (
+                args.block, "; %d match lists will be read again in one request" % again if again else ""))
+        trial = 0 if deeper == 0 else {"on": 1, "off": 0}.get(args.repeat_trial)      # (off with the windows it reads)
+        if trial is not None:
+            db.execute("INSERT OR REPLACE INTO settings VALUES('repeat_trial', ?)", (str(trial),))
+            stop_unclear_trial(db, int(clock()))
+        print("The trial of repeat reads is %s." % TRIAL_STATES[trial_state(db, trial_counts(db, int(clock())))])
+
+        if season is not None and season < before:
+            # Lists were only read back to the old date. Every list read so far is due again at once, and is
+            # asked for everything since the new date.
+            changed = db.execute("UPDATE players SET read_to = 0, back = 0, deep = 0, due_at = MIN(due_at, ?) "
+                                 "WHERE checked_at > 0", (int(clock()),)).rowcount
+            print("The season now starts earlier: %d match lists will be read again back to the new date." % changed)
+    print("Policy: %s, new installs %s; up to %d matches of a list in one request; deeper windows %s" % (
+        get_policy(db), "can sign up" if signups_open(db) else "cannot sign up", block_limit(db),
+        "off" if deeper_off(db) else "on"))
 
 
 def cmd_export(db, args):
@@ -2539,12 +2542,17 @@ def main(argv=None):
     export_parser.add_argument("--platform", help="only this server's matches, for example OC1")
     args = parser.parse_args(argv)
 
+    if args.command == "repeats":
+        with contextlib.closing(connect_read_only()) as db:
+            cmd_repeats(db)
+        return 0
+
     if args.command == "serve":
         app.run(host="127.0.0.1", port=args.port)
         return 0
-    db = connect_to_look() if args.command == "repeats" else connect()
+    db = connect()
     handlers = {"add-key": cmd_add_key, "keys": cmd_keys, "newcomers": cmd_newcomers, "purge": cmd_purge,
-                "stats": cmd_stats, "pace": cmd_pace, "repeats": cmd_repeats,
+                "stats": cmd_stats, "pace": cmd_pace,
                 "policy": cmd_policy, "export": cmd_export, "relay": cmd_relay,
                 "disable-key": lambda d, a: cmd_set_key(d, a, 1), "enable-key": lambda d, a: cmd_set_key(d, a, 0)}
     try:

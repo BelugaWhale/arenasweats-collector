@@ -1744,14 +1744,14 @@ class RepeatTrial(ServerCase):
             self.send_report("alice", self.answer(puuid, item["job"], 200, 200, 25, failed=True))
             self.assertEqual(sum(outcome == "other" for *_, outcome in self.trial_rows()), others)
             self.assertEqual(ingest.trial_setting(self.db), setting)
-        self.assertIn("repeat reads STOPPED by itself", self.admin("policy"))
-        self.assertIn("repeat reads STOPPED by itself", self.admin("policy", "--repeat-trial", "on"))    # (they still are)
+        self.assertIn("repeat reads is STOPPED by itself", self.admin("policy"))
+        self.assertIn("repeat reads is STOPPED by itself", self.admin("policy", "--repeat-trial", "on"))    # (they still are)
         self.fill(10, "fresh", 8)                                         # answers that came late change nothing
         self.assertEqual(ingest.trial_setting(self.db), "stopped")
         self.read_first(self.named(6))
         self.now += 7 * 60
         self.assertEqual(self.tried(self.ask()), [])
-        self.assertIn("repeat reads on", self.admin("policy", "--repeat-trial", "on"))    # (4 of 20: admin may go on)
+        self.assertIn("repeat reads is on", self.admin("policy", "--repeat-trial", "on"))    # (4 of 20: admin may go on)
         self.assertEqual(len(self.tried(self.ask())), 1)
 
     def test_off_means_off_from_the_next_request_and_with_the_deeper_windows(self):
@@ -1766,7 +1766,7 @@ class RepeatTrial(ServerCase):
         self.admin("policy", "--repeat-trial", "on")
         (item,) = self.tried(self.ask())
         self.sql("UPDATE players SET job = ? WHERE puuid = ?", item["job"], item["puuid"])
-        self.assertIn("repeat reads off", self.admin("policy", "--repeat-trial", "off"))
+        self.assertIn("repeat reads is off", self.admin("policy", "--repeat-trial", "off"))
         self.assertEqual(self.tried(self.ask()), [])                      # off: from the next request
         counted = self.db.execute("SELECT * FROM deep_days").fetchall()
         self.send_report("alice", self.answer(item["puuid"], item["job"], 200, 200, 10, cached=True, took=0.1,
@@ -1774,10 +1774,10 @@ class RepeatTrial(ServerCase):
         self.assertEqual(self.trial_rows()[0][2], "copy")                 # (one still out is taken for what it is,
         self.assertEqual(self.db.execute("SELECT * FROM deep_days").fetchall(), counted)    # not an ordinary window)
         self.admin("policy", "--repeat-trial", "on")
-        self.assertIn("repeat reads off", self.admin("policy", "--deeper", "off"))
+        self.assertIn("repeat reads is off", self.admin("policy", "--deeper", "off"))
         self.assertIn("needs deeper windows", self.admin("policy", "--repeat-trial", "on"))
         self.assertIn("needs deeper windows", self.admin("policy", "--deeper", "off", "--repeat-trial", "on"))
-        self.assertIn("repeat reads off", self.admin("policy", "--deeper", "on"))      # it does not come back by itself,
+        self.assertIn("repeat reads is off", self.admin("policy", "--deeper", "on"))      # it does not come back by itself,
         self.assertEqual(self.tried(self.ask()), [])
         self.assertEqual(len(self.trial_rows()), 1)                       # and what it found is kept
         self.assertIn("6 minutes: 1 handed out: 0 fresh, 1 from the copy", self.admin("repeats"))
@@ -1867,6 +1867,12 @@ class RepeatTrial(ServerCase):
             (500, 200, 1, 0, 0, 39, 0, 15000, 40, 1, 0, 0, "other"),      # (the one before was the copy: older than 500 s)
             (600, 200, 1, 0, 0, 39, 0, 15000, 40, 0, 0, 1, "fresh")])
         self.assertNotIn(puuid, json.dumps(self.db.execute("SELECT * FROM repeats").fetchall()))
+        self.assertEqual(self.db.execute("SELECT following FROM copy_reads WHERE contributor_id = ?", (alice,)).fetchone(),
+                         (40,))                                           # (a read the trial may follow on from,)
+        self.send_report("bob", self.answer(puuid, "g", 0, 200, 9, took=1.5))     # (but 200 matches in 1.5 s may be a
+        self.assertEqual(self.db.execute("SELECT following FROM copy_reads WHERE contributor_id = ?",      # copy, older
+                                         (self.ids["bob"],)).fetchone(), (0,))    # than its report says)
+        self.sql("DELETE FROM repeats WHERE contributor_id = ?", self.ids["bob"])
         shown = self.admin("repeats")
         self.assertIn("Other repeats in the last 14 days: 1, and 2 not shown", shown)
         self.assertIn("gaps of 0-5 minutes: 1", shown)
@@ -1886,7 +1892,7 @@ class RepeatTrial(ServerCase):
         ingest.prepared.clear()
         self.assertIn("not been restarted on this version", self.admin("repeats"))
         self.assertEqual(self.db.execute("SELECT name FROM sqlite_master ORDER BY name").fetchall(), before)
-        with contextlib.closing(ingest.connect_to_look()) as look:
+        with contextlib.closing(ingest.connect_read_only()) as look:
             with self.assertRaisesRegex(Exception, "readonly"):
                 look.execute("DELETE FROM settings")
 
