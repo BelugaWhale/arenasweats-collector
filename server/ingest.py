@@ -22,6 +22,7 @@ import hashlib
 import heapq
 import json
 import os
+import pathlib
 import re
 import secrets
 import shutil
@@ -124,6 +125,28 @@ DEEPER_STOP_SHARE = 0.5          # deeper windows stop going out on a server whe
 DEEPER_STOP_MIN = 20             # (and at least this many) in the last DEEPER_JUDGE_DAYS days (UTC, today too) did not give
 DEEPER_JUDGE_DAYS = 2            # the places asked for: their clients answer from copies, or do not start where asked. Once
                                  # those days have passed with none answered, windows go out again, and the next ones tell.
+
+# ---- an install that reads the same list again (see note_read), and the trial of such reads (see trial_read): is the
+#      client's copy of a list gone soon enough to ask the same install for the list's next deeper window?
+KEEP_REPEAT_DAYS = 14            # ordinary repeats are kept this long (the trial's reads are kept)
+RESTART_MARGIN = 300             # a read is reported up to a few minutes after it: a restart this long before counts too
+RESTART_STATES = ("starting", "waiting_for_client", "client_unreachable", "client_failing", "closed", "stopped", "error")
+                                 # states that may mean the League client restarted, which clears its copies. (A quick
+                                 # restart need not show: after the start, installs check in every 10 minutes.)
+TRIAL_WAITS = (6, 10, 15)        # minutes after the report of an install's read when it may be handed the next window of
+                                 # that list. Each list has one of them (by its hash), and is tried once
+TRIAL_SPREAD = 240               # ... for this many seconds from then on
+TRIAL_READS = 30                 # reads for each wait (answered, or still out)
+TRIAL_HANDED = 40                # ... and at most this many handed out, with the ones for those that got no answer
+TRIAL_INSTALL = 30               # reads handed to any one install at most, all waits together
+TRIAL_COPIES = 3                 # a wait stops at this many answers from the client's copy
+TRIAL_OTHER_MIN = 12             # all waits stop when, of at least this many answers,
+TRIAL_OTHER_SHARE = 0.25         # ... more than this share are neither the places asked for nor the client's copy
+TRIAL_STOCK = 300                # a trial read takes the place of an ordinary deeper window, and only while this many
+                                 # more are waiting for that install: 27 GB of list entries at the 0.45 MB each measured on
+                                 # OC1 (30 Nov 2026), more than one run of a client can hold. So none reads more for it.
+TRIAL_PLACE_SECONDS = 0.01       # an answer quicker than this for each match listed is not an ordinary one (the fastest
+                                 # of 2,450 reads of 200 on HN1 and HN10, 27-30 Nov 2026, took over 5 s: 0.025 s each)
 
 # ---- event games the rankings server is waiting for (see relay `urgent`): handed out before anything else
 URGENT_GAME_SECONDS = 300        # such a match not held yet is handed out again this often (it may not have ended)
@@ -272,6 +295,47 @@ CREATE TABLE IF NOT EXISTS copies(
     platform TEXT NOT NULL, puuid TEXT NOT NULL, contributor_id INTEGER NOT NULL, at INTEGER NOT NULL,
     PRIMARY KEY(platform, puuid, contributor_id));
 CREATE INDEX IF NOT EXISTS copies_by_time ON copies(at);
+-- What the read behind each row of `copies` was. (A table of its own: the version before writes `copies` without naming
+-- its columns, so it could not run with one more there.) A row counts only while copy_at is its copies row's `at`: the
+-- version before moves that on without this one.
+CREATE TABLE IF NOT EXISTS copy_reads(
+    platform TEXT NOT NULL, puuid TEXT NOT NULL, contributor_id INTEGER NOT NULL, copy_at INTEGER NOT NULL,
+    at INTEGER NOT NULL,                       -- when the report of the read arrived ...
+    job TEXT,                                  -- ... and its token (the same report may arrive again)
+    begin INTEGER NOT NULL,                    -- the first place it asked for
+    saved INTEGER NOT NULL,                    -- 1: the client answered from its copy, so that is older than `at`
+    following INTEGER NOT NULL,                -- fetched afresh, and all it asked for: the place after it, and when its
+    oldest INTEGER NOT NULL,                   -- oldest match was played (ms). 0 otherwise.
+    PRIMARY KEY(platform, puuid, contributor_id));
+CREATE INDEX IF NOT EXISTS copy_reads_by_time ON copy_reads(at, contributor_id);
+-- Each time an install read a list that it had read in the last COPY_SECONDS, for KEEP_REPEAT_DAYS (see note_read):
+-- nothing about whose list it was. The reads of the trial are in repeat_trial instead.
+CREATE TABLE IF NOT EXISTS repeats(
+    at INTEGER NOT NULL, platform TEXT NOT NULL, contributor_id INTEGER NOT NULL,
+    gap INTEGER NOT NULL,                      -- seconds between the two reports
+    earlier INTEGER,                           -- the first place the earlier read asked for (NULL: not known) ...
+    earlier_saved INTEGER,                     -- ... and 1 when the client answered that one from its copy
+    begin INTEGER NOT NULL,                    -- the first place this one asked for
+    first INTEGER, last INTEGER,               -- the places the client said it gave (NULL: it did not say)
+    cached INTEGER NOT NULL,                   -- 1: the collector says those are other places than the ones asked for
+    took_ms INTEGER, listed INTEGER,           -- how long the client took and the matches it listed (NULL: not said)
+    failed INTEGER NOT NULL,
+    new INTEGER NOT NULL,                      -- the Arena matches it showed that no list had shown before
+    restarted INTEGER NOT NULL,                -- 1: the install said something in between that may mean a restart
+    outcome TEXT NOT NULL);                    -- fresh, copy or other (see answer_kind)
+CREATE INDEX IF NOT EXISTS repeats_by_time ON repeats(at);
+-- The reads of the trial (see trial_read): kept after it ends, at most TRIAL_HANDED for each wait.
+CREATE TABLE IF NOT EXISTS repeat_trial(
+    list TEXT PRIMARY KEY,                     -- a hash of the server and the player: each list is tried once
+    job TEXT NOT NULL,                         -- the token its report must carry
+    platform TEXT NOT NULL, contributor_id INTEGER NOT NULL,
+    wait INTEGER NOT NULL,                     -- minutes (see TRIAL_WAITS)
+    earlier INTEGER NOT NULL, earlier_at INTEGER NOT NULL,   -- the install's earlier read: its first place, its report
+    older_than INTEGER NOT NULL,               -- when the oldest match of the earlier read was played (ms)
+    begin INTEGER NOT NULL, handed_at INTEGER NOT NULL,      -- this read
+    answered_at INTEGER, outcome TEXT,         -- its answer (NULL: none yet): fresh, copy or other (see trial_kind)
+    first INTEGER, last INTEGER, cached INTEGER, took_ms INTEGER, listed INTEGER, failed INTEGER, new INTEGER,
+    restarted INTEGER);                        -- (as in repeats)
 CREATE INDEX IF NOT EXISTS games_by_time ON games(created_ms);
 CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS games_by_arrival ON games(received_at, platform, contributor_id);
@@ -320,6 +384,11 @@ def connect():
         prepared.add(path)
     db.execute("PRAGMA synchronous=NORMAL")
     return db
+
+
+def connect_to_look():
+    """The database just as it is, read-only: no table or column is added to it (as connect may)."""
+    return sqlite3.connect(pathlib.Path(os.path.abspath(db_path())).as_uri() + "?mode=ro", uri=True, timeout=10)
 
 
 def add_contributor_days(db):
@@ -984,6 +1053,7 @@ def work():
                               (judged["deeper"] if windows else [])),
                              key=lambda entry: -entry[0])) if deep else None
     fetch, handed = [], []
+    trials = set()                              # the token of this answer's read of the trial, if it has one
 
     def pick(sql, *values):
         return db.execute(sql, values).fetchall() if values[-1] > 0 else []
@@ -1022,16 +1092,25 @@ def work():
         key (see deep_key); both in the order of worth, one indexed look-up each. Players in a number not judged yet
         (it is judged again every FIT_SECONDS) come after, the ones in the most held matches first. Never to the
         install that read the list last within COPY_SECONDS: its client may answer from its saved copy; and a deeper
-        window never to any install whose client holds a copy of that list (see `copies`)."""
-        copied, enough = now - COPY_SECONDS, len(handed) + limit
+        window never to any install whose client holds a copy of that list (see `copies`), except the trial's: while it
+        is on, at most one window of an answer is swapped for one of the trial's (see trial_read)."""
+        copied, enough, looked = now - COPY_SECONDS, len(handed) + limit, False
         for _, kind, value, _ in order:
             if len(handed) >= enough or sum(item["count"] for item in handed) + block > PLACES_PER_ROUND:
                 return
             if kind == FIRST:
                 hand(pick(FIRST_READS_OF, platform, value, now, now, g.contributor, copied, enough - len(handed)))
             else:
-                hand(pick(DEEPER_OF, platform, value, now, now, g.contributor, copied, g.contributor, copied,
-                          enough - len(handed)))
+                rows, place = pick(DEEPER_OF, platform, value, now, now, g.contributor, copied, g.contributor, copied,
+                                   enough - len(handed)), len(handed)
+                trial = trial_read(db, platform, g.contributor, now) if rows and not looked else None
+                looked = looked or bool(rows)
+                if trial:
+                    rows[0] = trial["window"]       # (the first one always goes out: there is room for its places)
+                hand(rows)
+                if trial:
+                    start_trial(db, platform, g.contributor, now, trial, handed[place]["job"])
+                    trials.add(handed[place]["job"])
         hand(pick(FIRST_READS, platform, now, now, g.contributor, copied, enough - len(handed)))
 
     db.execute("BEGIN IMMEDIATE")       # so two collectors are never handed the same work
@@ -1113,7 +1192,8 @@ def work():
                             places=sum(item.get("count", PAGE) for item in lists_handed))
             for item in handed:
                 if item["begin"]:
-                    count_deep(db, platform, now, item["begin"], handed=1)
+                    if item["job"] not in trials:       # (the trial's are counted in repeat_trial only)
+                        count_deep(db, platform, now, item["begin"], handed=1)
                 elif "count" in item:
                     count_size(db, platform, now, item["count"], handed=1)
     return jsonify({"games": fetch, "players": handed, "wait": 0 if fetch or handed else 60,
@@ -1134,10 +1214,23 @@ FIRST_READS = ("SELECT " + COLUMNS + " FROM players INDEXED BY players_back WHER
                "ORDER BY games DESC, rowid DESC LIMIT ?")
 NEVER_READ = ("SELECT " + COLUMNS + " FROM players INDEXED BY players_never WHERE platform = ? AND checked_at = 0 "
               "AND due_at <= ? AND leased_until < ? ORDER BY games DESC, rowid DESC LIMIT ?")
+DEEPER_FREE = ("deep_due <= ? AND leased_until < ? AND NOT (reader = ? AND reader_at > ?) "
+               "AND NOT EXISTS (SELECT 1 FROM copies c WHERE c.platform = players.platform AND c.puuid = players.puuid "
+               "AND c.contributor_id = ? AND c.at > ?) LIMIT ?")
 DEEPER_OF = ("SELECT " + COLUMNS + ", deep FROM players INDEXED BY players_deep WHERE platform = ? AND deep > 0 "
-             "AND deep_key = ? AND deep_due <= ? AND leased_until < ? AND NOT (reader = ? AND reader_at > ?) "
-             "AND NOT EXISTS (SELECT 1 FROM copies c WHERE c.platform = players.platform AND c.puuid = players.puuid "
-             "AND c.contributor_id = ? AND c.at > ?) LIMIT ?")
+             "AND deep_key = ? AND " + DEEPER_FREE)
+# The trial (see trial_read): how many deeper windows an install could be given, up to a number; and the lists whose
+# waiting window follows on from this install's own read of a few minutes ago. (CROSS JOIN: in this order.)
+TRIAL_WAITING = ("SELECT COUNT(*) FROM (SELECT 1 FROM players INDEXED BY players_deep WHERE platform = ? AND deep > 0 "
+                 "AND " + DEEPER_FREE + ")")
+TRIAL_NEXT = ("SELECT r.at, r.begin, p.deep_to, p.puuid, p.read_to, p.checked_at, p.back, p.pace, p.games, p.deep "
+              "FROM copy_reads r INDEXED BY copy_reads_by_time "
+              "CROSS JOIN copies c ON c.platform = r.platform AND c.puuid = r.puuid AND c.contributor_id = r.contributor_id "
+              "AND c.at = r.copy_at "
+              "CROSS JOIN players p ON p.platform = r.platform AND p.puuid = r.puuid "
+              "WHERE r.at > ? AND r.at <= ? AND r.contributor_id = ? AND r.platform = ? AND r.following > 0 "
+              "AND p.deep = r.following AND p.deep_to = r.oldest AND p.deep <= ? AND p.deep_due <= ? AND p.deep_fails = 0 "
+              "AND p.fails = 0 AND p.leased_until < ? ORDER BY r.at")
 FIRST, DEEPER = 0, 1     # what an entry of the order of worth (see worths) is: lists never read in one request, or windows
 
 
@@ -1325,9 +1418,12 @@ def take_report(db, platform, now, season, report, reader):
     new = db.executemany("INSERT OR IGNORE INTO wanted(platform, game_id) VALUES(?, ?)",
                          [(platform, game_id) for game_id in missing]).rowcount
     where = (platform, report["puuid"])
-    if not report["failed"]:
-        # Its client keeps a copy of this list now (or had one): no deeper window of it goes to this install for a while.
-        db.execute("INSERT OR REPLACE INTO copies VALUES(?, ?, ?, ?)", where + (reader, now))
+    trial = db.execute("SELECT begin, older_than, earlier_at, contributor_id, outcome FROM repeat_trial WHERE list = ? "
+                       "AND job = ?", (list_hash(*where), report["job"])).fetchone()
+    note_read(db, platform, now, report, reader, new, trial is not None)
+    if trial:
+        take_trial(db, platform, now, season, report, reader, held, missing, new, *trial)
+        return
     if report["block"] and report["begin"]:
         take_window(db, platform, now, season, report, reader, held, missing, new)
         return
@@ -1435,6 +1531,200 @@ def take_report(db, platform, now, season, report, reader):
                    (begin, oldest, pace, deep_key(oldest, pace, games) if begin else 0, now) + where)
 
 
+def answer_kind(report):
+    """How a client answered a read of a list: "fresh" (fetched afresh, the places asked for as far as it says), "copy"
+    (from its copy: at once, and of other places or with SAVED_COPY_PLACES matches or more) or "other" (failed, nothing
+    listed, other places fetched afresh, or not told: collectors up to 0.3.7)."""
+    if report["failed"] or not report["block"] or not report["listed"]:
+        return "other"
+    if report["took"] < SAVED_COPY_SECONDS:
+        return "copy" if report["cached"] or report["listed"] >= SAVED_COPY_PLACES else "other"
+    return "other" if report["cached"] else "fresh"
+
+
+def maybe_restarted(db, contributor, since):
+    """When an install last said something, since `since`, that may mean its League client restarted (its copies are
+    gone then, so what it reads says nothing about how long they are kept). None: it did not."""
+    return db.execute("SELECT MAX(at) FROM contributor_history WHERE contributor_id = ? AND at > ? AND "
+                      "replace(state, '_fast', '') IN (%s)" % ", ".join("?" * len(RESTART_STATES)),
+                      (contributor, since) + RESTART_STATES).fetchone()[0]
+
+
+def answer_columns(report):
+    """What a report says of its answer, as repeats and repeat_trial keep it."""
+    block = report["block"]
+    return (report["window"] or (None, None)) + (
+        int(report["cached"]), int(report["took"] * 1000) if block else None, report["listed"] if block else None,
+        int(report["failed"]))
+
+
+def note_read(db, platform, now, report, reader, new, trial):
+    """The install `reader` read a list. Its client keeps a copy of it now (or had one): `copies` says so, and no deeper
+    window of it goes to this install for COPY_SECONDS (except the trial's). And when this install read the same list in
+    the last COPY_SECONDS, that is a row of `repeats` (a read of the trial is kept in repeat_trial instead): how long
+    Tencent's clients keep a copy is judged from those."""
+    where = (platform, report["puuid"], reader)
+    earlier = db.execute("SELECT c.at, r.at, r.job, r.begin, r.saved FROM copies c LEFT JOIN copy_reads r ON "
+                         "r.platform = c.platform AND r.puuid = c.puuid AND r.contributor_id = c.contributor_id AND "
+                         "r.copy_at = c.at WHERE c.platform = ? AND c.puuid = ? AND c.contributor_id = ?", where).fetchone()
+    # (A collector sends a report again when it did not get our answer to it: that is not another read.)
+    again = earlier is not None and report["job"] is not None and earlier[2] == report["job"]
+    kind = answer_kind(report)
+    if earlier and not again and not trial:
+        copied_at, read_at, _, begin, saved = earlier
+        before = copied_at if read_at is None else read_at
+        db.execute("DELETE FROM repeats WHERE at < ?", (now - KEEP_REPEAT_DAYS * 86400,))
+        db.execute("INSERT INTO repeats VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   (now, platform, reader, now - before, begin, saved, report["begin"]) + answer_columns(report) + (
+                       new, int(maybe_restarted(db, reader, before - RESTART_MARGIN) is not None), kind))
+    if report["failed"]:
+        db.execute("UPDATE copy_reads SET job = ? WHERE platform = ? AND puuid = ? AND contributor_id = ?",
+                   (report["job"],) + where)
+        return
+    db.execute("INSERT OR REPLACE INTO copies VALUES(?, ?, ?, ?)", where + (now,))
+    if again:
+        db.execute("UPDATE copy_reads SET copy_at = ? WHERE platform = ? AND puuid = ? AND contributor_id = ?",
+                   (now,) + where)
+        return
+    full = kind == "fresh" and report["listed"] >= report["asked"] and report["oldest"]
+    following, oldest = (report["begin"] + report["listed"], report["oldest"]) if full else (0, 0)
+    db.execute("INSERT OR REPLACE INTO copy_reads VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               where + (now, now, report["job"], report["begin"], int(kind == "copy"), following, oldest))
+
+
+def list_hash(platform, puuid):
+    """A list, as repeat_trial knows it."""
+    return hashlib.sha256(("repeat:%s:%s" % (platform, puuid)).encode()).hexdigest()[:32]
+
+
+def trial_counts(db, now):
+    """For each wait of the trial, its reads: handed out, answered (fresh, copy, other), still out (they may yet be
+    answered) and expired (they got no answer in time)."""
+    counts = {wait: {"handed": 0, "fresh": 0, "copy": 0, "other": 0, "out": 0, "expired": 0} for wait in TRIAL_WAITS}
+    for wait, state, number in db.execute(
+            "SELECT wait, COALESCE(outcome, CASE WHEN handed_at > ? THEN 'out' ELSE 'expired' END), COUNT(*) "
+            "FROM repeat_trial GROUP BY 1, 2", (now - LEASE_SECONDS,)):
+        if wait in counts:                      # (not a wait this version no longer tries)
+            counts[wait][state] = number
+            counts[wait]["handed"] += number
+    return counts
+
+
+def wait_open(count):
+    """Whether a wait of the trial takes another read (`count`: its line of trial_counts)."""
+    return (count["fresh"] + count["copy"] + count["other"] + count["out"] < TRIAL_READS
+            and count["handed"] < TRIAL_HANDED and count["copy"] < TRIAL_COPIES)
+
+
+def trial_unclear(counts):
+    """Whether too many of the trial's answers are unclear for it to go on."""
+    other = sum(count["other"] for count in counts.values())
+    answered = other + sum(count["fresh"] + count["copy"] for count in counts.values())
+    return answered >= TRIAL_OTHER_MIN and other > TRIAL_OTHER_SHARE * answered
+
+
+def stop_unclear_trial(db, now):
+    """Stop the trial when too many of its answers are unclear. It stays stopped until it is switched on again (which
+    does nothing while they still are)."""
+    if trial_unclear(trial_counts(db, now)):
+        db.execute("UPDATE settings SET value = 'stopped' WHERE name = 'repeat_trial' AND value = '1'")
+
+
+def trial_setting(db):
+    """What policy --repeat-trial was last set to: "1" (on) or "0" (off, as until it is first set), or "stopped" since
+    the trial stopped by itself (see trial_unclear)."""
+    return dict(db.execute("SELECT name, value FROM settings WHERE name = 'repeat_trial'")).get("repeat_trial", "0")
+
+
+def trial_state(db, counts):
+    """Whether the trial hands out reads: "off" (policy --deeper off switches it off too), "stopped" (by itself),
+    "done" (every wait has ended: see wait_open) or "on"."""
+    setting = trial_setting(db)
+    if setting != "1" or deeper_off(db):
+        return "stopped" if setting == "stopped" else "off"
+    return "on" if any(wait_open(count) for count in counts.values()) else "done"
+
+
+def trial_read(db, platform, reader, now):
+    """The trial of repeat reads: after how many minutes does a client answer its next request for a player afresh, so
+    that the install that read one block of a list can be asked for the next one? (On one OC1 client, 30 Nov 2026,
+    copies were gone 5 to 6 minutes after they were fetched; on Tencent's clients a later block has never been asked of
+    the install that read the one before.) While it is on, an install that is being handed an ordinary deeper window
+    gets one of the trial's in its place, at most one in an answer: the window that follows on from this install's own
+    read of a list (fetched afresh, all it was asked for), whose report arrived TRIAL_WAITS minutes before (and
+    TRIAL_SPREAD seconds at most). Only the order it reads windows in changes: it gets no more of them, as TRIAL_STOCK
+    others must be waiting for it. Each list has one of the waits, by its hash, and is tried once; none is tried when
+    the install may have restarted League since its read. How the answers count: see take_trial. This is all decided
+    inside `work`'s write lock, from what the database holds, so it holds for all of gunicorn's workers together.
+    Returns the window to hand out (as `hand` takes one) and what repeat_trial keeps of it, or None."""
+    if trial_setting(db) != "1":
+        return None
+    counts = trial_counts(db, now)
+    waits = [wait for wait in TRIAL_WAITS if wait_open(counts[wait])]
+    if trial_state(db, counts) != "on" or db.execute(
+            "SELECT COUNT(*) FROM repeat_trial WHERE contributor_id = ?", (reader,)).fetchone()[0] >= TRIAL_INSTALL:
+        return None
+    longest = max(waits) * 60 + TRIAL_SPREAD
+    restarted = maybe_restarted(db, reader, now - longest - RESTART_MARGIN) or 0
+    for read_at, earlier, older_than, *window in db.execute(
+            TRIAL_NEXT, (now - longest, now - min(waits) * 60, reader, platform, MAX_DEPTH, now, now)).fetchall():
+        name = list_hash(platform, window[0])
+        wait = TRIAL_WAITS[int(name[:8], 16) % len(TRIAL_WAITS)]
+        if (wait in waits and wait * 60 <= now - read_at < wait * 60 + TRIAL_SPREAD and read_at - RESTART_MARGIN > restarted
+                and not db.execute("SELECT 1 FROM repeat_trial WHERE list = ?", (name,)).fetchone()):
+            copied = now - COPY_SECONDS
+            waiting = db.execute(TRIAL_WAITING, (platform, now, now, reader, copied, reader, copied, TRIAL_STOCK + 1))
+            # (the one it takes the place of, and TRIAL_STOCK more)
+            return {"window": window, "kept": (name, wait, earlier, read_at, older_than, window[-1])} if (
+                waiting.fetchone()[0] > TRIAL_STOCK) else None
+    return None
+
+
+def start_trial(db, platform, reader, now, trial, job):
+    """Keep that this read of the trial (see trial_read) went out to the install `reader` with this token."""
+    name, wait, earlier, read_at, older_than, begin = trial["kept"]
+    db.execute("INSERT INTO repeat_trial(list, job, platform, contributor_id, wait, earlier, earlier_at, older_than, begin, "
+               "handed_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               (name, job, platform, reader, wait, earlier, read_at, older_than, begin, now))
+
+
+def trial_kind(report, begin, older_than):
+    """How a client answered a read of the trial (the window from place `begin` on; the install's earlier read of the
+    list went back to `older_than`, ms): "fresh": the client says its answer begins there, and it is not its copy, took
+    as long as an answer does, and goes further back than the earlier read; "copy": its copy of other places, at once;
+    "other": anything else (failed, nothing listed, or not clear)."""
+    if report["failed"] or not report["block"] or report["begin"] != begin or not report["listed"]:
+        return "other"
+    if report["cached"]:
+        return "copy" if report["took"] < SAVED_COPY_SECONDS else "other"
+    if (report["window"] and report["window"][0] == begin and 0 < report["oldest"] < older_than
+            and report["took"] >= max(SAVED_COPY_SECONDS, TRIAL_PLACE_SECONDS * report["listed"])):
+        return "fresh"
+    return "other"
+
+
+def take_trial(db, platform, now, season, report, reader, held, missing, new, begin, older_than, earlier_at, given, outcome):
+    """The answer to a read of the trial (see trial_read; `given`: the install it went to). It counts once, in
+    repeat_trial and not in deep_days, so it neither stops a server's windows nor hides that they should stop. A fresh
+    answer (see trial_kind) is the window's read, as any other. Any other answer leaves the list just as it was (no end,
+    no progress, no wait, nothing held against it), so its window goes to another install at once. A wait stops by
+    itself (see wait_open), and so does the whole trial, for good, when too many answers are unclear."""
+    if outcome is not None:
+        return                          # the same report again
+    kind = trial_kind(report, begin, older_than) if reader == given else "other"
+    db.execute("UPDATE repeat_trial SET answered_at = ?, outcome = ?, first = ?, last = ?, cached = ?, took_ms = ?, "
+               "listed = ?, failed = ?, new = ?, restarted = ? WHERE list = ?",
+               (now, kind) + answer_columns(report) + (
+                   new, int(maybe_restarted(db, given, earlier_at - RESTART_MARGIN) is not None),
+                   list_hash(platform, report["puuid"])))
+    stop_unclear_trial(db, now)
+    if kind == "fresh":
+        take_window(db, platform, now, season, report, reader, held, missing, new, trial=True)
+        return
+    db.execute("UPDATE players SET job = NULL, leased_until = 0 WHERE platform = ? AND puuid = ? AND job = ?",
+               (platform, report["puuid"], report["job"]))
+
+
 def count_seen(db, platform, now, ids, held, missing):
     """Count a read's matches played long enough ago that they should be held by now (SETTLED_SECONDS) by the day they
     were played, and how many of those are held (see seen_days). `held`: match -> when it was played (ms), for the held
@@ -1468,7 +1758,7 @@ def count_deep(db, platform, now, begin, **counts):
                [utc_day(now), platform, begin] + [counts[name] for name in names])
 
 
-def take_window(db, platform, now, season, report, reader, held, missing, new):
+def take_window(db, platform, now, season, report, reader, held, missing, new, trial=False):
     """A collector from 0.3.11 on (the install `reader`) read a deeper window of a player's list: the places from
     `begin` on, beyond what the list's first read in one request listed (see take_report). A client's first request
     for a player may start at any place, and every later request for that player gets the copy it made then (measured
@@ -1483,7 +1773,8 @@ def take_window(db, platform, now, season, report, reader, held, missing, new):
         not start where it was asked to (or the list moved down by as many matches as were asked for since). No read;
         it is tried again after a wait, like a failure.
     The last two are counted apart (deep_days): if they are most of a server's answers, its windows stop going out
-    (see deeper_state). The matches any of them shows are wanted all the same."""
+    (see deeper_state). The matches any of them shows are wanted all the same. `trial`: a fresh answer to a read of the
+    trial, which is not counted there (see take_trial)."""
     where = (platform, report["puuid"])
     asked, listed, oldest, begin = report["asked"], report["listed"], report["oldest"], report["begin"]
     row = db.execute("SELECT job, deep, deep_to, deep_pace, deep_fails, games FROM players WHERE platform = ? AND "
@@ -1499,15 +1790,16 @@ def take_window(db, platform, now, season, report, reader, held, missing, new):
     found = {"fresh": 1, "new": new, "short": int(listed < asked), "listed": listed, "reached": int(reached),
              "days_back": (now - oldest // 1000) // 86400 if oldest else 0,
              "took_ms": int(report["took"] * 1000)} if fresh else {}
-    count_deep(db, platform, now, begin, failed=int(failed), copied=int(copied), ignored=int(ignored),
-               same_first=int(same_first), **found)
+    if not trial:
+        count_deep(db, platform, now, begin, failed=int(failed), copied=int(copied), ignored=int(ignored),
+                   same_first=int(same_first), **found)
     if fresh:
         count_seen(db, platform, now, report["ids"], held, missing)
     if row is None or row[0] is None or row[0] != report["job"] or row[1] != begin:
         return                          # not the read currently handed out: out of date
     _, _, deep_to, deep_pace, fails, games = row
     db.execute("UPDATE players SET job = NULL, leased_until = 0 WHERE platform = ? AND puuid = ?", where)
-    if copied:
+    if copied or (trial and not fresh):
         return                          # due as it was, to another install
     if not fresh:
         later = now + min(MAX_INTERVAL, RETRY_SECONDS * 2 ** min(fails, 10))
@@ -1916,15 +2208,20 @@ def cmd_policy(db, args):
         raise ValueError("--fast-delay must be between 0 and 60 seconds")
     if args.fast_flight is not None and not 1 <= args.fast_flight <= 100:
         raise ValueError("--fast-flight must be between 1 and 100")
+    if args.repeat_trial == "on" and (args.deeper == "off" or (args.deeper is None and deeper_off(db))):
+        raise ValueError("the trial of repeat reads needs deeper windows, which are off (policy --deeper on)")
     with db:
         before, block = get_policy(db)["season_start"], block_limit(db)
         signups, fast = {"on": 1, "off": 0}.get(args.signups), {"on": 1, "off": 0}.get(args.fast)
         deeper = {"on": 1, "off": 0}.get(args.deeper)
+        trial = 0 if deeper == 0 else {"on": 1, "off": 0}.get(args.repeat_trial)      # (off with the windows it reads)
         for name, value in (("enabled", args.enabled), ("delay", args.delay), ("message", args.message),
                             ("season_start", season), ("signups", signups), ("fast", fast),
-                            ("fast_delay", args.fast_delay), ("fast_flight", args.fast_flight), ("deeper", deeper)):
+                            ("fast_delay", args.fast_delay), ("fast_flight", args.fast_flight), ("deeper", deeper),
+                            ("repeat_trial", trial)):
             if value is not None:
                 db.execute("INSERT OR REPLACE INTO settings VALUES(?, ?)", (name, str(value)))
+        stop_unclear_trial(db, int(clock()))
         if args.block is not None and args.block != block:
             # In force from the next request for work. Lists whose reads failed are tried again at once, with the
             # new number. With more allowed, the lists that one request listed fewer of than that are read in one
@@ -1940,9 +2237,68 @@ def cmd_policy(db, args):
             changed = db.execute("UPDATE players SET read_to = 0, back = 0, deep = 0, due_at = MIN(due_at, ?) "
                                  "WHERE checked_at > 0", (int(clock()),)).rowcount
             print("The season now starts earlier: %d match lists will be read again back to the new date." % changed)
-    print("Policy: %s, new installs %s; up to %d matches of a list in one request; deeper windows %s" % (
-        get_policy(db), "can sign up" if signups_open(db) else "cannot sign up", block_limit(db),
-        "off" if deeper_off(db) else "on"))
+    print("Policy: %s, new installs %s; up to %d matches of a list in one request; deeper windows %s; the trial of "
+          "repeat reads %s" % (
+              get_policy(db), "can sign up" if signups_open(db) else "cannot sign up", block_limit(db),
+              "off" if deeper_off(db) else "on", TRIAL_STATES[trial_state(db, trial_counts(db, int(clock())))]))
+
+
+TRIAL_STATES = {"off": "off", "on": "on", "done": "done (every wait has ended)",
+                "stopped": "STOPPED by itself (more than %d%% of its answers were unclear)" % (100 * TRIAL_OTHER_SHARE)}
+REPEAT_GAPS = (5, 6, 7, 8, 10, 15, 20, 30, 60, 360, COPY_SECONDS // 60)    # repeats: up to these many minutes together
+
+
+def show_answers(rows):
+    """Print how clients answered these repeats: rows of (outcome, gap in s, took_ms, listed, new, failed, restarted).
+    Those after a possible restart of League are only counted: its copies were gone then, so they say nothing."""
+    def spread(numbers, unit):
+        numbers = sorted(number / unit for number in numbers if number is not None)
+        return "%.1f-%.1f (middle %.1f)" % (numbers[0], numbers[-1], numbers[len(numbers) // 2]) if numbers else "?"
+    for outcome, label in (("fresh", "fresh"), ("copy", "from the copy"), ("other", "other")):
+        of = [row for row in rows if row[0] == outcome]
+        clear = [row for row in of if not row[6]]
+        line = "    %-13s %4d" % (label, len(of))
+        if clear:
+            line += ": gaps %s min, answers %s s" % (spread([row[1] for row in clear], 60), spread([row[2] for row in clear], 1000))
+        if outcome == "fresh" and clear:
+            line += "; %d entries, %d matches no list had shown" % (sum(row[3] for row in clear), sum(row[4] for row in clear))
+        if outcome == "other" and of:
+            line += "; %d failed" % sum(row[5] for row in of)
+        if len(of) > len(clear):
+            line += "; %d after a possible restart of League (not in the other numbers)" % (len(of) - len(clear))
+        print(line)
+
+
+def cmd_repeats(db, _args):
+    """Print how clients answered when an install read a list again (see note_read), and the trial (see trial_read)."""
+    now = int(clock())
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'repeat_trial'").fetchone():
+        print("Nothing kept yet: the service has not been restarted on this version.")
+        return
+    counts, columns = trial_counts(db, now), "took_ms, listed, new, failed, restarted"
+    print("The trial of repeat reads (policy --repeat-trial) is %s. Gaps are from report to report (the client's are "
+          "usually 1-4 minutes longer)." % TRIAL_STATES[trial_state(db, counts)])
+    for wait, count in counts.items():
+        print("  %d minutes: %d handed out: %d fresh, %d from the copy, %d other, %d still out, %d expired with no "
+              "answer%s" % (wait, count["handed"], count["fresh"], count["copy"], count["other"], count["out"],
+                            count["expired"], "" if wait_open(count) else " (ended)"))
+        show_answers(db.execute("SELECT outcome, answered_at - earlier_at, %s FROM repeat_trial WHERE wait = ? AND "
+                                "outcome IS NOT NULL" % columns, (wait,)).fetchall())
+    for name, reads in db.execute("SELECT c.name, COUNT(*) FROM repeat_trial t JOIN contributors c ON "
+                                  "c.id = t.contributor_id GROUP BY c.id ORDER BY 2 DESC, 1"):
+        print("  %s: %d reads of the trial" % (name, reads))
+    rows = db.execute("SELECT outcome, gap, %s FROM repeats WHERE earlier_saved = 0 AND at >= ?" % columns,
+                      (now - KEEP_REPEAT_DAYS * 86400,)).fetchall()
+    left_out = db.execute("SELECT COUNT(*) FROM repeats WHERE earlier_saved IS NOT 0").fetchone()[0]
+    print("Other repeats in the last %d days: %d, and %d not shown (their earlier read is not known, or came from the "
+          "copy, which is older than the gap says)" % (KEEP_REPEAT_DAYS, len(rows), left_out))
+    least = 0
+    for most in REPEAT_GAPS:
+        of = [row for row in rows if least * 60 <= row[1] < most * 60 or (most == REPEAT_GAPS[-1] and row[1] >= most * 60)]
+        if of:
+            print("  gaps of %d-%d minutes: %d" % (least, most, len(of)))
+            show_answers(of)
+        least = most
 
 
 def cmd_export(db, args):
@@ -2143,6 +2499,8 @@ def main(argv=None):
     newcomers_parser.add_argument("--days", type=int, default=NEWCOMER_DAYS, help="signed up in the last N days "
                                   "(default %d)" % NEWCOMER_DAYS)
     commands.add_parser("stats", help="show what is held and what is waiting to be read")
+    commands.add_parser("repeats", help="show how clients answered when an install read a list again, and the trial of "
+                                        "such reads (reads only: changes nothing)")
     pace_parser = commands.add_parser("pace", help="show the numbers installs sent about their own pace")
     pace_parser.add_argument("name", nargs="?", help="only this contributor's")
     pace_parser.add_argument("--last", type=int, default=20, help="how many of the newest to show (default 20)")
@@ -2166,6 +2524,10 @@ def main(argv=None):
     policy_parser.add_argument("--deeper", choices=("on", "off"),
                                help="whether collectors from 0.3.11 on are handed deeper windows of lists (the places "
                                     "after what a list's first read listed); off: none, for every server")
+    policy_parser.add_argument("--repeat-trial", choices=("on", "off"),
+                               help="the trial of repeat reads: an install may be handed a list's next deeper window a "
+                                    "few minutes after it read the one before, in place of another window (see "
+                                    "repeats; off until it is switched on, and with --deeper off)")
     policy_parser.add_argument("--block", type=int, metavar="N",
                                help="the most matches of a list a collector is asked for in one request (default and "
                                     "most %d: no client lists more; %d: one page, as before 0.3.8)" % (LIST_CAP, PAGE))
@@ -2179,9 +2541,9 @@ def main(argv=None):
     if args.command == "serve":
         app.run(host="127.0.0.1", port=args.port)
         return 0
-    db = connect()
+    db = connect_to_look() if args.command == "repeats" else connect()
     handlers = {"add-key": cmd_add_key, "keys": cmd_keys, "newcomers": cmd_newcomers, "purge": cmd_purge,
-                "stats": cmd_stats, "pace": cmd_pace,
+                "stats": cmd_stats, "pace": cmd_pace, "repeats": cmd_repeats,
                 "policy": cmd_policy, "export": cmd_export, "relay": cmd_relay,
                 "disable-key": lambda d, a: cmd_set_key(d, a, 1), "enable-key": lambda d, a: cmd_set_key(d, a, 0)}
     try:
