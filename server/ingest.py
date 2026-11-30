@@ -143,9 +143,11 @@ TRIAL_INSTALL = 30               # reads handed to any one install at most, all 
 TRIAL_COPIES = 3                 # a wait stops at this many answers from the client's copy
 TRIAL_OTHER_MIN = 12             # all waits stop when, of at least this many answers,
 TRIAL_OTHER_SHARE = 0.25         # ... more than this share are neither the places asked for nor the client's copy
-TRIAL_STOCK = 300                # a trial read takes the place of an ordinary deeper window, and only while this many
-                                 # more are waiting for that install: 27 GB of list entries at the 0.45 MB each measured on
-                                 # OC1 (30 Nov 2026), more than one run of a client can hold. So none reads more for it.
+TRIAL_STOCK = 600                # a trial read takes the place of an ordinary deeper window, and only while this many
+                                 # more are waiting for that install, so that nobody runs out of them during a run of
+                                 # their client and then reads more than without the trial. (Helpers' clients have ended
+                                 # after 19,000-27,000 list entries, about 135 windows at most, as of 30 Nov 2026: so four
+                                 # installs could fill a whole run each.)
 QUICK_PLACE_SECONDS = 0.01       # an answer quicker than this for each match listed was not fetched afresh, as far as we
                                  # can tell (2,450 reads of 200 on HN1 and HN10, 27-30 Nov 2026, each took over 5 s)
 
@@ -2293,7 +2295,6 @@ def cmd_policy(db, args):
             db.execute("INSERT OR REPLACE INTO settings VALUES('repeat_trial', ?)", (str(trial),))
             stop_unclear_trial(db, int(clock()))
         print("The trial of repeat reads is %s." % TRIAL_STATES[trial_state(db, trial_counts(db, int(clock())))])
-
         if season is not None and season < before:
             # Lists were only read back to the old date. Every list read so far is due again at once, and is
             # asked for everything since the new date.
