@@ -300,6 +300,12 @@ class OnTheDesktop(Folder):
             self.until(lambda: dancer.window)
         dancer.place = None
         self.until(lambda: dancer.where == corner)
+        self.post(dancer, 0x201, 1, 210, 240)               # a click, with the move Windows sends after it: not a drag
+        self.post(dancer, 0x200, 1, 210, 240)
+        self.until(lambda: dancer.grip)
+        self.post(dancer, 0x202, 0, 210, 240)
+        self.until(lambda: not dancer.grip)
+        self.assertEqual((dancer.place, dancer.where), (None, corner))
         self.grab(dancer, -120, -90)
         self.post(dancer, 0x202, 0, 0, 0)
         self.until(lambda: dancer.place)

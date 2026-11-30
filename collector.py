@@ -4464,7 +4464,8 @@ class DesktopDancer:
             self.grip = (x, y)
             self.user.SetCapture(self.window)                   # (from now on its moves come here, wherever it goes)
         elif self.grip and kind == 0x200 and buttons & 1:       # WM_MOUSEMOVE, with the left button down
-            self.follow(x, y)
+            if self.dragged or (x, y) != self.grip:             # (Windows sends one after a click, too, without a move)
+                self.follow(x, y)
         elif self.grip:     # WM_LBUTTONUP, a move without the button (it was let go unseen), or WM_CAPTURECHANGED: another
             self.let_go(True)                                   # window has taken the mouse
 
