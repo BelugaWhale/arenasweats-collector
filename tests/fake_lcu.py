@@ -5,7 +5,9 @@ HTTP on 127.0.0.1. Tests point the collector at it with a lockfile.
 
 Like the real client (measured on one, 25-27 Nov 2026), it gives the places of a player's list that its first
 match-list request for them asks for, from any place on and LIST_MAX at most, saves that answer, and gives the
-saved copy to every later request for that player whatever places are asked for: see FakeClient.listed.
+saved copy to every later request for that player whatever places are asked for: see FakeClient.listed. It keeps a
+copy for 6 hours unless told to behave as the client measured on 30 Nov (FakeClient.as_measured), which keeps it for
+about 5 minutes and takes memory for every list entry that is new to it.
 """
 
 import base64
@@ -21,6 +23,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 
+COPY_LIFE = 300     # seconds the measured client keeps a copy, from when it was fetched: fresh again after 5.5-6 minutes,
+                    # also when it had been asked for again meanwhile (OC1, 30 Nov 2026). Not measured on Tencent clients.
+ENTRY_MB = 0.45     # private memory each list entry that is new to a run of the client took, not freed (the same client)
 LIST_MAX = 200      # the most matches a client lists in one answer, whatever is asked for (measured on Tencent clients
                     # and on OC1, 27 Nov 2026)
 
@@ -120,7 +125,11 @@ class FakeClient:
         self.took = 0.0                       # pretend clock it is really waited; with one, PretendFlights reads it here
         self.saved = {}                       # player -> the match list saved for them: (first and last place asked for,
                                               # match ids, when)
-        self.saved_for = 6 * 3600             # seconds a saved list is kept (the real client: 7 minutes at least)
+        self.saved_for = 6 * 3600             # seconds from when it was fetched that a saved list is kept (see as_measured)
+        self.from_copy = 0                    # match-list requests answered from a saved list
+        self.entries = set()                  # the list entries, (player, match id), this run of the client has listed, and
+        self.new_entries = 0                  # how many entries were new to the run they were listed in, over all runs
+        self.entry_mb = 0.0                   # memory each of `entries` takes (see `memory`; 0: none)
         self.pages = False                    # True: answer every match-list request afresh, as no real client does
         self.entry_seconds = 0.0              # a match list fetched afresh takes this much longer for every match in it;
         self.saved_seconds = 0.0              # one from the saved copy takes this long
@@ -193,6 +202,20 @@ class FakeClient:
         return game
 
     # -- match lists as the real client gives them -------------------------------
+    def as_measured(self):
+        """Keep a copy for as long as the real client measured on 30 Nov 2026 did (OC1), and take as much memory."""
+        self.saved_for, self.entry_mb = COPY_LIFE, ENTRY_MB
+
+    @property
+    def memory(self):
+        """MB of the client's memory that this run's list entries take: full matches, and entries listed before in this
+        run, took nothing (measured on that client). Nothing until entry_mb is set."""
+        return self.entry_mb * len(self.entries)
+
+    def places(self, puuid, begin, end):
+        """The match ids at places `begin` to `end` of a player's list, the latest first."""
+        return sorted(self.history.get(puuid, []), key=lambda i: -self.games[i]["gameCreation"])[begin:end + 1]
+
     def listed(self, puuid, begin, end):
         """What a match-list request is answered with: (the first and the last place the answer says it holds, the
         match ids, whether they come from the saved copy). The first request for a player decides what the client
@@ -202,16 +225,19 @@ class FakeClient:
         asked for 0-399, it listed 200 and said 0-399; asked for 0-19 and then 20-39, it said 0-19 both times)."""
         now = self.clock.now() if self.clock else time.monotonic()
         if puuid in self.saved and now - self.saved[puuid][3] < self.saved_for and not self.pages:
+            self.from_copy += 1
             return self.saved[puuid][:3] + (True,)
-        newest_first = sorted(self.history.get(puuid, []), key=lambda i: -self.games[i]["gameCreation"])
-        ids = newest_first[begin:min(end + 1, begin + LIST_MAX)]
+        ids = self.places(puuid, begin, min(end, begin + LIST_MAX - 1))
+        before = len(self.entries)
+        self.entries.update((puuid, game_id) for game_id in ids)
+        self.new_entries += len(self.entries) - before
         self.saved[puuid] = (begin, end, ids, now)
         return begin, end, ids, False
 
     def forget(self):
-        """Drop the saved match lists, as a restart of the client does. (How long the real client keeps
-        them otherwise is not known: here, `saved_for` seconds.)"""
+        """Drop the saved match lists and the memory their entries took, as a restart of the client does."""
         self.saved.clear()
+        self.entries.clear()
 
     def wait(self, seconds):
         """A match-history answer takes `seconds`: really so without a pretend clock; with one,

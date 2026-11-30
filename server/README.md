@@ -351,7 +351,7 @@ install has been handed the block after one it read that day.
   report sent again (its token is the same) is not a second read. `earlier_saved` is 1 when the
   earlier answer itself came from the copy, which is then older than the gap says.
 - `copy_reads`: what the read behind each row of `copies` was. **It is not a column of `copies`:**
-  the version of 28 Nov writes that table without naming its columns, so with one more it would
+  the version before (5a9d594) writes that table without naming its columns, so with one more it would
   answer every list report with an error, also while it still runs after `git pull`. A row of
   `copy_reads` counts only while its `copy_at` is its `copies` row's `at`. The version before moves
   only that one on, so once it has, the older row is not used.

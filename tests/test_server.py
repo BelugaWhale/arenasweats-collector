@@ -31,7 +31,7 @@ sys.path.insert(0, os.path.join(ROOT, "tests"))
 
 import collector  # noqa: E402
 import ingest  # noqa: E402
-from fake_lcu import FakeClient, PretendFlights  # noqa: E402
+from fake_lcu import Clock, FakeClient, PretendFlights  # noqa: E402
 from test_collector import CollectorCase, history  # noqa: E402
 from werkzeug.serving import make_server  # noqa: E402
 
@@ -1899,6 +1899,34 @@ class RepeatTrial(ServerCase):
             self.assertEqual([name for name in uses if name not in plan], [], plan)
             self.assertNotRegex(plan, r"SCAN (?!\(subquery|CONSTANT)")
             self.assertNotIn("B-TREE", plan)
+
+
+class MeasuredClient(unittest.TestCase):
+    def test_a_copy_lasts_five_minutes_from_its_fetch_and_only_new_entries_take_memory(self):
+        # Why: how long installs should wait, and what it costs volunteers' clients, is worked out with this fake; a copy
+        # kept too short or entries not counted would make a wait look safe that is not.
+        clock = Clock()
+        fake = FakeClient(players=20, arena=300, other=0, clock=clock)
+        self.addCleanup(fake.close)
+        puuid, listed = fake.players[0], lambda begin: fake.listed(fake.players[0], begin, begin + 99)
+        fake.listed(puuid, 0, 99)
+        clock.sleep(3600)                                                 # (until told otherwise, for 6 hours, as before)
+        self.assertEqual((listed(100)[:2], listed(100)[3], fake.memory), ((0, 99), True, 0.0))
+        fake.forget()
+        fake.as_measured()
+        self.assertEqual((listed(0)[3], len(fake.entries)), (False, 100))
+        for seconds in (100, 100, 99):                                    # asking again does not keep it longer,
+            clock.sleep(seconds)
+            self.assertEqual((listed(100)[0], listed(100)[3]), (0, True))
+        self.assertEqual(round(fake.memory, 1), 45.0)                     # (and a copy takes no more memory)
+        clock.sleep(1)
+        self.assertEqual((listed(100)[0], listed(100)[3]), (100, True))   # so 5 minutes after the fetch it is fetched
+        self.assertEqual((len(fake.entries), fake.new_entries, round(fake.memory)), (200, 300, 90))    # afresh
+        clock.sleep(300)
+        listed(0)
+        self.assertEqual((len(fake.entries), fake.new_entries), (200, 300))     # (the first 100 again: none is new)
+        fake.forget()                                                     # a restart frees it all
+        self.assertEqual((fake.memory, listed(0)[3], fake.new_entries), (0.0, False, 400))
 
 
 sys.path.insert(0, os.path.join(ROOT, "server", "tools"))
