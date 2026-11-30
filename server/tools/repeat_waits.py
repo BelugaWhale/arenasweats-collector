@@ -14,9 +14,12 @@ network is left out: what they ask each other for goes straight from one to the 
 pretend time.
 
 A night is one run of each client: nobody restarts it. --stop N: no more lists once the run has listed N new entries,
-as the release after 0.3.11 does at a memory limit (11,300 entries: 6,144 MB; 15,900: 8,192 MB, from admin's client
-on OC1); matches go on. --ends LOW HIGH: no limit, but the client closes after a number of new entries between those
-(helpers' clients have ended after 19,000-27,000) and stays closed. --spread: a helper reads its lists over the whole
+as the release after 0.3.11 does at a memory limit; matches go on. How many entries a limit is depends on what one
+takes, which is not known on Tencent's clients: with League at 1,045 MB before any list (admin's client on OC1),
+6,144 MB is 11,300 entries at 0.45 MB (as measured there), 34,000 at 0.15 and 102,000 at 0.05; 8,192 MB is 15,900,
+47,600 and 143,000. (On 28 Nov one client on HN10 listed about 100,000 or more in one run.) --ends LOW HIGH: no limit,
+but the client closes after a number of new entries between those (some helpers' clients seem to have ended after
+19,000-27,000) and stays closed. --spread: a helper reads its lists over the whole
 night instead of as soon as it can.
 
 The players and matches are simulate.py's made-up world (shaped like HN1's; see there), with matches from before the
@@ -26,7 +29,8 @@ pause, so the numbers compare the rules; they are not what a real server gets. N
 clients keep a copy (--life tries other times), or how much memory they take.
 
 The score is admin's (30 Nov 2026), for one night and one PC: matches * W / (1 + E), W = 1 / (1 - the share held when
-the night starts, 0.9 at most), E the average GB the entries took while the helper was collecting.
+the night starts, 0.9 at most), E the average GB the entries took while the helper was collecting, at 0.45 MB each
+(--json also keeps that GB, for other sizes). The season starts on 9 Oct 2026.
 """
 
 import argparse
@@ -54,7 +58,8 @@ import ingest  # noqa: E402
 import simulate  # noqa: E402
 from fake_lcu import FakeClient, PretendFlights  # noqa: E402
 
-START = 55.0                    # days into the season (30 Nov 2026) when the helpers start, on an empty server
+SEASON = "2026-10-09"           # its start (moved there from 6 Oct on 30 Nov 2026: see policy --season-start)
+START = 52.0                    # days into the season (30 Nov 2026) when the helpers start, on an empty server
 ENTRY_SECONDS, MATCH_SECONDS, COPY_ANSWER, CALL_SECONDS = 0.075, 0.08, 0.05, 0.3    # how long answers take: a match in a
                                 # list, a match in full, a list from the copy; ArenaSweats
 LOOK_SECONDS = 300              # how often the numbers are written down
@@ -307,7 +312,7 @@ def play(world, case, helpers=1, hours=10.0, life=300, fast=True, stop=None, end
          until=None, seed=1):
     """Play a case: `hours` of `helpers` helpers, from a server saved by --build (`begin`: its folder) or an empty one,
     or `until` this share of the season's matches played before the start is held. Returns its numbers."""
-    season, rng = ingest.date_ms(ingest.DEFAULT_SEASON_START) / 1000, random.Random(seed)
+    season, rng = ingest.date_ms(SEASON) / 1000, random.Random(seed)
     clock, lists = SharedClock(), Lists(world, season)
     saved = json.load(open(os.path.join(begin, "time.json"), encoding="utf-8")) if begin else {"time": 0.0}
     opened = clock.time = saved["time"]
@@ -466,7 +471,7 @@ class LastOnly:
 
 def totals(db, folders, ids, opened, night, held_at_start):
     """What the night brought, a helper (the mean over the helpers)."""
-    season = ingest.date_ms(ingest.DEFAULT_SEASON_START) / 1000
+    season = ingest.date_ms(SEASON) / 1000
     marks, since = ", ".join("?" * len(ids)), int(season + START * 86400 + opened)
     got = db.execute("SELECT COUNT(*), SUM(created_ms >= ?) FROM games WHERE contributor_id IN (%s)" % marks,
                      [since * 1000] + ids).fetchone()

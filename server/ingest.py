@@ -1602,10 +1602,12 @@ def list_hash(platform, puuid):
 
 def kept_out(db, platform, reader, now):
     """The lists (see list_hash) whose ordinary windows the install `reader` is not handed because of its reads of the
-    trial, so that the trial never gives it one more than it would have had, however long it collects: for a day, the
-    list whose window each of them took the place of, as if it had read that; and for two days, the list it read
-    instead. Without the trial that list's window would have waited a day for this install, and its next one a day
-    more. (Others can have them all the while. It holds when the trial is off, too: what it did before still counts.)"""
+    trial: for a day, the list whose window each of them took the place of, as if it had read that; and for two days,
+    the list it read instead. Without the trial that list's window would have waited a day for this install, and its
+    next one a day more. So a helper alone on a server never has more windows than without the trial, however long it
+    collects (see README.md; one run of a client can be very long). Others can have both lists all the while, so on a
+    server with several helpers who reads which window changes: one can get a few more, another fewer. (It holds when
+    the trial is off, too: what it did before still counts.)"""
     reads = db.execute("SELECT list, instead, handed_at FROM repeat_trial WHERE platform = ? AND contributor_id = ? AND "
                        "handed_at > ?", (platform, reader, now - 2 * COPY_SECONDS)).fetchall()
     return {name for name, _, _ in reads} | {instead for _, instead, at in reads if at > now - COPY_SECONDS}
@@ -1666,7 +1668,7 @@ def trial_read(db, platform, reader, now):
     the install that read the one before.) While it is on, an install that is being handed an ordinary deeper window
     gets one of the trial's in its place, at most one in an answer: the window that follows on from this install's own
     read of a list (fetched afresh, all it was asked for), whose report arrived TRIAL_WAITS minutes before (and
-    TRIAL_SPREAD seconds at most). Only the order it reads windows in changes: it gets no more of them (see kept_out).
+    TRIAL_SPREAD seconds at most). What it takes the place of is kept back for that install (see kept_out).
     Each list has one of the waits, by its hash, and is tried once; none is tried when the install may have restarted
     League since its read. How the answers count: see take_trial. This is all decided inside `work`'s write lock, from
     what the database holds, so it holds for all of gunicorn's workers together.

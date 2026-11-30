@@ -367,12 +367,19 @@ ordinary deeper window is handed one of the trial's **in its place**:
   **Over time, too, however long a client runs** (`kept_out`): for a day, that install is not handed
   the window the trial read took the place of, as if it had read that. For two days it gets no
   other window of the list it read instead: without the trial, that window would have waited a day
-  for this install, and the next one a day more. Others can have both lists all the while. Played
-  for six days with one helper and 24 lists, it was never handed more windows than without the
-  trial at any step, whatever the lists' lengths. With neither rule it got up to 20 more, and with
-  the first alone up to 8 more. (Until 30 Nov this rested on a guess at how many windows one run of
-  a client can use up. Production showed that can be far more than that: one client listed about
-  100,000 entries or more in one run.) This holds when the trial is off as well.
+  for this install, and the next one a day more. Others can have both lists all the while.
+  - **One helper alone on a server** was never handed more windows than without the trial, at any
+    request, in six days with 24 lists of every length tried, nor in 7 random setups with 46
+    trial reads (a test, not a proof). With neither rule it got up to 20 more, and with the first
+    alone up to 8 more.
+  - **With several helpers** the window that is left goes to another of them, so one can get a few
+    more windows and another fewer. In 29 random setups with 2-4 helpers on small servers (246
+    trial reads), the most any helper was ever ahead was 6 windows (1,200 entries), and the most all
+    helpers together were ever ahead was 5.
+
+  This holds when the trial is off as well. (Until 30 Nov it rested on a guess at how many windows
+  one run of a client can use up. Production showed that it can be far more: one client listed
+  about 100,000 entries or more in one run.)
 - Every other limit holds: places a request, the season's start, `MAX_DEPTH`, leases, due times,
   `--deeper`, a server's own stop, collectors that send `windows`, and one server only. Lists that
   are being read or are failing are left out. So is everything an install read since 5 minutes
