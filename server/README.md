@@ -578,9 +578,11 @@ played. The share held is the matches held divided by the sum of those days, sin
   side of it, and extrapolated before the first and after the last. The website uses the middle match
   of each hour instead. From 127 times on 15-30 Nov 2026 (the real matches), the two differed by at
   most 0.06 points. Matches of the 3 days before the season only help to find where it began.
-- **Cost:** on a local copy of the 685,000 matches of 30 Nov 2026, kept in memory, 31 ms for HN1 and 14 ms
-  for HN10, plus 36 and 13 ms to count their matches as before. Only index look-ups and the start of single rows
-  are read, and nothing is locked. `GET /v1/me` works it out again every 5 minutes for each server and process.
+- **Cost:** on the live database on 30 Nov 2026 (read-only, at a low priority), 33 ms for HN1 and 21 to 35 ms for the
+  other servers, plus 39 ms and 1 to 14 ms to count their matches. Until then it took 0.2 to 0.6 ms and the
+  count took 120 ms for HN1, as MIN and MAX asked for together went through all its matches: 72 ms now,
+  120 ms before. On a local copy of the 685,000 matches it was 6 and 10 ms for HN1. Only index entries and the start
+  of single rows are read, and nothing is locked. `GET /v1/me` works it out again every 5 minutes, for each server and process.
 - **Until 30 Nov 2026** it was judged by what list reads showed, which lean towards the matches
   already held.
 

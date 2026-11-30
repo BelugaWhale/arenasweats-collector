@@ -901,7 +901,7 @@ def policy():
 
 
 def first_held(db, platform, game_id):
-    """The first held match of a server from this id on: (id, when it was played in ms)."""
+    """The first held match of a server from this id on: (id, when it was played in ms), or None."""
     return db.execute("SELECT game_id, created_ms FROM games WHERE platform = ? AND game_id >= ? ORDER BY game_id LIMIT 1",
                       (platform, game_id)).fetchone()
 
@@ -922,12 +922,12 @@ def either_side(db, platform, moment, before, after):
 
 
 def first_and_last(db, platform, since):
-    """A server's first held match played since `since` (ms) and the one with the highest id, or None with none."""
-    low, high = db.execute("SELECT MIN(game_id), MAX(game_id) FROM games WHERE platform = ?", (platform,)).fetchone()
-    if low is None:
-        return None
-    first, last = first_held(db, platform, low), first_held(db, platform, high)
-    if last[1] < since:
+    """A server's first held match played since `since` (ms) and the one with the highest id, or None with none.
+    (Each is looked up on its own: for MIN and MAX together, SQLite goes through all of them.)"""
+    first = first_held(db, platform, 0)
+    last = db.execute("SELECT game_id, created_ms FROM games WHERE platform = ? ORDER BY game_id DESC LIMIT 1",
+                      (platform,)).fetchone()
+    if first is None or last[1] < since:
         return None
     return first if first[1] >= since else either_side(db, platform, since, first, last)[1], last
 
@@ -1002,7 +1002,7 @@ def season_held(db, platform, now, season, held):
     An estimate, worked out as the website does (ArenaSweats-webapp backend/china_season_held.py: change both). A match
     of any game mode takes the server's next id. So how far the ids went up on a day, times Arena's share of that day's
     games, is the number of Arena matches played. Where the ids were at each midnight is read off the held matches
-    either side of it, about 1,500 look-ups in all (about 30 ms for HN1). The website reads it off the middle match of
+    either side of it, about 1,500 look-ups in all. The website reads it off the middle match of
     each hour instead, as ids follow the time a match began only roughly. From 127 times on 15-30 Nov 2026 the two
     differed by at most 0.06 points."""
     if not held or platform not in CHINA_SERVERS or utc_day(season // 1000) < PATCH_STARTS[0]:
