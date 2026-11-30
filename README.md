@@ -64,12 +64,25 @@ Windows may warn that the program is from an unknown publisher. Choose "More inf
   sends nothing more, and drops the requests that are still on their way. ArenaSweats can
   still slow it down, allow fewer requests at once or switch it off, but can never allow
   more than four at once, or less than 0.2 seconds between starting one and the next.
-- **Your account stays private.** It never reads or sends your password or login. It sends
-  Arena match results, your player ID, which is already in your match records, and a
-  little about how the collector is running: what it is doing and how fast, how much memory
-  your PC has, how much of it the collector, the League client and the whole PC use, and how
-  long the client has been running. All it says about how it is running is numbers and
-  short fixed codes.
+- **Your account stays private.** It never reads or sends your password or login, and never
+  sends a file or folder name or an error message. It sends:
+  - **Matches:** the full records of Arena matches (with the names and IDs of the players in
+    them), and, for each match list it reads, whose it is, its Arena matches, and how long
+    and how old it is; your own player ID, which is in your match records too, and your
+    server.
+  - **How it is running**, only as numbers and short fixed codes: its version, what it is
+    doing or why it is not collecting, how it found the League client, whether it runs as
+    administrator, how many requests it made and how long the answers took, and how long
+    it was paused, had nothing to read, or read no lists for want of memory.
+  - **How your PC copes** (on Windows), only as numbers: how much memory the PC has, uses and
+    has left; how much the collector, the League client and its window use, with the most
+    the first two used; how much processor time the collector and the client used (how much
+    work they gave your processor); how long the client has run, how many lists and matches
+    it gave and how many of those in lists were new; and, when it ends, how often and these
+    numbers from just before. They cannot show whether it crashed or you closed it.
+
+  As with any website, our server also sees the internet address you connect from, and its
+  logs record it.
 - **Nothing to install.** No background service. Close the window and it stops. Delete its
   folder and it's gone. It runs as administrator only if you say yes when it asks (see
   below).

@@ -34,16 +34,26 @@ WHAT IT NEVER DOES
   - It never touches the game itself (its process, memory or files).
   - It never sends your login token, password or account details anywhere.
     What leaves this computer, and only to the upload address, is: match
-    records, which Arena matches a player's list contains, your own player
-    id (the same id that is in your match records; a server with no players
-    yet starts from it), short fixed codes for what the collector is doing
-    and, when it is not collecting, why (such as paused in champion select, or
-    the client's folder hidden) and which step of its own search found the
-    client: never a path, a name or an error message; and a few numbers about
-    the collector's own pace (how many requests it made, how many failed, how
-    long the client took to answer) and about memory (how much this program,
-    the League client and the whole PC use and have left, and how long the
-    client has run: see pace_report).
+    records, which Arena matches a player's list contains (with how long and
+    how old that list is), your own player id (the same id that is in your
+    match records; a server with no players yet starts from it) and server,
+    short fixed codes for what the collector is doing and, when it is not
+    collecting, why (such as paused in champion select, or the client's folder
+    hidden) and which step of its own search found the client: never a path, a
+    name or an error message; and a few numbers (see pace_report) about
+      - the collector's own pace: how many requests it made, how many failed,
+        how long answers took, and how long it was paused, had nothing to
+        read, or read no match lists for want of memory;
+      - memory: how much this program, the League client, its window and the
+        whole PC use and have left, and the most that was;
+      - processor time: how much of it this program and the client used;
+      - the League client: how long it has run, how many lists and matches it
+        gave and how many of the listed matches were new, and how often it
+        ended, with these numbers from just before (a crash and a normal
+        close look the same).
+    What it says of the League client's programs (memory, processor time,
+    how long they have run) is only what Windows' list of running programs
+    says. No program is opened for it.
   - It keeps the computer awake while it runs (the screen can still turn off),
     and stops a click in its window from freezing it.
   - It installs nothing. At start it asks whether to run as administrator,
