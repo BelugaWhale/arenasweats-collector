@@ -410,6 +410,16 @@ python server/ingest.py repeats
 python server/ingest.py policy --repeat-trial off    # in force from the next request for work
 ```
 
+`python server/tools/repeat_waits.py` plays the collector and this file with a made-up client that
+behaves as the one measured on OC1 (`--help` says how, and what it leaves out): what an unattended
+night brings under a limit on list entries, by the order of work and the wait. Nothing it finds is
+in force here.
+
+**Before the wait is changed for everyone:** `COPY_SECONDS` is also how long `copies` rows are kept,
+and `repeats` only sees a repeat while that row is there. A shorter `COPY_SECONDS` would hide the
+longer gaps from the log that has to show whether the new wait is safe. The wait needs a setting of
+its own first.
+
 To go back to the version before, first switch it off and **wait 15 minutes** (until no read is
 "still out"). The version before does not know the trial's reads: it would take an answer that is
 still to come for an ordinary window's, and count it in `deep_days`. Its own tables need nothing
