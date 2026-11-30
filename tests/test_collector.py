@@ -206,7 +206,7 @@ class Gentle(CollectorCase):
                 self.assertFalse(begin <= when < end, "request at %.0fs while the player was busy" % when)
         self.assertTrue(any(660 < when < 760 for when in times))
         self.assertTrue(any(when > 1000 for when in times))
-        self.assertIn("Paused while you play", self.output.getvalue())
+        self.assertIn("Paused: a game is being played.", self.output.getvalue())
 
     def test_collects_on_the_post_game_screen_but_not_just_after_the_match(self):
         # Why: the README promises "never while you play"; a client left on the post-game screen used to keep the
@@ -352,7 +352,7 @@ class FastMode(CollectorCase):
                 self.assertFalse(begin <= when < end, "request at %.0fs while the player was busy" % when)
         self.assertTrue(any(600 < when < 700 for when in times))
         self.assertTrue(any(when > 1000 for when in times))
-        self.assertIn("Paused while you play", self.output.getvalue())
+        self.assertIn("Paused: a game is being played.", self.output.getvalue())
 
     def test_backs_off_when_requests_fail(self):
         self.run_collector(minutes=10, fast=True)                         # learn the players first

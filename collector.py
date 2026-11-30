@@ -157,6 +157,32 @@ MAX_LCU_BYTES = 16 * 1024 * 1024    # largest answer read from the client (a lis
 # by themselves within a minute or two.
 IDLE_PHASES = {"None", "Lobby", "EndOfGame"}
 PHASE_SECONDS = 5                 # while it is idle, the client's state is asked at most this often
+
+# What the other states mean, for the window: (English, Simplified Chinese), and in which cases collection starts again
+# (PAUSE_ENDS). Before a game nobody knows yet whether there will be one: a queue can be left, a match declined.
+PAUSE_STATES = {
+    "Matchmaking": ("you are in a queue", "你正在排队", "before"),
+    "CheckedIntoTournament": ("you are checked in to a tournament", "你已签到参加赛事", "before"),
+    "ReadyCheck": ("a match has been found", "已找到对局", "before"),
+    "ChampSelect": ("you are in champion select", "你正在选择英雄", "before"),
+    "GameStart": ("a game is starting", "对局正在启动", "game"),
+    "InProgress": ("a game is being played", "对局正在进行", "game"),
+    "Reconnect": ("a game is on and you can reconnect to it", "对局仍在进行，你可以重新连接", "game"),
+    "WatchInProgress": ("you are watching a game", "你正在观战", "back"),
+    "WaitingForStats": ("the game has ended and the client is waiting for its results",
+                        "对局已结束，客户端正在等待战绩", "after"),
+    "PreEndOfGame": ("the game has ended and the client has not shown its results yet",
+                     "对局已结束，客户端还没有显示战绩", "after"),
+    "FailedToLaunch": ("the client could not start the game", "客户端未能启动对局", "back"),
+    "TerminatedInError": ("the game stopped with an error", "对局因出错而中止", "back"),
+}
+PAUSE_ENDS = {                    # (all of them: once it has been idle for RESUME_GRACE)
+    "before": ("shortly after the game, or after you are back in the lobby", "对局结束后，或者你回到房间后，"),
+    "game": ("shortly after the game", "对局结束后，"),
+    "after": ("shortly after the results are shown or you are back in the lobby", "战绩显示后，或者你回到房间后，"),
+    "back": ("shortly after you are back in the lobby or on the home screen", "你回到房间或主页后，"),
+    "no answer": ("shortly after the client says that you are not playing", "客户端确认你不在游戏中后，"),
+}
 ARENA_MODES = {"CHERRY"}          # Riot's internal name for Arena
 
 # A player id may only contain these characters, so it is safe inside an address.
@@ -1731,6 +1757,20 @@ def phase_code(status, phase):
     return "phase_" + (re.sub(r"[^a-z]", "", phase.lower())[:24] or "blank")
 
 
+def pause_message(status, phase):
+    """Why collection is paused and when it starts again by itself, for the window (see PAUSE_STATES)."""
+    if status != 200:
+        why = ("the League client does not say whether you are playing (status %s)" % status,
+               "英雄联盟客户端没有说明你是否在游戏中（状态码 %s）" % status, "no answer")
+    else:
+        why = PAUSE_STATES.get(phase) if isinstance(phase, str) else None
+        why = why or ("the League client may be busy with a game (its state: %.40s)" % (phase,),
+                      "英雄联盟客户端可能正在处理对局（状态：%.40s）" % (phase,), "back")
+    ends = PAUSE_ENDS[why[2]]
+    return both("Paused: %s. You can leave the collector open. It starts again by itself %s." % (why[0], ends[0]),
+                "已暂停：%s。采集器可以一直开着：%s稍等片刻就会自动继续采集。" % (why[1], ends[1]))
+
+
 def error_code(error):
     """An unexpected error: its kind and the collector's function it happened in, after the one that called it, such
     as error.keyerror.step.work_round."""
@@ -1794,6 +1834,7 @@ class Collector:
         self.rest_until = {}               # match id -> when a match that keeps failing may be tried again
         self.owed = {}                     # match id -> list entry, for matches still to be fetched after a failure
         self.last_said, self.last_status, self.described = None, now(), False
+        self.said_working = False          # it has said that it works, which it does once a run (see gate)
         self.watch, self.last_lcu = ClientWatch(now, wall), None     # for the log and pace_report: the client's programs
         self.idle_at = float("-inf")       # last time the client was seen idle
         self.ended = False                 # why it stops has been told to ArenaSweats (tell_end)
@@ -2505,7 +2546,7 @@ class Collector:
                     self.idle_at = self.now()
                     if self.paused:
                         self.paused = False
-                        self.say(both("You are not playing any more. Collection resumed.", "你已不在游戏中，继续采集。"))
+                        self.say(both("The pause is over. Collection resumed.", "暂停结束，继续采集。"))
                     return
             else:
                 self.busy_at = self.now()
@@ -2513,12 +2554,8 @@ class Collector:
                 if not self.paused:
                     self.paused = True
                     self.set_state("paused", why)
-                    if status == 200:
-                        self.say(both("Paused while you play (client state: %.40s)." % (phase,),
-                                      "你正在游戏中，采集已暂停（客户端状态：%.40s）。" % (phase,)))
-                    else:
-                        self.say(both("Paused: the League client is not ready yet (status %s)." % status,
-                                      "已暂停：英雄联盟客户端尚未就绪（状态码 %s）。" % status))
+                    log.info("pausing: %s", why)
+                    self.say(pause_message(status, phase))
                     self.hand_in()      # so nothing that is ready waits through the game
                 self.heartbeat("paused", why)
             self.sleep(5)
@@ -2541,6 +2578,11 @@ class Collector:
                 self.refresh_policy()
                 continue                # that took a moment, so look at the client again
             if self.enabled:
+                if not self.said_working:
+                    self.said_working = True
+                    self.say(both("The collector is working. The first match lists can take a few minutes, so 0 matches "
+                                  "at first is normal. You can leave it open.",
+                                  "采集器正在工作。读取最初的对局列表可能要几分钟，所以刚开始显示 0 场是正常的。采集器可以一直开着。"))
                 return
             self.say(both("ArenaSweats has switched collection off for now. Checking again every 10 minutes.",
                           "ArenaSweats 暂时关闭了采集，每 10 分钟检查一次。"), once=True)
@@ -2927,13 +2969,17 @@ class Collector:
     # -- reporting ---------------------------------------------------------------
     def status(self):
         self.last_status = self.now()
-        line = "%d Arena matches collected, %d match lists read, %d requests (%d failed)" % (
-            self.stats["matches"], self.stats["players"], self.stats["requests"], self.stats["failed"])
+        numbers = (self.stats["matches"], self.stats["players"], self.stats["requests"], self.stats["failed"])
+        english = "%d Arena matches collected, %d match lists read, %d requests (%d failed)" % numbers
+        chinese = "已采集 %d 场斗魂竞技场对局，已读取 %d 份对局列表，共 %d 次请求（%d 次失败）" % numbers
         if self.server:
-            line += ", %d waiting to upload" % self.store.count(PENDING)
-            if self.store.count(REFUSED):
-                line += ", %d refused by ArenaSweats" % self.store.count(REFUSED)
-        self.say(line)
+            waiting, refused = self.store.count(PENDING), self.store.count(REFUSED)
+            english += ", %d waiting to upload" % waiting
+            chinese += "，%d 场等待上传" % waiting
+            if refused:
+                english += ", %d refused by ArenaSweats" % refused
+                chinese += "，ArenaSweats 拒收 %d 场" % refused
+        self.say(both(english, chinese))
 
     def close(self):
         """Close the local database. Done on the way out, after anything that reads it."""

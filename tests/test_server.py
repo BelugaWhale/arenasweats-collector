@@ -3428,7 +3428,7 @@ class SeveralAtOnce(SlowAnswers):
             if "/games/" in path:       # and what they brought was not kept: the match arrived only after the game
                 arrived = self.db.execute("SELECT received_at FROM games WHERE game_id = ?", (int(path.split("/")[-1]),))
                 self.assertGreater(arrived.fetchone()[0], self.real_start + start + 1000)
-        self.assertIn("Paused while you play", self.output.getvalue())
+        self.assertIn("Paused: you are in champion select.", self.output.getvalue())
 
     def test_it_tells_arenasweats_a_few_numbers_about_its_own_pace(self):
         # What leaves the volunteer's PC is a promise too: these reports may hold numbers and nothing else.
