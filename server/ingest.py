@@ -732,7 +732,7 @@ def fail(status, message, **headers):
 @app.before_request
 def check_key():
     """Every request except the health check needs a valid key. Runs before any body is read."""
-    if request.path in ("/healthz", "/check", "/latest", "/download/" + PROGRAM):
+    if request.path in ("/healthz", "/check", "/latest", "/download/" + PROGRAM) or request.path.startswith("/dancers/"):
         return None
     if request.path == "/v1/register":       # a new install asking for its own key
         g.db = connect()
@@ -882,6 +882,31 @@ def download():
         body = handle.read()
     return app.response_class(body, mimetype="application/octet-stream",
                               headers={"Content-Disposition": 'attachment; filename="%s"' % PROGRAM})
+
+
+DANCER_FILE = re.compile(r"[A-Za-z0-9_]{1,64}\.dancer|manifest\.json")
+
+
+def dancers_dir():
+    """Where the collector's dancers are kept (manifest.json and the files it names), beside the downloads folder. They
+    are never in this repository."""
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.environ.get("COLLECTOR_DANCERS") or os.path.join(os.path.dirname(repo), "arenasweats-collector-dancers")
+
+
+@app.get("/dancers/<name>")
+def dancer_file(name):
+    """A file for the collector's dancer. No key needed. Only names of that one shape, from that one folder. A dancer
+    keeps for a week (the collector asks for it with the start of its SHA-256), the manifest for 5 minutes."""
+    path = os.path.join(dancers_dir(), name)
+    if not DANCER_FILE.fullmatch(name) or not os.path.isfile(path):
+        return fail(404, "no such file")
+    with open(path, "rb") as handle:
+        body = handle.read()
+    if name == "manifest.json":
+        return app.response_class(body, mimetype="application/json", headers={"Cache-Control": "max-age=300"})
+    return app.response_class(body, mimetype="application/octet-stream",
+                              headers={"Cache-Control": "public, max-age=604800"})
 
 
 @app.get("/check")
@@ -1081,8 +1106,8 @@ def server_now(db, platform, now, season):
 @app.get("/v1/me")
 def me():
     """What this install has done, for the collector's own window: its matches a day (UTC) for the last ME_DAYS days,
-    oldest first, and in all; its server (the last it asked for work on), that server's matches held of this season,
-    the best estimate of the share of the season held there (see season_held; null when there is none), and how many
+    oldest first, in all and on its best day ever; its server (the last it asked for work on), that server's matches held
+    of this season, the best estimate of the share of the season held there (see season_held; null when there is none), and how many
     installs sent matches of it in the last day; and China's servers by how many installs sent matches of each in the
     last day, the fewest first. Nothing about any other install. Cheap enough to be asked once a minute by every
     install."""
@@ -1091,15 +1116,16 @@ def me():
     first = utc_day(now - (ME_DAYS - 1) * 86400)
     days = dict(db.execute("SELECT day, matches FROM contributor_days WHERE contributor_id = ? AND day >= ?",
                            (g.contributor, first)))
-    total = db.execute("SELECT COALESCE(SUM(matches), 0) FROM contributor_days WHERE contributor_id = ?",
-                       (g.contributor,)).fetchone()[0]
+    total, best = db.execute("SELECT COALESCE(SUM(matches), 0), COALESCE(MAX(matches), 0) FROM contributor_days "
+                             "WHERE contributor_id = ?", (g.contributor,)).fetchone()
     server = db.execute("SELECT platform FROM contributors WHERE id = ?", (g.contributor,)).fetchone()[0] or None
     helpers = server_now(db, None, now, rules["season_start"])
     held, estimate = server_now(db, server, now, rules["season_start"]) if server else (0, None)
     return jsonify({
         "days": [{"day": day, "matches": days.get(day, 0)}
                  for day in (utc_day(now - back * 86400) for back in range(ME_DAYS - 1, -1, -1))],
-        "total": total, "server": server, "season_start": time.strftime("%Y-%m-%d", time.gmtime(rules["season_start"] / 1000)),
+        "total": total, "best_day": best, "server": server,
+        "season_start": time.strftime("%Y-%m-%d", time.gmtime(rules["season_start"] / 1000)),
         "server_held": held, "server_held_share_estimate": estimate["best"] if estimate else None,
         "server_helpers": helpers.get(server, 0),
         "servers": sorted(({"server": platform, "helpers": helpers.get(platform, 0)} for platform in CHINA_SERVERS),

@@ -2372,16 +2372,20 @@ class Me(ServerCase):
         self.assertEqual(mine["days"][-3], {"day": utc_date(self.now - 2 * 86400), "matches": 3})
         self.assertEqual(mine["days"][0]["day"], utc_date(self.now - (ingest.ME_DAYS - 1) * 86400))
         self.assertEqual(sum(day["matches"] for day in mine["days"]), 4)
-        self.assertEqual({name: mine[name] for name in ("total", "server", "server_held", "server_helpers",
+        self.assertEqual({name: mine[name] for name in ("total", "best_day", "server", "server_held", "server_helpers",
                                                         "season_start")},
-                         {"total": 6, "server": "HN1", "server_held": 8, "server_helpers": 2,
+                         {"total": 6, "best_day": 3, "server": "HN1", "server_held": 8, "server_helpers": 2,
                           "season_start": ingest.DEFAULT_SEASON_START})
         self.assertEqual(mine["servers"][-2:], [{"server": "HN10", "helpers": 1}, {"server": "HN1", "helpers": 2}])
         self.assertEqual(mine["servers"][0], {"server": "NJ100", "helpers": 0})   # the fewest helpers first
         self.assertEqual({entry["server"] for entry in mine["servers"]}, set(ingest.CHINA_SERVERS))
         self.assertNotIn("bob", json.dumps(mine))                         # nobody else's identity
         self.assertEqual(self.me(bob)["total"], 3)
-        self.assertIsNone(self.me(self.add_key("carol"))["server"])      # (not asked for work yet: no server)
+        carol = self.me(self.add_key("carol"))
+        self.assertEqual((carol["server"], carol["best_day"]), (None, 0))  # (not asked for work yet: no server)
+        self.now += 40 * 86400                                            # the best day of all, not of the last 30
+        self.assertEqual((self.me()["best_day"], sum(day["matches"] for day in self.me()["days"])), (3, 0))
+        self.now -= 40 * 86400
         self.assertEqual(self.client.get("/v1/me").status_code, 401)
         self.admin("purge", "alice")
         self.assertEqual(self.me()["total"], 0)

@@ -647,6 +647,7 @@ LeagueClient within 24 hours. They change nothing for any collector.
 | `POST /v1/work` | Takes match-list reports; answers with matches to fetch and lists to read. |
 | `POST /v1/games` | `{"games": [...]}`, gzip allowed. Answers with accepted / duplicates / skipped / rejected. |
 | `GET /v1/me` | What this install has done, for the collector's own window (below). |
+| `GET /dancers/NAME` | No key needed. The collector's dancers: `manifest.json` and the files it names (letters, digits and `_`, then `.dancer`), from `~/arenasweats-collector-dancers` (or `COLLECTOR_DANCERS`). They are never in this repository. |
 | `GET /healthz` | No key needed. |
 
 `GET /v1/me` answers, about the install whose key it carries and nobody else's:
@@ -655,6 +656,7 @@ LeagueClient within 24 hours. They change nothing for any collector.
 | --- | --- |
 | `days` | 30 entries, oldest first, the last one today (UTC days): `{"day": "2026-11-26", "matches": 412}`, the matches this install sent that day (each counted once, on the day it arrived). |
 | `total` | All the matches this install has sent. |
+| `best_day` | The most matches this install sent in one day (UTC days), today included. 0 when it sent none. |
 | `server` | The server it last asked for work on, a platform code such as `"HN1"`; `null` until it has asked. |
 | `season_start` | The season's first day, `"2026-10-09"`. |
 | `server_held` | Matches held of that server played since the season began, from every install. |
@@ -663,7 +665,9 @@ LeagueClient within 24 hours. They change nothing for any collector.
 | `servers` | China's eight servers, the fewest helpers first: `{"server": "GZ100", "helpers": 0}`, helpers as in `server_helpers`. Platform codes only; the collector names them. |
 
 The install's own numbers come from a count kept as matches arrive (`contributor_days`); the server's
-are worked out again every 5 minutes. It may be asked once a minute.
+are worked out again every 5 minutes. It may be asked once a minute. The collector's
+window shows `total` and `best_day`, and asks no more often than that. What is missing there (an older
+server has no `best_day`) is shown as not known.
 
 ### How much of the season is held
 
