@@ -501,6 +501,8 @@ Trust covers what a match says, not its size or shape:
   after 0.3.11 that shows the administrator question asks just before that question, earlier ones only
   once it was answered. So a `/latest` that nothing follows is a copy somebody closed at one of the
   questions at start. After a yes, the copy started as administrator asks again: two requests.
+  (A collector with a window also asks for `GET /dancers/manifest.json` as it opens, while its dancer is
+  on: that answers no question either.)
 - Nothing makes an update required: there is no oldest version that still works. If a version ever must
   stop collecting, this server has to refuse it, not count on the update.
 - Every request records when that install was last seen and what it was doing

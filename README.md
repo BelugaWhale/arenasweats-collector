@@ -59,6 +59,9 @@ It sends the Arena matches it reads to ArenaSweats and keeps going until you clo
 window. While it runs it keeps your PC from going to sleep; the screen can still turn off. The first time, it gets its own upload key from ArenaSweats and saves it in
 `config.json` next to the program.
 
+While it collects, a champion dances in a corner of your desktop, but never over a game.
+Drag it where you like, or untick "Dancer" in the window to turn it off.
+
 When a new version is out, it asks whether to update before it starts, counting down
 10 seconds; with no answer, it updates. Then it asks whether to turn on fast mode, again
 counting down 10 seconds; pressing Enter, or no answer, keeps it off. So it still starts by itself when nobody is at
@@ -73,4 +76,9 @@ yes is remembered in `config.json`, and from then on it starts as administrator 
 delete the `"admin"` line from `config.json`. As administrator it makes exactly the same
 read-only requests, and nothing else.
 
-MIT licence; see [`LICENSE`](LICENSE).
+MIT licence; see [`LICENSE`](LICENSE). It doesn't cover the dancing champions, which are
+Riot Games' art.
+
+ArenaSweats isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot
+Games or anyone officially involved in producing or managing Riot Games properties. Riot
+Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.

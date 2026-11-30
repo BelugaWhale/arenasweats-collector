@@ -33,9 +33,9 @@ WHAT IT DOES
      it writes. Run from source, it uses the console unless --window.
   5. While it collects, a champion dances in a corner of the desktop, or where
      you drag it; it dies while something has to be done (see DesktopDancer).
-     It is never there while you queue or play, or while a fullscreen program
-     or the game runs. Its one file (1 to 3 MB) is downloaded from ArenaSweats
-     once. It can be switched off.
+     It goes as soon as the League client says that you queue or play, and
+     while the game runs or a fullscreen program is shown. Its one file (1 to
+     3 MB) is downloaded from ArenaSweats once. It can be switched off.
 
 WHAT IT NEVER DOES
   - It never changes anything. Every request to the League client is a GET to
@@ -63,10 +63,11 @@ WHAT IT NEVER DOES
     What it says of the League client's programs (memory, processor time,
     how long they have run) is only what Windows' list of running programs
     says. No program is opened for it.
-  - It looks at no key, no mouse button and nothing on the screen. The window
-    and the dancer only get what Windows sends every window: clicks on them.
-    For the dancer, it asks Windows which windows cover a whole screen, and
-    whether the game's name is in the list of running programs.
+  - It never watches your keyboard, your mouse or what is on the screen. Its
+    window and the dancer only get what Windows sends every program: what you
+    press or click in them. For the dancer, it asks Windows whether a window
+    covers a whole screen, and looks for the game's name in Windows' list of
+    running programs.
   - It keeps the computer awake while it runs (the screen can still turn off),
     and stops a click in its console from freezing it.
   - It installs nothing. At start it asks whether to run as administrator,
