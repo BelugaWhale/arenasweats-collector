@@ -547,11 +547,9 @@ Trust covers what a match says, not its size or shape:
 | `days` | 30 entries, oldest first, the last one today (UTC days): `{"day": "2026-11-26", "matches": 412}`, the matches this install sent that day (each counted once, on the day it arrived). |
 | `total` | All the matches this install has sent. |
 | `server` | The server it last asked for work on, a platform code such as `"HN1"`; `null` until it has asked. |
-| `season_start` | The season's first day, `"2026-10-06"`. |
+| `season_start` | The season's first day, `"2026-10-09"`. |
 | `server_held` | Matches held of that server played since the season began, from every install. |
-| `server_held_share_estimate` | An estimate, from 0 to 0.9, of the share held of that server's Arena matches since the season began (see "How much of the season is held" below). `null` while there are too few matches, and outside China. |
-| `server_held_share_over` | `true` when the estimate is over 0.9. It is not exact enough to say more, so `server_held_share_estimate` stays 0.9: show "over 90%", never a number. |
-| `server_held_share_rough` | `true` when it is a rough estimate (every server but HN1 and HN10): say so beside it. |
+| `server_held_share_estimate` | The best estimate, from 0 to 1, of the share held of that server's Arena matches since the season began (see "How much of the season is held" below). `null` while there are too few matches, and outside China. |
 | `server_helpers` | Installs that sent matches of that server in the last 24 hours (this one included). |
 | `servers` | China's eight servers, the fewest helpers first: `{"server": "GZ100", "helpers": 0}`, helpers as in `server_helpers`. Platform codes only; the collector names them. |
 

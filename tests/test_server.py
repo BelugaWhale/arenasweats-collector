@@ -2334,16 +2334,16 @@ class SeasonHeld(ServerCase):
         for share, wanted in zip(ingest.arena_share("HN1", ingest.NEXT_PATCH), (best, low * 0.65, high * 1.35)):
             self.assertAlmostEqual(share, wanted / 100)
 
-    def test_a_volunteer_never_sees_an_exact_number_above_90_percent(self):
-        # Why: "100%" reads as done, and a volunteer stops; a window that only knows the number must not show it either.
+    def test_a_volunteer_gets_the_best_estimate_and_never_more_than_all_of_it(self):
+        # Why: a wrong share tells volunteers that their server is done, and they stop. (The window shows the number as
+        # it is: admin, 30 November 2026. Ours, below, says "over 90%".)
         self.hold("HN1", "2026-10-07", 25, 100)                      # far more held than any share allows
         self.hold("TJ100", "2026-10-07", 25, 1000)
         self.now = ingest.date_ms("2026-11-01") / 1000
-        for platform, wanted in (("HN1", (0.9, True, False)), ("TJ100", (0.2774, False, True)),
-                                 ("GZ100", (None, False, False))):
+        for platform, wanted in (("HN1", 1.0), ("TJ100", 0.2774), ("GZ100", None)):
             self.send("/v1/work", {"platform": platform, "more": False, "reports": []})
             mine = self.client.get("/v1/me", headers={"Authorization": "Bearer " + self.key}).get_json()
-            self.assertEqual(tuple(mine["server_held_share_" + name] for name in ("estimate", "over", "rough")), wanted)
+            self.assertEqual(mine["server_held_share_estimate"], wanted)
         self.assertEqual([ingest.held_text(self.held(platform, "2026-11-01")) for platform in ("HN1", "TJ100")],
                          ["over 90%, an estimate with shares-2026-11-30",
                           "28% (22% to 37%), an estimate with shares-2026-11-30: a rough one, Arena's share of games is "

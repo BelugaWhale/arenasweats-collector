@@ -1067,9 +1067,7 @@ def me():
         "days": [{"day": day, "matches": days.get(day, 0)}
                  for day in (utc_day(now - back * 86400) for back in range(ME_DAYS - 1, -1, -1))],
         "total": total, "server": server, "season_start": time.strftime("%Y-%m-%d", time.gmtime(rules["season_start"] / 1000)),
-        "server_held": held, "server_held_share_estimate": min(estimate["best"], OVER) if estimate else None,
-        "server_held_share_over": bool(estimate) and estimate["best"] > OVER,
-        "server_held_share_rough": bool(estimate) and not estimate["measured"],
+        "server_held": held, "server_held_share_estimate": estimate["best"] if estimate else None,
         "server_helpers": helpers.get(server, 0),
         "servers": sorted(({"server": platform, "helpers": helpers.get(platform, 0)} for platform in CHINA_SERVERS),
                           key=lambda entry: entry["helpers"])})
