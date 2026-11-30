@@ -67,7 +67,8 @@ WHAT IT NEVER DOES
     and the dancer only get what Windows sends every window: clicks on them.
     For the dancer, it asks Windows which windows cover a whole screen, and
     whether the game's name is in the list of running programs.
-  - It keeps the computer awake while it runs (the screen can still turn off).
+  - It keeps the computer awake while it runs (the screen can still turn off),
+    and stops a click in its console from freezing it.
   - It installs nothing. At start it asks whether to run as administrator,
     which the Chinese client needs (it runs as administrator, and Windows then
     hides it from other programs); a yes is kept in config.json (--no-admin
@@ -5042,9 +5043,7 @@ class Window:
     WIDE, HIGH = 204, 240                   # in units
 
     def __init__(self, opts):
-        import tkinter
-        self.tkinter, self.opts = tkinter, opts
-        config = load_config(program_dir())
+        self.opts, config = opts, load_config(program_dir())
         self.lang = opts.lang or config.get("lang")
         if self.lang not in ("en", "zh"):
             self.lang = windows_language()
@@ -5073,6 +5072,14 @@ class Window:
         self.loops, self.waiting = [], {}
         self.shut, self.drops, self.dice = False, [], random.Random(5)
         self.ticked = time.monotonic()
+        self.build()
+        if self.dancer_on:
+            self.fetch_dancer()
+
+    def build(self):
+        """Open the window."""
+        import tkinter
+        self.tkinter = tkinter
         if os.name == "nt":                 # draw at the screen's own scaling, not enlarged (and blurred) by Windows
             try:
                 ctypes.OleDLL("shcore").SetProcessDpiAwareness(1)
@@ -5109,14 +5116,12 @@ class Window:
         root.bind("<Map>", lambda event: event.widget is root and self.shown(True))
         root.bind("<Unmap>", lambda event: event.widget is root and self.shown(False))
         self.refresh()
-        self.every(150 if opts.demo == "sped_up" else TICK_MS, self.tick, always=True)
+        self.every(150 if self.opts.demo == "sped_up" else TICK_MS, self.tick, always=True)
         self.every(1000, self.pulse)
         self.every(170, self.sweat)
         self.every(6500, self.blink)
         title_bar(root)
         root.deiconify()
-        if self.dancer_on:
-            self.fetch_dancer()
 
     # -- pictures ------------------------------------------------------------------------------------------------
     def part(self, x, y, wide, high):
@@ -5854,7 +5859,7 @@ class Window:
             self.demo_show("collecting" if self.opts.demo == "sped_up" else self.opts.demo)
 
     def demo_next(self, number):
-        self.root.after(5000, self.demo_next, number + 1)
+        self.waiting["demo"] = self.root.after(5000, self.demo_next, number + 1)
         self.demo_show(DEMO_STATES[number % len(DEMO_STATES)])
 
     def demo_show(self, name):

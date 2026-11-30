@@ -3,10 +3,12 @@
 import argparse
 import collections
 import contextlib
+import gc
 import inspect
 import io
 import json
 import os
+import queue
 import sys
 import tempfile
 import threading
@@ -1674,6 +1676,740 @@ class FoundBy(CollectorCase):
         server = StubServer()
         self.run_collector(minutes=3, league_dir=None, server=server)
         self.assertEqual({detail for _, state, detail in server.calls if state == "collecting"}, {"found_usual"})
+
+
+class StartsInTheWindow(CollectorCase):
+    """The start as the packaged program with its window does it: there is no console at all (sys.stdin and the console's
+    output are None). The window is pretend here: it keeps what it is asked and told."""
+
+    class PretendWindow:
+        unread, begins, offered = False, "starting", ""
+
+        def __init__(self, answers):
+            self.answers, self.asked, self.began, self.text = answers, [], time.monotonic(), ""
+
+        def asker(self, kind):
+            def ask(prompt, seconds=collector.ANSWER_SECONDS):
+                self.asked.append((kind, seconds))
+                self.took = time.monotonic() - self.began
+                time.sleep(0.2)
+                return self.answers.get(kind)
+            return ask
+
+        def attach(self, made):
+            self.made = made
+
+        def hear(self, text):
+            self.text += text
+
+    def start(self, latest_release, answers, **given):
+        class WindowsOs:                    # this computer's os, but named as Windows' until the update offer
+            name = "nt"
+
+            def __getattr__(self, name):
+                return getattr(os, name)
+        offer, window = collector.offer_update, self.PretendWindow(answers)
+
+        def offer_update(url, check, ask):
+            collector.os = os               # from here on, what really runs here
+            return offer(url, check, ask, spawn=self.fail)
+        self.saved = {}
+        opts = argparse.Namespace(
+            minutes=0.01, league_dir=self.league_dir, test_run=False, server=None, key=None, delay=2.0, since="2026-10-09",
+            data_dir=self.data_dir, fast=None, no_update=False, export=None, no_admin=False, elevated=False, argv=[],
+            handed_over=False)
+        patches = dict({"window": window, "os": WindowsOs(), "latest_release": latest_release, "offer_update": offer_update,
+                        "timed_input": self.fail, "is_elevated": lambda: False, "game_running": lambda: False,
+                        "remove_old_program": lambda: None, "load_config": lambda folder: {},
+                        "save_config": lambda **values: self.saved.update(values),
+                        "Server": lambda url, key: StubServer(), "CHECK_SECONDS": 0.5}, **given)
+        with unittest.mock.patch.multiple(collector, **patches), unittest.mock.patch.object(sys, "frozen", True, create=True), \
+                unittest.mock.patch.object(sys, "stdin", None), unittest.mock.patch.object(sys, "stderr", None), \
+                unittest.mock.patch.object(sys, "stdout", collector.WindowOutput(window.hear)):
+            code = collector.start(opts)
+        self.addCleanup(collector.early_notes.clear)
+        self.addCleanup(collector.log.removeHandler, collector.early_log)
+        return code, window, opts.handed_over
+
+    def test_every_question_is_asked_there_and_the_update_check_holds_none_up(self):
+        # Why: helpers only have the window; a question that needed a console, or waited for the network, would leave
+        # them with a program that asks nothing and never starts.
+        over, checks = threading.Event(), []
+        self.addCleanup(over.set)
+
+        def newer(url):
+            checks.append(url)
+            return {"version": "99.0.0", "sha256": "0" * 64, "url": url + "/download/x.exe"}
+
+        def hangs(url):
+            checks.append(url)
+            over.wait(60)
+        code, window, _ = self.start(newer, {"update": "n"})            # (nobody answers the other two)
+        self.assertEqual((code, window.asked, len(checks), window.offered), (
+            0, [("admin", collector.ADMIN_SECONDS), ("update", collector.ANSWER_SECONDS),
+                ("fast", collector.ANSWER_SECONDS)], 1, "99.0.0"))
+        self.assertEqual((window.made.admin_code, window.made.fast, self.saved), ("admin_no", False, {}))
+        code, window, _ = self.start(hangs, {"fast": "y"})
+        self.assertEqual((code, [kind for kind, _ in window.asked], len(checks)), (0, ["admin", "fast"], 2))
+        self.assertLess(window.took, 5)
+        self.assertTrue(window.made.fast)
+        starts, began = [], time.monotonic()
+        code, window, handed_over = self.start(hangs, {"admin": "y"},
+                                               start_elevated=lambda args: starts.append(args) or "started")
+        self.assertLess(time.monotonic() - began, 5)                    # (a yes: this copy ends at once)
+        self.assertEqual((code, window.asked, self.saved, starts[0][-1], handed_over),
+                         (0, [("admin", collector.ADMIN_SECONDS)], {"admin": True}, "--elevated", True))
+        code, window, handed_over = self.start(hangs, {"admin": "y"}, start_elevated=lambda args: "declined")
+        self.assertIn("Windows did not start it as administrator", window.text)
+        self.assertEqual((window.made.admin_code, self.saved, handed_over), ("admin_declined", {"admin": None}, False))
+
+    def test_an_update_that_fails_shows_updating_and_then_starts_as_before(self):
+        # Why: the window must not say "updating" for ever when the update did not work: the collector runs on.
+        began = []
+
+        def fails(release, path):
+            began.append(collector.window.begins)
+            raise ValueError("the download does not match its checksum")
+        code, window, handed_over = self.start(
+            lambda url: {"version": "99.0.0", "sha256": "0" * 64, "url": url}, {}, install_update=fails)
+        self.assertEqual((code, began, window.begins, handed_over), (0, ["updating"], "starting", False))
+        self.assertIn("The update did not work (the download does not match its checksum).", window.text)
+
+
+class StartedByAnUpdate(unittest.TestCase):
+    """The packaged program started by another version's update (start_hook.py and collector.start_new_program)."""
+
+    def run_hook(self, folder, **environment):
+        """What start_hook.py starts (the command and its environment), when the program was given the files in
+        `folder`; None when it lets the program go on."""
+        started = []
+        with open(os.path.join(ROOT, "start_hook.py"), encoding="utf-8") as handle:
+            hook = compile(handle.read(), "start_hook.py", "exec")
+        with unittest.mock.patch.object(sys, "_MEIPASS", folder, create=True), \
+                unittest.mock.patch.object(sys, "executable", "collector.exe"), \
+                unittest.mock.patch.object(sys, "argv", ["collector.exe", "--fast", "--data-dir", "C:\\a b"]), \
+                unittest.mock.patch.dict(os.environ, environment), \
+                unittest.mock.patch("subprocess.Popen", lambda command, env: started.append((command, env))), \
+                unittest.mock.patch.object(os, "_exit", side_effect=SystemExit):
+            try:
+                exec(hook, {})
+            except SystemExit:
+                self.assertEqual(len(started), 1)
+                return started[0]
+        self.assertEqual(started, [])
+        return None
+
+    def test_the_window_gets_its_own_files_after_the_update_of_a_version_without_one(self):
+        # Why: without this, every helper's automatic update from 0.3.12 or earlier ends in an error box, and nobody
+        # collects until each of them starts the program again by hand (seen with real builds).
+        with tempfile.TemporaryDirectory() as folder:
+            command, environment = self.run_hook(folder)                # the old version's files: no window in them
+            self.assertEqual(command, ["collector.exe", "--fast", "--data-dir", "C:\\a b"])
+            self.assertEqual(environment["PYINSTALLER_RESET_ENVIRONMENT"], "1")
+            again = {"ARENASWEATS_STARTED_AGAIN": environment["ARENASWEATS_STARTED_AGAIN"]}
+            self.assertIsNone(self.run_hook(folder, **again))           # only once, never in a loop
+            os.mkdir(os.path.join(folder, "_tcl_data"))
+            self.assertIsNone(self.run_hook(folder))                    # a normal start
+        with open(os.path.join(ROOT, "ArenaSweatsCollector.spec"), encoding="utf-8") as handle:
+            self.assertIn('Analysis(["collector.py"], runtime_hooks=["start_hook.py"])', handle.read())
+        started = []
+        with unittest.mock.patch("subprocess.Popen", lambda command, env: started.append((command, env))):
+            collector.start_new_program(["collector.exe"])              # and the updates after that
+        self.assertEqual((started[0][0], started[0][1]["PYINSTALLER_RESET_ENVIRONMENT"]), (["collector.exe"], "1"))
+
+
+class SavedChoices(unittest.TestCase):
+    """config.json beside the program holds the upload key, and now also the window's choices."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "config.json")
+        patch = unittest.mock.patch.object(collector, "program_dir", lambda: self.tmp.name)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def read(self):
+        with open(self.path, encoding="utf-8") as handle:
+            return handle.read()
+
+    def save(self, **values):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            collector.save_config(**values)
+        return output.getvalue()
+
+    def test_a_choice_never_costs_the_key(self):
+        # Why: losing the upload key makes ArenaSweats count the install as a new one; where the dancer stands is not
+        # worth that, whatever goes wrong as it is saved.
+        key = "as_" + "k" * 30
+        self.save(key=key, admin=True)
+        self.save(careful=True, dancer_at=[1200, 900])
+        self.save(careful=True, dancer_at=[-300, 700], lang="zh")
+        self.assertEqual(collector.load_config(self.tmp.name),
+                         {"key": key, "admin": True, "dancer_at": [-300, 700], "lang": "zh"})
+        whole = self.read()
+
+        def broken(source, target):
+            raise PermissionError(13, "another program is using it")
+        with unittest.mock.patch.object(collector.os, "replace", broken):       # it cannot take the old one's place
+            self.assertIn("another program is using it", self.save(careful=True, dancer_at=[1, 2]))
+        with unittest.mock.patch.object(collector.os, "fsync", side_effect=OSError(28, "the disk is full")):
+            self.assertIn("the disk is full", self.save(careful=True, dancer_at=[1, 2]))
+        with unittest.mock.patch.object(collector.json, "load", side_effect=PermissionError(13, "cannot be read now")):
+            self.assertIn("cannot be read now", self.save(careful=True, dancer_at=[1, 2]))
+        self.assertEqual((self.read(), os.listdir(self.tmp.name)), (whole, ["config.json"]))     # nothing left behind
+        for damaged in ('{"key": "%s",' % key, "[]"):                           # edited by hand, not quite right
+            with open(self.path, "w", encoding="utf-8") as handle:
+                handle.write(damaged)
+            self.save(careful=True, dancer_at=[1, 2])
+            self.assertEqual(self.read(), damaged)
+        self.save(key=key)                                                      # (a new key still replaces it, as before)
+        self.assertEqual(collector.load_config(self.tmp.name), {"key": key})
+
+    def test_two_threads_saving_at_once_lose_nothing(self):
+        # Why: the window saves a choice while the collector may be saving a new install's key.
+        threads = [threading.Thread(target=collector.save_config, kwargs={"value%d" % number: number})
+                   for number in range(12)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(collector.load_config(self.tmp.name), {"value%d" % number: number for number in range(12)})
+
+    def test_a_place_that_cannot_be_right_counts_as_none(self):
+        # Why: config.json can be damaged or edited; the dancer must then be in its corner, not somewhere unseen.
+        self.assertEqual(collector.read_place([-300, 700]), (-300, 700))
+        for bad in (None, 5, "1,2", [1], [1, 2, 3], ["1", 2], [1.5, 2], [True, 2], [10 ** 9, 2], {"x": 1, "y": 2}):
+            self.assertIsNone(collector.read_place(bad), bad)
+
+
+class OutOfReach(WorkStub):
+    """ArenaSweats that answers nothing between two times (pretend time)."""
+
+    def __init__(self, rounds, now, since, until):
+        super().__init__(rounds, now)
+        self.since, self.until = since, until
+
+    def call(self, method, path, payload=None, timeout=30):
+        if self.since <= self.now() < self.until:
+            self.told = (self.state, self.detail)
+            return 0, None, 0
+        return super().call(method, path, payload, timeout)
+
+
+class NoTk(collector.Window):
+    """The window without its Tk part."""
+
+    def __init__(self, **given):
+        with unittest.mock.patch.object(collector, "load_config", lambda folder: {}):
+            super().__init__(argparse.Namespace(**dict({"lang": "en", "server": None, "dancers_dir": None, "demo": None,
+                                                        "data_dir": None, "minutes": None, "handed_over": False}, **given)))
+
+    def build(self):
+        nothing = lambda *args: None                                            # noqa: E731
+        self.root = argparse.Namespace(withdraw=nothing, destroy=nothing, after_cancel=nothing)
+
+    def fetch_dancer(self):
+        pass
+
+
+class WindowFacts(CollectorCase):
+    """What the collector tells its window (Collector.facts), and what the window and the dancer make of it."""
+
+    def seen(self, made):
+        """What the window is told from now on: (pretend time, facts)."""
+        said = []
+        made.listener = lambda facts: said.append((self.clock.now(), dict(facts)))
+        return said
+
+    @staticmethod
+    def changes(said):
+        shown = [collector.situation(facts) for _, facts in said]
+        return [now for at, now in enumerate(shown) if not at or shown[at - 1] != now]
+
+    def dancing(self, window, facts, at):
+        """Whether the dancer may be shown with these facts, at this pretend time."""
+        window.told = facts
+        with unittest.mock.patch.object(collector.time, "perf_counter", lambda: at):
+            return window.dancer_allowed()
+
+    @staticmethod
+    def quietly(call, *args):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return call(*args)
+
+    def test_the_window_hears_of_every_change_and_the_dancer_is_gone_before_a_game(self):
+        # Why: the window is all a helper sees, and the dancer must never be over a game or anything towards one: it has
+        # to go with the collector's first look that does not say "idle", and stay away until the collector goes on.
+        os.remove(os.path.join(self.league_dir, "lockfile"))           # League opens a little later
+        self.fake = FakeClient(players=60, arena=150, clock=self.clock)
+        self.addCleanup(self.fake.close)
+        start = self.clock.now()
+        self.clock.at(start + 30, lambda: self.fake.write_lockfile(self.league_dir))
+        for at, phase in ((100, "Matchmaking"), (130, "ChampSelect"), (160, "InProgress"), (300, "EndOfGame"), (500, "Odd")):
+            self.clock.at(start + at, lambda phase=phase: setattr(self.fake, "phase", phase))
+        self.clock.at(start + 600, lambda: setattr(self.fake, "phase", "Lobby"))
+        server = WorkStub([{"games": sorted(self.fake.arena_ids())[:50]}] * 8, self.clock.now)
+        made, window = self.collector(minutes=14, server=server), NoTk()
+        said = self.seen(made)
+        self.quietly(made.run)
+        self.assertEqual(self.changes(said)[:8], ["starting", "no_league", "collecting", "paused", "collecting",
+                                                  "paused_back", "paused", "collecting"])
+        times = {}
+        for at, facts in said:
+            connected = facts["connected"]
+            if connected and facts["state"] == "paused":
+                self.assertFalse(self.dancing(window, facts, at), facts)
+            for name in (facts["detail"], "resuming" if facts["resuming"] else ""):
+                times.setdefault(name, at)
+        self.assertLessEqual(times["phase_matchmaking"], start + 110)   # at the latest: 5 s before it looks, 5 to wait
+        back = [(at, facts) for at, facts in said if at > start + 170 and facts["state"] == "collecting"][0]
+        self.assertGreaterEqual(back[0], start + 300 - 5 + collector.RESUME_GRACE)      # (after the last look in the game)
+        self.assertTrue(self.dancing(window, *back[::-1]))
+        # While it can't tell, as when a look at the client hangs, the dancer goes after CLEAR_SECONDS.
+        self.assertTrue(self.dancing(window, back[1], back[1]["idle_at"] + collector.CLEAR_SECONDS - 1))
+        self.assertFalse(self.dancing(window, back[1], back[1]["idle_at"] + collector.CLEAR_SECONDS))
+        self.assertEqual(said[-1][1]["matches"], made.stats["matches"])
+        self.assertGreater(made.stats["matches"], 50)
+
+    def test_as_it_connects_the_dancer_waits_for_the_clients_first_answer(self):
+        # Why: the collector can be started in the middle of a game, or the client can come back in one; "connected" says
+        # nothing about that yet.
+        self.fake.phase = "InProgress"
+        made, window = self.collector(minutes=1), NoTk()
+        said = self.seen(made)
+        self.quietly(made.run)
+        connected = [(facts, at) for at, facts in said if facts["connected"]]
+        self.assertEqual(collector.situation(connected[0][0]), "collecting")
+        self.assertEqual(self.changes(said)[-1], "paused")
+        self.assertEqual({self.dancing(window, *one) for one in connected}, {False})
+
+    def test_a_closed_client_is_not_collecting(self):
+        # Why: after League closes, the collector's state still says "collecting" for a while; the window must not.
+        self.clock.at(self.clock.now() + 60, lambda: setattr(self.fake, "drop", lambda path: True))
+        made = self.collector(minutes=2)
+        said = self.seen(made)
+        self.quietly(made.run)
+        self.assertEqual(self.changes(said), ["collecting", "no_client", "no_league"])
+
+    def test_a_test_run_ends_with_the_file_to_send_back(self):
+        # Why: sending that file is the whole point of a test run; "stopped, start me again" would lose it.
+        made, window = self.collector(minutes=1), NoTk()
+        window.attach(made)
+        self.quietly(made.run)
+        self.assertTrue(window.told["report"].endswith(".zip"))
+        for code in (0, 1):
+            window.code = code
+            self.assertEqual(window.current(), "test_done")
+        window.told = dict(window.told, report=None)
+        self.assertEqual(window.current(), "failed")                    # (such as a wrong key: the details say what to do)
+        window.told = dict(window.told, failed=True)
+        self.assertEqual(window.current(), "stopped")                   # an unexpected error: start it again
+        window.told = None
+        self.assertEqual(window.current(), "failed")                    # (such as a second copy)
+
+    def test_out_of_reach_it_goes_on_with_what_it_has_and_then_says_offline(self):
+        # Why: the window must say what is true: without ArenaSweats the collector reads what it was handed and keeps the
+        # matches, then nothing until ArenaSweats answers again.
+        ids = sorted(self.fake.arena_ids())
+        start = self.clock.now()
+        server = OutOfReach([{"games": ids[:20]}, {"games": ids[20:30]}], self.clock.now, start + 10, start + 400)
+        made = self.collector(minutes=10, server=server)
+        said = self.seen(made)
+        self.quietly(made.run)
+        away = [(at, facts) for at, facts in said if facts["reachable"] is False]
+        self.assertTrue(all(collector.situation(facts) == ("collecting" if facts["work"] else "offline")
+                            for _, facts in away))
+        self.assertEqual(self.changes(said)[-2:], ["offline", "collecting"])
+        self.assertEqual(max(facts["matches"] for _, facts in away), 20)        # all it was handed, none of it lost
+        self.assertEqual((made.stats["matches"], made.stats["uploaded"]), (30, 30))
+        server = OutOfReach([], self.clock.now, 0, self.clock.now() + 200)      # a new install that cannot sign up yet
+        server.key = None
+        made = self.collector(minutes=3, server=server)
+        said = self.seen(made)
+        self.quietly(made.run)
+        self.assertEqual(self.changes(said), ["offline"])
+
+    def test_it_says_so_while_lists_are_stopped_whatever_else_happens(self):
+        # Why: helpers were promised a clear word when the collector holds back to save their PC's memory, with what
+        # they can do about it.
+        begin = self.clock.now()
+        low = lambda: begin + 300 <= self.clock.now() < begin + 900             # noqa: E731
+        collector.pc_memory = lambda: (80, 16 << 30, 24 << 30, (2900 if low() else 9000) << 20)
+        asked = []
+        self.fake.fail = lambda path: (500 if path.startswith("/lol-match-history/") and
+                                       asked.append(path) is None and len(asked) % 4 == 0 else None)     # now and then
+        for at, phase in ((400, "ChampSelect"), (420, "InProgress"), (600, "None")):        # and a game meanwhile
+            self.clock.at(begin + at, lambda phase=phase: setattr(self.fake, "phase", phase))
+        made = self.collector(minutes=25)
+        said = self.seen(made)
+        self.quietly(made.run)
+        off = [(at, facts) for at, facts in said if facts["lists_off"]]
+        self.assertEqual({collector.situation(facts) for _, facts in off}, {"low_memory", "paused"})
+        self.assertIn("client_failing", {facts["state"] for _, facts in off})
+        self.assertIn("collecting", {collector.situation(facts) for at, facts in said if at > off[-1][0]})
+
+    def test_a_window_that_hangs_holds_nothing_up(self):
+        # Why: the collector must go on collecting and sending whatever its window does; one that waited for a window
+        # that hangs, or filled the memory with what it had to tell it, would fail on helpers' PCs unseen.
+        window = NoTk()                                                 # (nobody runs it: it takes nothing in)
+        began = time.monotonic()
+        self.assertIsNone(self.quietly(window.asker("admin"), "prompt", 0.2))       # as when nobody answers
+        self.assertLess(time.monotonic() - began, 5)
+        self.assertIsNone(window.question)                              # (and no late answer is taken)
+        server = WorkStub([{"games": sorted(self.fake.arena_ids())[:30]}], self.clock.now)
+        made = self.collector(minutes=10, server=server)
+        made.listener = window.listen
+        self.quietly(made.run)
+        self.assertEqual((made.stats["uploaded"], window.told["matches"]), (30, 30))
+        for _ in range(30000):
+            window.hear("a line like those the collector prints\n")
+        self.assertLessEqual(len(window.text), 50000)
+
+    def test_how_it_ended_is_the_last_thing_arenasweats_hears(self):
+        # Why: ArenaSweats keeps what each install said last; the window's own request, arriving after the one that
+        # says the window was closed, would make a collector somebody closed look like one still running, or killed.
+        server, heard, asking = StubServer(), [], threading.Event()
+        call = server.call
+
+        def me():                           # slow: it is on its way as the window is closed
+            told = server.told
+            asking.set()
+            time.sleep(0.4)
+            heard.append(("me", told))
+            return 200, {}
+        server.me = me
+        server.call = lambda method, path, *rest, **named: (call(method, path), heard.append(("call", server.told)))[0]
+        made, window = self.collector(server=server), NoTk()
+        made.set_state("collecting", "found_usual")
+        made.refresh_policy()
+        with unittest.mock.patch.multiple(collector, ME_SECONDS=0, ME_LOOK_SECONDS=0.01):
+            worker = threading.Thread(target=window.ask_numbers, args=(made, server), daemon=True)
+            worker.start()
+            self.assertTrue(asking.wait(5))
+            window.made = made
+            began = time.monotonic()
+            window.close()
+            self.assertLess(time.monotonic() - began, 5)
+            worker.join(5)
+        self.assertEqual(heard[-2:], [("me", ("collecting", "found_usual")), ("call", ("closed", "window"))])
+
+    def test_each_state_of_the_collector_shows_as_it_should(self):
+        # Why: these words are all most helpers read, and the dancer only dances while matches are collected; mixing
+        # them up tells a helper the opposite of the truth, or hides what only they can do.
+        def facts(**given):
+            return dict({"state": "collecting", "detail": "", "note": "", "connected": True, "resuming": False,
+                         "reachable": True, "full": False, "work": True, "failures": 0, "lists_off": (), "fast": False},
+                        **given)
+        away, league, both = {"connected": False}, {"lists_off": ("league_memory",)}, {
+            "lists_off": ("league_memory", "pc_memory")}
+        cases = [(facts(), "collecting", "dance"), (facts(fast=True), "fast", "dance"),
+                 (facts(work=False), "collecting", "dance"),            # nothing to read now: that is no problem
+                 (facts(state="client_failing", failures=1), "collecting", "dance"),          # one failure: not yet
+                 (facts(state="client_failing", failures=3), "failing", "death"),
+                 (facts(state="lists_paused", fast=True, **league), "lists_paused", "dance"),
+                 (facts(state="lists_paused", **both), "lists_paused", "dance"),
+                 (facts(state="lists_paused", lists_off=("pc_memory",)), "low_memory", "dance"),
+                 (facts(state="client_failing", failures=1, **league), "lists_paused", "dance"),
+                 (facts(reachable=False), "collecting", "dance"),       # it still has work,
+                 (facts(reachable=False, work=False), "offline", "death"),       # and now it has none
+                 (facts(reachable=False, full=True), "offline", "death"),
+                 (facts(full=True), "switched_off", None),              # ArenaSweats takes no more matches for now
+                 (facts(state="switched_off"), "switched_off", None),
+                 (facts(state="paused", detail="phase_inprogress", reachable=False, work=False, **league), "paused", None),
+                 (facts(state="paused", detail="phase_status_0"), "not_ready", None),
+                 (facts(state="paused", detail="phase_status_404"), "not_ready", None),
+                 (facts(state="paused", detail="phase_odd"), "paused_back", None),
+                 (facts(state="paused", detail="phase_somethingnew"), "paused_back", None),
+                 (facts(state="paused", detail="phase_somethingnew", resuming=True), "paused", None),
+                 (facts(**away), "no_client", None),                    # League has just closed: it is looked for again
+                 (facts(state="paused", detail="phase_inprogress", **away), "no_client", None),
+                 (facts(state="waiting_for_client", reachable=False, **away), "no_league", "death"),   # (they can do that)
+                 (facts(state="waiting_for_client", note="login", **away), "login", "death"),
+                 (facts(state="client_unreachable", note="login", **away), "login", "death"),
+                 (facts(state="client_unreachable", note="admin", **away), "admin", "death"),
+                 (facts(state="client_unreachable", **away), "no_client", None),
+                 (facts(state="retrying", detail="error.keyerror.step.work_round.2431", note="admin", **away), "retrying", "death"),
+                 (facts(state="starting", reachable=None, **away), "starting", None),
+                 (facts(state="starting", reachable=False, **away), "offline", "death")]
+        for phase, (_, _, ends) in collector.PAUSE_STATES.items():
+            cases.append((facts(state="paused", detail=collector.phase_code(200, phase)),
+                          "paused_back" if ends == "back" else "paused", None))
+        for given, shown, dancer in cases:
+            now = collector.situation(given)
+            self.assertEqual((now, collector.STATES[now][1]), (shown, dancer), given)
+        source = inspect.getsource(collector.Collector)                 # every state it sets is in the cases above
+        states = set(collector.re.findall(r'(?:set_state|heartbeat|tell|tell_end)\("([a-z_]+)"', source)) | set(
+            collector.re.findall(r'return "([a-z_]+)", ', source)) | set(collector.re.findall(r'state = "([a-z_]+)"', source))
+        self.assertTrue({"paused", "collecting", "lists_paused"} <= states, states)
+        self.assertEqual(states - {given["state"] for given, _, _ in cases} - {"closed", "error"}, set())
+
+        # With nothing collected yet, it warms up, for a while.
+        window = NoTk()
+        for collected_for, matches, shown in ((0, 0, "first"), (599, 0, "first"), (600, 0, "collecting"), (0, 1, "collecting")):
+            window.told, window.rates.collected_for = facts(matches=matches), collected_for
+            self.assertEqual(window.current(), shown)
+        # What else a helper can do, or should read, is in the line under the words when there is room for it.
+        for given, unread, line in ((facts(matches=1), False, ""), (facts(matches=1), True, collector.NEWS["en"]),
+                                    (facts(state="client_failing", failures=3, matches=1, **league), True, "RESTART LEAGUE"),
+                                    (facts(state="waiting_for_client", matches=1, note="admin", **away), True,
+                                     "CLOSE, REOPEN, CLICK YES")):
+            window.told, window.unread = given, unread
+            window.state = window.current()
+            self.assertEqual(window.status()[2], line)
+
+    def test_what_arenasweats_says_and_what_cannot_be_saved_is_pointed_out(self):
+        # Why: both are only in the details; a helper who is asked something, or whose key cannot be saved, must know
+        # that there is something to read.
+        with unittest.mock.patch.object(collector, "window", NoTk()) as window:
+            self.quietly(self.collector().apply_policy, {"message": "Please update"})
+            self.assertTrue(window.unread)
+            window.unread = False
+            with unittest.mock.patch.object(collector, "write_file", side_effect=PermissionError(13, "denied")), \
+                    unittest.mock.patch.object(collector, "program_dir", lambda: self.tmp.name):
+                self.quietly(lambda: collector.save_config(key="as_" + "k" * 30))
+            self.assertTrue(window.unread)
+
+    def test_the_numbers_from_arenasweats_are_shown_or_not_known_but_never_made_up(self):
+        # Why: an older ArenaSweats has no best day, and an odd answer must not be shown; 0 would look like a loss.
+        self.assertEqual(collector.read_me({"days": [], "total": 900, "best_day": 70, "server": "HN1"}), (900, 70))
+        self.assertEqual(collector.read_me({"total": 0, "best_day": 0}), (0, 0))
+        self.assertEqual(collector.read_me({"total": 900}), (900, None))
+        for bad in (None, [], {}, {"total": -1, "best_day": "70"}, {"total": True, "best_day": 1.5}):
+            self.assertEqual(collector.read_me(bad), (None, None), bad)
+
+
+class ChartRates(unittest.TestCase):
+    def test_gaps_are_gaps_zeros_are_zeros_and_nothing_is_lost(self):
+        # Why: the chart is how helpers see whether it works; a pause drawn as zero, or a zero left out, would mislead.
+        rates = collector.Rates()
+        for half in range(240):                             # two minutes of collecting, a match every 5 seconds
+            rates.step(0.5, (half + 1) // 10, True)
+        self.assertEqual((list(rates.minutes), rates.last_minute(), rates.seconds), ([12, 12], 12, 120))
+        for _ in range(120):                                # a minute of collecting without any
+            rates.step(0.5, 24, True)
+        for half in range(120):                             # 29.5 s of it: a gap
+            rates.step(0.5, 24, half < 59)
+        for half in range(120):                             # 30 s of it, and 3 matches
+            rates.step(0.5, 27 if half > 70 else 24, half >= 60)
+        self.assertEqual(list(rates.minutes), [12, 12, 0, None, 3])
+        self.assertEqual((rates.matches, rates.last_minute(), rates.collected_for), (27, 3, 239.5))
+        rates.step(3600, 27, True)                          # the PC slept for an hour: an hour of gaps, not of zeros
+        self.assertEqual((len(rates.minutes), set(rates.minutes), rates.last_minute()), (59, {None}, 0))
+        self.assertEqual(rates.seconds, 5 * 60 + 3600)      # (but the run goes on, as after a pause)
+
+
+class DancerFailures(CollectorCase):
+    """Whatever goes wrong with the dancer, collecting, uploading and closing go on: one line in the log, no dancer."""
+
+    def test_a_dancer_that_fails_stops_nothing(self):
+        # Why: the dancer is for fun; a bug or a strange PC must never cost a single match, or keep the window open.
+        class Broken:
+            def __init__(self, *args):
+                raise RuntimeError("can't start new thread")
+
+        class HalfBroken:
+            place = None
+
+            def __init__(self, *args):
+                pass
+
+            def show(self, *args):
+                raise OSError("no window for it")
+
+            def close(self):
+                pass
+        champion = collector.Champion("Teemo", "Teemo", "提莫", "Teemo.dancer", 5, "0" * 64)
+        for kind, why in ((Broken, "can't start new thread"), (HalfBroken, "no window for it")):
+            window = NoTk()
+            window.champions, window.dancer_file = [champion], ("nowhere", champion)
+            server = WorkStub([{"games": sorted(self.fake.arena_ids())[:20]}], self.clock.now)
+            made = self.collector(minutes=10, server=server)
+
+            def listen(facts, window=window):
+                window.told = facts
+                window.state = window.current()
+                window.guide_dancer()
+            made.listener = listen
+            with unittest.mock.patch.object(collector, "DesktopDancer", kind), \
+                    self.assertLogs(collector.log, "WARNING") as logged, contextlib.redirect_stdout(io.StringIO()):
+                made.run()
+                window.made = made
+                window.close()
+            lines = [line for line in logged.output if "no dancer" in line]
+            self.assertEqual((made.stats["uploaded"], len(lines)), (20, 1), lines)
+            self.assertIn(why, lines[0])
+            self.assertIn(why, window.text)
+            os.remove(os.path.join(self.data_dir, "collector-%s.db" % made.me[:8]))
+
+    def test_no_download_or_a_damaged_file_only_says_so(self):
+        # Why: the same, for what comes from outside: no network, a server without dancers, an edited config.json.
+        for given, why in (({"server": "http://127.0.0.1:9"}, "NoAnswer"), ({"server": "ftp://x"}, "none are kept"),
+                           ({"dancers_dir": os.path.join(self.tmp.name, "nowhere")}, "FileNotFoundError"),
+                           ({"dancers_dir": 5}, "TypeError")):
+            window = NoTk(data_dir=self.data_dir, **given)
+            with unittest.mock.patch.object(collector, "os", unittest.mock.Mock(wraps=os, name="nt")) as windows, \
+                    self.assertLogs(collector.log, "WARNING") as logged:
+                windows.name, windows.path = "nt", os.path
+                threads = set(threading.enumerate())
+                collector.Window.fetch_dancer(window)
+                for thread in set(threading.enumerate()) - threads:
+                    thread.join(20)
+            self.assertEqual((len(logged.output), window.dancer_file, window.champion()), (1, None, None), given)
+            self.assertIn(why, logged.output[0])
+            self.assertEqual(window.name(), "NONE YET")
+
+
+def tk_or_skip():
+    """Skip the test where no window can be opened (no desktop, or a Python without tkinter)."""
+    try:
+        import tkinter
+        tkinter.Tk().destroy()
+    except Exception as error:      # ImportError, or TclError: no display
+        raise unittest.SkipTest("no window can be opened here: %s" % error)
+
+
+class WindowShown(CollectorCase):
+    """The real window, where one can be opened (on Windows; skipped elsewhere). Its dancer stays off."""
+
+    def setUp(self):
+        super().setUp()
+        tk_or_skip()
+        gc.disable()                # (a window that is done with may only be cleaned up in the thread it was made in)
+        self.addCleanup(gc.enable)
+        self.addCleanup(gc.collect)
+        for name, value in (("load_config", lambda folder: {"dancer_on": False}),
+                            ("save_config", lambda **values: None)):            # (not this checkout's config.json)
+            self.addCleanup(setattr, collector, name, getattr(collector, name))
+            setattr(collector, name, value)
+
+    def window(self, **given):
+        made = collector.Window(argparse.Namespace(**dict(
+            {"lang": "en", "server": None, "dancers_dir": None, "demo": None, "data_dir": self.data_dir, "minutes": None,
+             "handed_over": False}, **given)))
+        self.addCleanup(made.close)
+        return made
+
+    def pump(self, made, until, seconds=10):
+        end = time.monotonic() + seconds
+        while not until():
+            self.assertLess(time.monotonic(), end, "the window did not get there")
+            made.root.update()
+            time.sleep(0.01)
+
+    def test_the_start_up_questions_have_the_same_answers_in_the_window(self):
+        # Why: the administrator question decides whether the Chinese client can be read at all, and fast mode is
+        # beta; the window must keep the console's answers and defaults (only a yes is yes, the update's default yes).
+        for lang in ("zh", "en"):
+            made, results = self.window(lang=lang), []
+            made.offered = "9.9.9"
+
+            def click(name):
+                x, y, wide, high, _ = made.hots[name]
+                at = {"x": int((x + wide / 2) * made.unit), "y": int((y + high / 2) * made.unit)}
+                made.canvas.event_generate("<ButtonPress-1>", **at)
+                made.canvas.event_generate("<ButtonRelease-1>", **at)
+
+            def ask(question):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    results.append(question())
+            for question, press, expected in (
+                    (lambda: collector.ask_fast_mode(made.asker("fast")), lambda: click("yes"), True),
+                    (lambda: collector.ask_admin(made.asker("admin")), lambda: click("no"), False),
+                    (lambda: collector.ask_admin(made.asker("admin")), lambda: made.answer(None), False),      # Enter
+                    (lambda: made.asker("update")("prompt"), lambda: made.answer(None), "y"),
+                    (lambda: made.asker("admin")("prompt", 0.6), lambda: None, None)):     # nobody answers in time
+                del results[:]
+                worker = threading.Thread(target=ask, args=(question,), daemon=True)
+                worker.start()
+                self.pump(made, lambda: "yes" in made.hots or results)
+                self.assertEqual((made.state, made.working), ("asking", False))
+                press()
+                self.pump(made, lambda: not worker.is_alive())
+                self.assertEqual(results, [expected])
+                self.pump(made, lambda: "yes" not in made.hots)
+            made.close()
+
+    def test_a_stuck_window_stops_nothing_and_then_shows_how_it_is(self):
+        # Why: Windows can keep a window from being drawn for as long as it likes (a stuck desktop, some screen capture
+        # programs); collecting must go on unseen, and the window must not show what was true before that.
+        window, made = self.window(), self.collector(minutes=10)
+        window.attach(made)
+
+        def run():
+            with contextlib.redirect_stdout(io.StringIO()):
+                made.run()
+            made.close()
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(60)                                                 # (and nothing is done for the window)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(window.rates.matches, 0)
+        window.tick()
+        window.root.update()
+        self.assertEqual((window.rates.matches, window.drawn["main"][0]), (made.stats["matches"], made.stats["matches"]))
+        self.assertGreater(made.stats["matches"], 0)
+
+    def test_the_details_hold_what_was_printed_and_what_was_missed_counts_as_read(self):
+        # Why: everything a helper may have to do is explained there, and only there.
+        window = self.window()
+        window.hear("19:01:12 before\n")
+        window.unread = True
+        self.assertEqual(window.status()[2], collector.NEWS["en"])
+        window.open_details()
+        window.hear("19:01:13 after 之后\n")
+        window.write_details()
+        self.assertTrue(window.log_text.get("1.0", "end").startswith("19:01:12 before\n19:01:13 after 之后\n"))
+        self.assertFalse(window.unread)
+        window.switch_language()                                        # (it is opened again, in the other language)
+        self.assertIn("19:01:13 after", window.log_text.get("1.0", "end"))
+        for number in range(2500):
+            window.hear("line %d\n" % number)
+            window.write_details()
+        text = window.log_text.get("1.0", "end")
+        self.assertTrue(text.rstrip().endswith("line 2499") and len(text) < 120000)
+
+    def test_closing_the_window_tells_arenasweats_once(self):
+        # Why: a collector that somebody closed must not look like one that crashed, or that other software stopped.
+        window, told = self.window(), []
+        window.made = argparse.Namespace(closing=told.append)
+        window.close()
+        window.close()
+        self.assertEqual((told, window.closed), ([2], True))
+
+    def test_a_whole_test_run_in_the_window(self):
+        # Why: this is the program as people use it, from its start to the file a test run leaves.
+        seen, tick = {}, collector.Window.tick
+
+        def ticked(window):
+            tick(window)
+            if window.code is not None and not seen:
+                seen.update(state=window.state, matches=window.rates.matches, told=window.told, code=window.code)
+                window.root.after(100, window.close)
+        with unittest.mock.patch.object(collector.Window, "tick", ticked):
+            code = collector.main(["--test-run", "--window", "--minutes", "0.05", "--league-dir", self.league_dir,
+                                   "--data-dir", self.data_dir])
+        self.assertEqual((code, seen["code"], seen["state"]), (0, 0, "test_done"))
+        self.assertEqual(seen["matches"], seen["told"]["matches"])
+        self.assertGreater(seen["matches"], 0)
+        self.assertTrue(os.path.isfile(seen["told"]["report"]))
+
+    def test_the_demo_shows_every_state_and_needs_no_client_and_no_server(self):
+        # Why: admin, the pictures and the release check use it; it must never read a League client or reach ArenaSweats.
+        for name in ("request_url", "lockfile_paths", "game_running"):
+            self.addCleanup(setattr, collector, name, getattr(collector, name))
+            setattr(collector, name, lambda *args, name=name, **kwargs: self.fail("the demo used %s" % name))
+        self.assertEqual(collector.main(["--demo", "--minutes", "0.02", "--data-dir", self.data_dir]), 0)
+        for lang in ("en", "zh"):
+            window = self.window(demo="all", lang=lang)
+            for state in collector.DEMO_STATES:
+                window.demo_show(state)
+                window.tick()
+                self.assertEqual(window.state, "asking" if state.startswith("ask_") else state)
+                _, _, line = window.status()
+                self.assertLessEqual(collector.text_mask(line).w if line else 0, 130, line)     # (it fits: design B's room)
+            window.close()
+        self.assertEqual(self.fake.requests, [])
 
 
 if __name__ == "__main__":
