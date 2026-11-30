@@ -1467,6 +1467,431 @@ class DeeperWindows(ServerCase):
         self.assertIn("deeper windows are on (policy --deeper)", stats)
 
 
+class RepeatTrial(ServerCase):
+    """The log of lists an install reads again, and the trial that hands an install a list's next window a few minutes
+    after it read the one before, in place of an ordinary window (policy --repeat-trial on)."""
+
+    DAY = 86400
+    ms, deep = DeeperWindows.ms, DeeperWindows.deep
+
+    def setUp(self):
+        super().setUp()
+        self.keys = {"alice": self.key, "bob": self.add_key("bob"), "carol": self.add_key("carol")}
+        self.ids = dict(self.db.execute("SELECT name, id FROM contributors"))
+        self.addCleanup(setattr, ingest, "TRIAL_STOCK", ingest.TRIAL_STOCK)
+        ingest.TRIAL_STOCK = 2                                            # (this many windows waiting will do here)
+        self.made = 0
+
+    def sql(self, statement, *values):
+        self.db.execute(statement, values)
+        self.db.commit()
+
+    def named(self, wait):
+        """A new player whose list has this wait."""
+        while True:
+            self.made += 1
+            puuid = "trial-player-%023d" % self.made
+            if ingest.TRIAL_WAITS[int(ingest.list_hash("OC1", puuid)[:8], 16) % 3] == wait:
+                return puuid
+
+    def ordinary(self, count=8, days_ago=20):
+        """Deeper windows waiting (from `days_ago` back) that nobody's client holds a copy of."""
+        key = ingest.deep_key(self.ms(days_ago), 4320, 40)
+        self.db.executemany("INSERT INTO players(platform, puuid, games, pace, checked_at, back, depth, due_at, deep, "
+                            "deep_to, deep_pace, deep_key) VALUES('OC1', ?, 40, 4320, 1, 2, 200, ?, 200, ?, 4320, ?)",
+                            [("ordinary-%027d" % (self.made + n), int(self.now) + self.DAY, self.ms(days_ago), key)
+                             for n in range(count)])
+        self.made += count
+        self.db.commit()
+
+    def read_first(self, puuid, who="alice", **changes):
+        """`who` reads the latest 200 matches of a player nobody has read; the next 200 are waiting after it."""
+        self.db.execute("INSERT INTO players(platform, puuid, games, due_at, job, leased_until) "
+                        "VALUES('OC1', ?, 40, 0, ?, ?)", (puuid, "first-" + puuid, int(self.now) + 900))
+        self.db.commit()
+        self.send_report(who, self.answer(puuid, "first-" + puuid, 0, 200, 10, **changes))
+
+    def answer(self, puuid, job, begin, count, oldest_days, ids=(), **changes):
+        """A report of a read of `count` places from `begin` on, fetched afresh, but for `changes`."""
+        report = {"puuid": puuid, "job": job, "ids": list(ids), "failed": False, "next": 0, "begin": begin,
+                  "newest": self.ms(1), "asked": count, "listed": count, "oldest": self.ms(oldest_days), "took": 15.0,
+                  "cached": False, "window": [begin, begin + count - 1]}
+        report.update(changes)
+        return report
+
+    def send_report(self, who, report):
+        return self.work([report], more=False, key=self.keys[who], block=1000, windows=1)
+
+    def ask(self, who="alice", **extra):
+        """The lists `who` is handed (from 0.3.11 on). Nothing it is handed stays out."""
+        ingest.fits.clear()
+        handed = self.work(key=self.keys[who], **dict({"block": 1000, "windows": 1, "lists": 6}, **extra))["players"]
+        self.db.execute("UPDATE players SET leased_until = 0")
+        self.db.commit()
+        return handed
+
+    def tried(self, handed):
+        return [item for item in handed if item["puuid"].startswith("trial-")]
+
+    def trial_rows(self):
+        return self.db.execute("SELECT wait, contributor_id, outcome FROM repeat_trial ORDER BY rowid").fetchall()
+
+    def fill(self, wait, outcome, count, who="bob", handed_ago=60):
+        """Put reads of the trial that were handed out before in the database."""
+        self.db.executemany("INSERT INTO repeat_trial(list, job, platform, contributor_id, wait, earlier, earlier_at, "
+                            "older_than, begin, handed_at, answered_at, outcome) VALUES(?, ?, 'OC1', ?, ?, 0, 0, 1, 200, "
+                            "?, ?, ?)", [("%s-%d" % (outcome, self.made + n), "job-%d" % (self.made + n), self.ids[who],
+                                          wait, int(self.now) - handed_ago, int(self.now) if outcome else None, outcome)
+                                         for n in range(count)])
+        self.made += count
+        self.db.commit()
+
+    def test_a_trial_read_takes_the_place_of_an_ordinary_window_and_is_never_one_more(self):
+        # Why: every window costs a volunteer's League client about 90 MB that is not freed, so a trial read handed out
+        # on top of the others, or twice in an answer, could crash the very clients that collect the most.
+        self.ordinary()
+        for wait in (6, 6, 10, 15):
+            self.read_first(self.named(wait))
+        shape = lambda handed: sorted((item["begin"], item["count"], item["since"]) for item in handed)
+        for minutes, wait in ((5, None), (6, 6), (9, 6), (10, 10), (13, 10), (14, None), (15, 15), (18, 15), (19, None)):
+            with self.subTest(minutes=minutes):
+                start, self.now = self.now, self.now + minutes * 60
+                self.admin("policy", "--repeat-trial", "off")
+                off = self.ask()
+                self.assertEqual((len(off), self.tried(off)), (6, []))    # off: no list alice's client has read
+                counted = self.db.execute("SELECT SUM(handed) FROM deep_days").fetchone()[0]
+                self.admin("policy", "--repeat-trial", "on")
+                on = self.ask()
+                self.assertEqual(shape(on), shape(off))                   # on: as many lists, with the same places,
+                self.assertEqual([row[:2] for row in self.trial_rows()],  # and one of them is the trial's
+                                 [(wait, self.ids["alice"])] if wait else [])
+                self.assertEqual(len(self.tried(on)), 1 if wait else 0)
+                self.assertEqual(self.db.execute("SELECT SUM(handed) FROM deep_days").fetchone()[0] - counted,
+                                 6 - len(self.tried(on)))                 # (and only the others are in deep_days)
+                self.sql("DELETE FROM repeat_trial")
+                self.now = start
+        # With no ordinary window to take the place of, there is no trial read, whatever else is handed out.
+        self.admin("policy", "--repeat-trial", "on")
+        self.now += 6 * 60
+        self.sql("DELETE FROM players WHERE puuid LIKE 'ordinary-%'")
+        self.sql("INSERT INTO players(platform, puuid, games, due_at) VALUES('OC1', 'never-read-0000000000000', 9, 0)")
+        self.assertEqual([item["puuid"] for item in self.ask()], ["never-read-0000000000000"])
+        self.assertEqual(self.trial_rows(), [])
+
+    def test_a_trial_read_goes_only_to_the_install_and_the_list_it_is_meant_for(self):
+        # Why: a trial read for another install, another server or a list in trouble would tell us nothing, or the wrong
+        # thing, about Tencent's copies, and break the limits every other window keeps to.
+        self.ordinary()
+        puuid = self.named(6)
+        self.read_first(puuid)
+        self.admin("policy", "--repeat-trial", "on")
+        self.now += 7 * 60
+        wants = lambda: bool(self.tried(self.ask()))
+        before = {table: self.db.execute("SELECT * FROM %s" % table).fetchall() for table in
+                  ("players", "copies", "copy_reads", "repeat_trial", "contributor_history", "deep_days", "settings")}
+
+        def back():
+            for table, rows in before.items():
+                self.db.execute("DELETE FROM %s" % table)
+                self.db.executemany("INSERT INTO %s VALUES(%s)" % (table, ", ".join("?" * len(rows[0]))), rows) if rows else 0
+            self.db.commit()
+
+        sql, now, alice, bob = self.sql, int(self.now), self.ids["alice"], self.ids["bob"]
+        late = lambda seconds: "UPDATE players SET %s = %d WHERE puuid = '%s'" % (seconds, now + 60, puuid)
+        for name, change in (
+                ("as it is", lambda: None),
+                ("its window is not due yet", lambda: sql(late("deep_due"))),
+                ("its window failed before", lambda: sql("UPDATE players SET deep_fails = 1 WHERE puuid = ?", puuid)),
+                ("reads of its top failed", lambda: sql("UPDATE players SET fails = 1 WHERE puuid = ?", puuid)),
+                ("deeper than windows go", lambda: setattr(ingest, "MAX_DEPTH", 199)),
+                ("another place is waiting than the one after", lambda: sql("UPDATE players SET deep = 400 WHERE puuid = ?", puuid)),
+                ("somebody's read moved the list on", lambda: sql("UPDATE players SET deep_to = 5 WHERE puuid = ?", puuid)),
+                ("it was read by another install", lambda: sql("UPDATE copy_reads SET contributor_id = ?", bob)),
+                ("it was read on another server", lambda: sql("UPDATE copy_reads SET platform = 'HN1'")),
+                ("the version before has taken a report since", lambda: sql("UPDATE copies SET at = at + 1 WHERE puuid = ?", puuid)),
+                ("League may have restarted since", lambda: sql(
+                    "INSERT INTO contributor_history VALUES(?, ?, 'waiting_for_client_fast', '', '')", alice, now - 60)),
+                ("it was tried before", lambda: sql(
+                    "INSERT INTO repeat_trial(list, job, platform, contributor_id, wait, earlier, earlier_at, older_than, "
+                    "begin, handed_at) VALUES(?, 'x', 'OC1', ?, 6, 0, 0, 0, 200, 0)", ingest.list_hash("OC1", puuid), bob)),
+                ("too few other windows are waiting", lambda: setattr(ingest, "TRIAL_STOCK", 8)),
+                ("windows have stopped on this server", lambda: sql(
+                    "INSERT INTO deep_days(day, platform, begin, copied) VALUES(?, 'OC1', 800, 30)", utc_date(self.now)))):
+            with self.subTest(name):
+                depth, stock = ingest.MAX_DEPTH, ingest.TRIAL_STOCK
+                change()
+                self.assertEqual(wants(), name == "as it is")
+                ingest.MAX_DEPTH, ingest.TRIAL_STOCK = depth, stock
+                back()
+        sql("UPDATE players SET leased_until = ? WHERE puuid = ?", now + 60, puuid)      # being read by somebody
+        ingest.fits.clear()
+        self.assertEqual(self.tried(self.work(key=self.key, block=1000, windows=1)["players"]), [])
+        back()
+        self.assertEqual(self.tried(self.ask(windows=0)), [])             # nor to a collector up to 0.3.10,
+        self.assertEqual(self.ask("bob", lists=1)[0]["begin"], 200)       # nor to one that did not read it
+        self.assertEqual(self.trial_rows(), [])
+        self.assertEqual(self.tried(self.ask())[0]["begin"], 200)         # (and now it goes to alice)
+
+    def test_only_a_clear_fresh_answer_to_a_trial_read_moves_its_list(self):
+        # Why: a copied, empty or unclear answer taken for a read would end the list, skip 200 matches for good or hold
+        # them back for days; and counted with the ordinary windows it could stop those for a whole server, or hide that
+        # they should stop.
+        self.ordinary()
+        self.admin("policy", "--repeat-trial", "on")
+        today = "SELECT * FROM deep_days ORDER BY begin"
+        state = ("SELECT read_to, checked_at, due_at, fails, back, depth, pace, reader, reader_at, deep, deep_to, deep_pace, "
+                 "deep_key, deep_due, deep_fails, leased_until, job FROM players WHERE puuid = ?")
+        for outcome, name, changes in (
+                ("copy", "the copy of the block before", {"cached": True, "window": [0, 199], "took": 0.1, "oldest": None}),
+                ("other", "other places fetched afresh", {"cached": True, "window": [0, 199], "oldest": None}),
+                ("other", "the right places at once, so from a copy", {"took": 0.1}),
+                ("other", "the right places faster than a client can list them", {"took": 1.0}),
+                ("other", "no places named", {"window": None}),
+                ("other", "other places named, though not said to be a copy", {"window": [0, 199]}),
+                ("other", "nothing older than the block before", {"oldest": None}),
+                ("other", "nothing listed", {"listed": 0, "oldest": 0}),
+                ("other", "nothing listed, at once, under other places", {"listed": 0, "oldest": 0, "took": 0.1,
+                                                                      "cached": True, "window": [0, 0]}),
+                ("other", "failed", {"failed": True}),
+                ("other", "a report for the list's top", {"begin": 0, "window": [0, 199]}),
+                ("other", "a report that does not say what was asked", {"asked": None}),
+                ("fresh", "the places asked for", {}),
+                ("fresh", "the places asked for, which end the list", {"listed": 80, "took": 7.0})):
+            with self.subTest(name):
+                self.sql("DELETE FROM repeat_trial")                      # (the stops are tried below)
+                self.sql("DELETE FROM wanted")
+                self.admin("policy", "--repeat-trial", "on")
+                puuid = self.named(6)
+                self.read_first(puuid)
+                self.now += 7 * 60
+                (item,) = self.tried(self.ask())
+                self.assertEqual(item["puuid"], puuid)
+                self.sql("UPDATE players SET job = ? WHERE puuid = ?", item["job"], puuid)
+                before, counted = self.db.execute(state, (puuid,)).fetchone(), self.db.execute(today).fetchall()
+                report = dict(self.answer(puuid, item["job"], 200, 200, 25, ids=[901, 902]), **changes)
+                if report["oldest"] is None:                              # (no further back than the block before)
+                    report["oldest"] = self.deep(puuid)[1]
+                for _ in range(2):                                        # (our answer was lost: it is sent again)
+                    self.send_report("alice", report)
+                self.assertEqual(self.trial_rows(), [(6, self.ids["alice"], outcome)])
+                self.assertEqual(self.db.execute(today).fetchall(), counted)    # never among the ordinary windows
+                self.assertEqual(self.count("wanted"), 2)                 # what it showed is wanted all the same
+                if outcome == "fresh":
+                    self.assertEqual(self.deep(puuid)[:2], (0 if "listed" in changes else 400, self.ms(25)))
+                else:
+                    self.assertEqual(self.db.execute(state, (puuid,)).fetchone(), before[:-1] + (None,))    # as it was,
+                    bobs = self.ask("bob", lists=20)                      # and another install has it at once
+                    self.assertEqual([i["begin"] for i in bobs if i["puuid"] == puuid], [200])
+                self.assertFalse([i for i in self.ask(lists=20) if i["puuid"] == puuid])    # (not alice again)
+                self.sql("DELETE FROM players WHERE puuid = ?", puuid)
+
+    def test_the_trial_stops_by_itself_and_never_hands_out_more_than_its_limits(self):
+        # Why: these limits are all that keeps an unattended trial small if Tencent's clients behave otherwise than
+        # expected; one that does not hold costs volunteers' clients reads for nothing until someone notices.
+        self.ordinary()
+        self.admin("policy", "--repeat-trial", "on")
+        late = ingest.LEASE_SECONDS + 1                                   # these never got an answer
+
+        def open_waits():
+            return [wait for wait, count in ingest.trial_counts(self.db, int(self.now)).items() if ingest.wait_open(count)]
+        for name, reads, waits in (
+                ("29 of the 30 answers", [("fresh", 29, 60)], [6, 10, 15]),
+                ("30 answers", [("fresh", 28, 60), ("copy", 2, 60)], [10, 15]),
+                ("30 answered or still out", [("fresh", 20, 60), (None, 10, 60)], [10, 15]),
+                ("reads with no answer are replaced", [("fresh", 29, 60), (None, 5, late)], [6, 10, 15]),
+                ("but never beyond 40 handed out", [("fresh", 29, 60), (None, 11, late)], [10, 15]),
+                ("2 answers from the copy", [("copy", 2, 60)], [6, 10, 15]),
+                ("3 answers from the copy", [("copy", 3, 60)], [10, 15])):
+            with self.subTest(name):
+                self.sql("DELETE FROM repeat_trial")
+                for outcome, count, ago in reads:
+                    self.fill(6, outcome, count, handed_ago=ago)
+                self.assertEqual(open_waits(), waits)
+                puuid = self.named(6)
+                self.read_first(puuid)
+                self.now += 7 * 60
+                # (those still out when alice asks, 7 minutes later, still are)
+                self.assertEqual(len(self.tried(self.ask())), int(6 in waits))
+                self.sql("UPDATE players SET deep = 0 WHERE puuid = ?", puuid)
+        # No install gets more than 30, over all waits, with the ones that got no answer.
+        for handed, gets in ((29, 1), (30, 0)):
+            self.sql("DELETE FROM repeat_trial")
+            self.fill(10, None, handed - 10, "alice", late)
+            self.fill(15, "fresh", 10, "alice")
+            puuid = self.named(6)
+            self.read_first(puuid)
+            self.now += 7 * 60
+            self.assertEqual(len(self.tried(self.ask())), gets)
+            self.sql("UPDATE players SET deep = 0 WHERE puuid = ?", puuid)
+        # More than a quarter of at least 12 answers unclear: the whole trial stops, and stays so.
+        self.sql("DELETE FROM repeat_trial")
+        self.fill(10, "fresh", 8)
+        self.fill(15, "other", 2)
+        for others, setting in ((3, "1"), (4, "stopped")):                # 3 of 11 (too few to tell), then 4 of 12
+            puuid = self.named(6)
+            self.read_first(puuid)
+            self.now += 7 * 60
+            (item,) = self.tried(self.ask())
+            self.sql("UPDATE players SET job = ? WHERE puuid = ?", item["job"], puuid)
+            self.send_report("alice", self.answer(puuid, item["job"], 200, 200, 25, failed=True))
+            self.assertEqual(sum(outcome == "other" for *_, outcome in self.trial_rows()), others)
+            self.assertEqual(ingest.trial_setting(self.db), setting)
+        self.assertIn("repeat reads STOPPED by itself", self.admin("policy"))
+        self.assertIn("repeat reads STOPPED by itself", self.admin("policy", "--repeat-trial", "on"))    # (they still are)
+        self.fill(10, "fresh", 8)                                         # answers that came late change nothing
+        self.assertEqual(ingest.trial_setting(self.db), "stopped")
+        self.read_first(self.named(6))
+        self.now += 7 * 60
+        self.assertEqual(self.tried(self.ask()), [])
+        self.assertIn("repeat reads on", self.admin("policy", "--repeat-trial", "on"))    # (4 of 20: admin may go on)
+        self.assertEqual(len(self.tried(self.ask())), 1)
+
+    def test_off_means_off_from_the_next_request_and_with_the_deeper_windows(self):
+        # Why: switching it off is how admin ends the trial the moment anything looks wrong on volunteers' PCs; it must
+        # work at once, not come back by itself, and never lose or misread a read that is still out.
+        self.ordinary()
+        first, second = self.named(6), self.named(6)
+        self.read_first(first)
+        self.read_first(second)
+        self.now += 7 * 60
+        self.assertEqual(self.tried(self.ask()), [])                      # off until it is switched on
+        self.admin("policy", "--repeat-trial", "on")
+        (item,) = self.tried(self.ask())
+        self.sql("UPDATE players SET job = ? WHERE puuid = ?", item["job"], item["puuid"])
+        self.assertIn("repeat reads off", self.admin("policy", "--repeat-trial", "off"))
+        self.assertEqual(self.tried(self.ask()), [])                      # off: from the next request
+        counted = self.db.execute("SELECT * FROM deep_days").fetchall()
+        self.send_report("alice", self.answer(item["puuid"], item["job"], 200, 200, 10, cached=True, took=0.1,
+                                              window=[0, 199]))
+        self.assertEqual(self.trial_rows()[0][2], "copy")                 # (one still out is taken for what it is,
+        self.assertEqual(self.db.execute("SELECT * FROM deep_days").fetchall(), counted)    # not an ordinary window)
+        self.admin("policy", "--repeat-trial", "on")
+        self.assertIn("repeat reads off", self.admin("policy", "--deeper", "off"))
+        self.assertIn("needs deeper windows", self.admin("policy", "--repeat-trial", "on"))
+        self.assertIn("needs deeper windows", self.admin("policy", "--deeper", "off", "--repeat-trial", "on"))
+        self.assertIn("repeat reads off", self.admin("policy", "--deeper", "on"))      # it does not come back by itself,
+        self.assertEqual(self.tried(self.ask()), [])
+        self.assertEqual(len(self.trial_rows()), 1)                       # and what it found is kept
+        self.assertIn("6 minutes: 1 handed out: 0 fresh, 1 from the copy", self.admin("repeats"))
+
+    def test_the_limits_hold_for_several_workers_at_once(self):
+        # Why: gunicorn runs four separate workers on one database; limits counted in a worker's own memory, or outside
+        # its write lock, would let each of them hand out the whole trial.
+        installs = ["worker-%d" % n for n in range(6)]
+        for name in installs:
+            self.keys[name] = self.add_key(name)
+        self.ids = dict(self.db.execute("SELECT name, id FROM contributors"))
+        self.ordinary(500, days_ago=5)                                    # (these go before the others' lists)
+        for name in installs:
+            for wait in ingest.TRIAL_WAITS:
+                for _ in range(12):
+                    self.read_first(self.named(wait), name)
+        self.sql("UPDATE copy_reads SET at = at - 600")                   # (the lists of every wait are due at once)
+        self.admin("policy", "--repeat-trial", "on")
+        script = ("import json, sys; sys.path.insert(0, %r); import ingest\n"
+                  "ingest.clock = lambda: %d\n"
+                  "ingest.TRIAL_STOCK, ingest.TRIAL_SPREAD, ingest.REQUESTS_PER_MINUTE = 2, 3600, 10 ** 6\n"
+                  "handed = []\n"
+                  "for _ in range(8):\n"
+                  "    for key in %r:\n"
+                  "        answer = ingest.app.test_client().post('/v1/work', json={'platform': 'OC1', 'reports': [], "
+                  "'block': 200, 'windows': 1, 'lists': 2}, headers={'Authorization': 'Bearer ' + key}).get_json()\n"
+                  "        handed.append([item['job'] for item in answer['players']])\n"
+                  "print(json.dumps(handed))\n") % (os.path.join(ROOT, "server"), int(self.now) + 400,
+                                                    [self.keys[name] for name in installs])
+        workers = [subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True) for _ in range(4)]
+        answers = [answer for worker in workers for answer in json.loads(worker.communicate(timeout=120)[0])]
+        self.assertEqual([worker.returncode for worker in workers], [0] * 4)
+        kept = [job for job, in self.db.execute("SELECT job FROM repeat_trial")]
+        each_answer = [[job for job in answer if job in kept] for answer in answers]
+        self.assertEqual({len(jobs) for jobs in each_answer}, {0, 1})     # at most one in any answer, and what
+        self.assertEqual(sorted(job for jobs in each_answer for job in jobs), sorted(kept))     # went out is kept
+        self.assertEqual({len(answer) for answer in answers}, {2})        # (never one more than there was room for)
+        rows = self.trial_rows()
+        waits = collections.Counter(wait for wait, *_ in rows)
+        each = collections.Counter(install for _, install, _ in rows)
+        self.assertEqual(waits, {wait: 30 for wait in ingest.TRIAL_WAITS})    # 30 for each wait, none over,
+        self.assertLessEqual(max(each.values()), 30)                      # and no more than 30 for an install
+
+    def test_the_version_before_still_runs_on_this_database(self):
+        # Why: if this version has to be taken back, the one before must go on taking reports on the live database: it
+        # writes `copies` rows without naming the columns, so one more column there would fail every report.
+        self.assertEqual([row[1] for row in self.db.execute("PRAGMA table_info(copies)")],
+                         ["platform", "puuid", "contributor_id", "at"])
+        self.sql("INSERT OR REPLACE INTO copies VALUES(?, ?, ?, ?)", "OC1", "x" * 36, 1, int(self.now))
+        self.db.executescript("DROP TABLE copy_reads; DROP TABLE repeats; DROP TABLE repeat_trial;")    # its own database,
+        before = self.db.execute("SELECT * FROM copies").fetchall()
+        ingest.prepared.clear()
+        ingest.connect().close()                                          # opened by this version:
+        self.assertEqual(self.db.execute("SELECT * FROM copies").fetchall(), before)
+        puuid = self.named(6)                                             # a copy it left says nothing of the read it
+        self.sql("INSERT INTO copies VALUES('OC1', ?, ?, ?)", puuid, self.ids["alice"], int(self.now) - 420)
+        self.ordinary()
+        self.sql("INSERT INTO players(platform, puuid, due_at, deep, deep_to, back, checked_at) "
+                 "VALUES('OC1', ?, ?, 200, 7, 2, 5)", puuid, int(self.now) + self.DAY)
+        self.admin("policy", "--repeat-trial", "on")                      # came from, so the trial leaves it alone
+        self.assertEqual(self.tried(self.ask()), [])
+        self.send_report("alice", self.answer(puuid, None, 0, 200, 3))
+        self.assertEqual(self.db.execute("SELECT gap, earlier, earlier_saved, outcome FROM repeats").fetchall(),
+                         [(420, None, None, "fresh")])
+
+    def test_repeats_are_kept_without_players_and_a_report_sent_twice_is_one_read(self):
+        # Why: how long Tencent's clients keep a copy is decided from these rows; a resent report, a copy's age or a
+        # restart mistaken for a fresh read would make the wait too short, and whose list it was is nobody's business.
+        puuid, alice = self.named(6), self.ids["alice"]
+        self.read_first(puuid)
+        self.send_report("alice", self.answer(puuid, "first-" + puuid, 0, 200, 10))      # the same report again
+        self.send_report("bob", self.answer(puuid, "b", 0, 200, 10))      # another install's client
+        self.assertEqual(self.count("repeats"), 0)
+        self.now += 200
+        self.send_report("alice", self.answer(puuid, "c", 200, 200, 10, cached=True, window=[0, 199], took=0.12, ids=[5, 6]))
+        self.now += 500
+        self.send_report("alice", self.answer(puuid, "d", 0, 40, 2, failed=True))
+        self.send_report("alice", self.answer(puuid, "d", 0, 40, 2, failed=True))
+        self.now += 100
+        self.sql("INSERT INTO contributor_history VALUES(?, ?, 'client_failing', '', '')", alice, int(self.now) - 9)
+        self.send_report("alice", self.answer(puuid, "e", 0, 40, 2))
+        self.assertEqual(self.db.execute("SELECT gap, earlier, earlier_saved, begin, first, last, cached, took_ms, listed, "
+                                         "failed, new, restarted, outcome FROM repeats WHERE contributor_id = ?",
+                                         (alice,)).fetchall(), [
+            (200, 0, 0, 200, 0, 199, 1, 120, 200, 0, 2, 0, "copy"),
+            (500, 200, 1, 0, 0, 39, 0, 15000, 40, 1, 0, 0, "other"),      # (the one before was the copy: older than 500 s)
+            (600, 200, 1, 0, 0, 39, 0, 15000, 40, 0, 0, 1, "fresh")])
+        self.assertNotIn(puuid, json.dumps(self.db.execute("SELECT * FROM repeats").fetchall()))
+        shown = self.admin("repeats")
+        self.assertIn("Other repeats in the last 14 days: 1, and 2 not shown", shown)
+        self.assertIn("gaps of 0-5 minutes: 1", shown)
+        self.assertRegex(shown, r"from the copy +1: gaps 3\.3-3\.3 \(middle 3\.3\) min, answers 0\.1-0\.1")
+        self.assertNotIn(puuid, shown)
+        self.now += 14 * self.DAY + 1                                     # kept for 14 days
+        puuid = self.named(6)
+        self.read_first(puuid, "bob")
+        self.send_report("bob", self.answer(puuid, "f", 0, 40, 2))
+        self.assertEqual(self.db.execute("SELECT contributor_id, gap FROM repeats").fetchall(), [(self.ids["bob"], 0)])
+
+    def test_looking_at_the_repeats_changes_nothing(self):
+        # Why: admin runs this on the live database while it is in use, also before the service restarts on this
+        # version: it must not add tables to it or hold a lock uploads wait for.
+        self.db.executescript("DROP TABLE copy_reads; DROP TABLE repeats; DROP TABLE repeat_trial;")
+        before = self.db.execute("SELECT name FROM sqlite_master ORDER BY name").fetchall()
+        ingest.prepared.clear()
+        self.assertIn("not been restarted on this version", self.admin("repeats"))
+        self.assertEqual(self.db.execute("SELECT name FROM sqlite_master ORDER BY name").fetchall(), before)
+        with contextlib.closing(ingest.connect_to_look()) as look:
+            with self.assertRaisesRegex(Exception, "readonly"):
+                look.execute("DELETE FROM settings")
+
+    def test_choosing_a_trial_read_never_looks_through_every_player(self):
+        # Why: this runs inside the database's only write lock, with 650,000 players: a search through all of them would
+        # stall every upload and every request for work.
+        for sql, uses in ((ingest.TRIAL_NEXT, ("copy_reads_by_time", "autoindex_copies", "autoindex_players")),
+                          (ingest.TRIAL_WAITING, ("players_deep", "autoindex_copies"))):
+            plan = " | ".join(row[3] for row in self.db.execute("EXPLAIN QUERY PLAN " + sql, (0,) * sql.count("?")))
+            self.assertEqual([name for name in uses if name not in plan], [], plan)
+            self.assertNotRegex(plan, r"SCAN (?!\(subquery|CONSTANT)")
+            self.assertNotIn("B-TREE", plan)
+
+
 sys.path.insert(0, os.path.join(ROOT, "server", "tools"))
 import simulate  # noqa: E402
 
