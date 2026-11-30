@@ -2301,6 +2301,14 @@ def cmd_policy(db, args):
             changed = db.execute("UPDATE players SET read_to = 0, back = 0, deep = 0, due_at = MIN(due_at, ?) "
                                  "WHERE checked_at > 0", (int(clock()),)).rowcount
             print("The season now starts earlier: %d match lists will be read again back to the new date." % changed)
+        if season is not None and season > before:
+            # A window that begins at or before the new date can show nothing of the season: its list has been read
+            # back to the date (as in take_window). The ones handed out now end the same way when they are reported.
+            now = int(clock())
+            ended = db.execute("UPDATE players SET back = 1, deep = 0, deep_key = 0, deep_due = ?, deep_fails = 0 "
+                               "WHERE deep > 0 AND deep_to > 0 AND deep_to <= ? AND leased_until < ?",
+                               (now, season, now)).rowcount
+            print("The season now starts later: %d match lists have already been read back to the new date." % ended)
     print("Policy: %s, new installs %s; up to %d matches of a list in one request; deeper windows %s" % (
         get_policy(db), "can sign up" if signups_open(db) else "cannot sign up", block_limit(db),
         "off" if deeper_off(db) else "on"))

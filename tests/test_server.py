@@ -694,6 +694,26 @@ class Work(ServerCase):
         self.assertEqual(self.player(self.PLAYER)[3], due)
         self.assertEqual(self.work()["players"] and self.item(self.work(), self.PLAYER), None)
 
+    def test_moving_the_season_later_ends_the_windows_before_it(self):
+        """A silent bug here would waste helpers' League memory on matches the rankings cannot use, or end lists that
+        still hold some they can."""
+        new = ingest.date_ms(utc_date(self.now - 5 * 86400))
+        lists = {"before": (new - 1, 0), "at the date": (new, 0), "after": (new + 1, 0), "not known": (0, 0),
+                 "handed out now": (new - 1, int(self.now) + 600)}
+        with self.db:
+            for puuid, (deep_to, leased) in lists.items():
+                self.db.execute("INSERT INTO players(platform, puuid, games, checked_at, due_at, back, deep, deep_to, "
+                                "deep_pace, deep_key, deep_due, deep_fails, leased_until) "
+                                "VALUES('HN1', ?, 9, 1, 0, 2, 200, ?, 4320, 7, 0, 1, ?)", (puuid, deep_to, leased))
+        self.assertIn("2 match lists have already been read back",
+                      self.admin("policy", "--season-start", utc_date(self.now - 5 * 86400)))
+        after = dict((row[0], row[1:]) for row in self.db.execute(
+            "SELECT puuid, back, deep, deep_key, deep_fails FROM players WHERE platform = 'HN1'"))
+        for puuid in lists:
+            ended = puuid in ("before", "at the date")
+            self.assertEqual(after[puuid], (1, 0, 0, 0) if ended else (2, 200, 7, 1), puuid)
+        self.assertNotIn("already been read back", self.admin("policy", "--delay", "2"))     # only when the date moves
+
     def test_moving_the_season_earlier_reads_the_lists_again(self):
         self.post(self.games)
         self.work([self.report(self.handed(self.PLAYER), [], read_to=int(self.now * 1000))], more=False)
