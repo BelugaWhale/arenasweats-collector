@@ -3050,6 +3050,8 @@ def program_dir():
 
 
 MAX_UPDATE_BYTES = 60 * 1024 * 1024
+CHECK_SECONDS = 10     # how long the update check waits for the network each time, and the update offer for a check
+                       # that was started before the administrator question (check_early)
 UPDATE_SECONDS = 60    # a new program that has not arrived in full this long after its download began is dropped
 
 
@@ -3069,13 +3071,34 @@ def latest_release(base_url):
     The download must come from the same server this collector talks to."""
     base = base_url.rstrip("/")
     status, body, _ = request_url(base + "/latest", headers={"User-Agent": "arenasweats-collector/" + VERSION},
-                                  timeout=10)
+                                  timeout=CHECK_SECONDS)
     data = as_dict(parse_json(body)) if status == 200 else {}
     path, digest = data.get("path"), data.get("sha256")
     if (version_tuple(data.get("version")) and isinstance(path, str) and re.fullmatch(r"/download/[A-Za-z0-9_.-]{1,80}", path)
             and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)):
         return {"version": data["version"], "sha256": digest, "url": base + path}
     return None
+
+
+class EarlyNotes(logging.Handler):
+    """Keeps what is logged in early_notes, for the log file, instead of showing it."""
+
+    def emit(self, record):
+        early_notes.append(record.getMessage())
+
+
+early_log = EarlyNotes()    # in use from check_early until the log file is open (main takes it out before it writes
+                            # early_notes to the file: that would add every line to them again, without end)
+
+
+def check_early(base_url):
+    """Start the update check just before the administrator question, so that ArenaSweats also hears of copies that are
+    closed at that question. It runs in a thread of its own: nothing waits for it, and nothing of it is shown. Its
+    answer is for offer_update."""
+    log.addHandler(early_log)
+    check = Flights()
+    check.start("latest", lambda: latest_release(base_url))
+    return check
 
 
 def download(url):
@@ -3217,11 +3240,22 @@ def _console_timed_input(seconds):
             time.sleep(0.05)
 
 
-def offer_update(base_url, ask=timed_input, spawn=subprocess.Popen):
+def offer_update(base_url, check=None, ask=timed_input, spawn=subprocess.Popen):
     """When ArenaSweats has a newer collector, ask whether to update; on yes, or no answer within ANSWER_SECONDS,
-    install and start it. Returns True when the new version was started (this one should then stop)."""
+    install and start it. Returns True when the new version was started (this one should then stop). `check`: the
+    update check that is already on its way (check_early); without one, it checks now."""
     try:
-        release = latest_release(base_url)
+        if check is None:
+            release = latest_release(base_url)
+        else:
+            landed, ends = None, time.monotonic() + CHECK_SECONDS
+            while landed is None and time.monotonic() < ends:
+                landed = check.land(0.5)        # (in short steps: between them, Windows lets Ctrl+C through)
+            if landed is None:
+                raise TimeoutError("not answered in time")
+            if isinstance(landed[1], Exception):
+                raise landed[1]
+            release = landed[1]
     except (OSError, ValueError, http.client.HTTPException) as error:
         early_notes.append("update check got no answer: %s" % error)
         return False                        # no answer: carry on with this version
@@ -3496,12 +3530,17 @@ def main(argv=None):
     # Administrator rights, asked before the questions below, so that after a yes those are asked once, in the
     # copy that runs as administrator. A yes is kept in config.json; then later starts go to administrator at once.
     opts.admin_start = None         # for the reason codes: no (answered no, or nothing), declined (Windows did not)
+    packaged = getattr(sys, "frozen", False) and os.name == "nt"        # the packaged Windows program: it alone updates
+    updates = packaged and not opts.no_update and not opts.export and bool(sys.stdin and sys.stdin.isatty())
+    update_url, check = opts.server or config.get("server") or DEFAULT_SERVER, None
     if not opts.export and not opts.elevated and is_elevated() is False:
         wanted = config.get("admin") is True
         if wanted:
             print(both("Starting as administrator, as you chose: Windows hides League from it otherwise.",
                        "按你的选择以管理员身份启动：否则 Windows 不让采集器看到英雄联盟客户端。", 0))
         elif not opts.no_admin and answerable():
+            if updates:
+                check = check_early(update_url)
             wanted = ask_admin()
             if wanted:
                 save_config(admin=True)
@@ -3518,11 +3557,10 @@ def main(argv=None):
             print(both("Windows did not start it as administrator, so it runs without administrator rights this time "
                        "and asks again at the next start.",
                        "Windows 没有以管理员身份启动采集器，所以这次以普通权限运行，下次启动时会再问。", 0))
-    if getattr(sys, "frozen", False) and os.name == "nt":       # the packaged Windows program
+    if packaged:
         remove_old_program()
-        if not opts.no_update and not opts.export and sys.stdin and sys.stdin.isatty():
-            if offer_update(opts.server or config.get("server") or DEFAULT_SERVER):
-                return 0
+    if updates and offer_update(update_url, check):
+        return 0
     data_dir = os.path.abspath(opts.data_dir or os.path.join(program_dir(), "data"))
     try:
         os.makedirs(data_dir, exist_ok=True)
@@ -3539,6 +3577,7 @@ def main(argv=None):
         return cannot_write(data_dir, error)
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     log.addHandler(handler)
+    log.removeHandler(early_log)
     log.setLevel(logging.INFO)
     log.info("=== collector %s starting on %s, python %s ===", VERSION, sys.platform, sys.version.split()[0])
     for text in early_notes:

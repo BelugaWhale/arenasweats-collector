@@ -73,8 +73,9 @@ shortcut's target. While fast mode is on, it says so every time it starts.
 
 Before those questions it asks whether to run as administrator, which League on Chinese
 servers needs (it runs as administrator, and Windows then hides it from other programs),
-counting down 30 seconds; no answer means no, and it asks again at the next start. A
-yes is remembered in `config.json`, and from then on it starts as administrator by itself
+counting down 30 seconds; no answer means no, and it asks again at the next start. Just
+before it asks, it starts looking up the newest version at ArenaSweats, for the update
+question. A yes is remembered in `config.json`, and from then on it starts as administrator by itself
 (Windows asks your permission each time); to undo that, start it once with `--no-admin`, or
 delete the `"admin"` line from `config.json`. As administrator it makes exactly the same
 read-only requests, and nothing else.

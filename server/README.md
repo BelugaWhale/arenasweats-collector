@@ -464,6 +464,10 @@ Trust covers what a match says, not its size or shape:
   straight from the web server (GitHub downloads are unreliable in China). `deploy/fetch_download.sh`
   keeps it equal to the newest GitHub release, checking the release's SHA-256, from the normal
   user's cron every 30 minutes.
+- The packaged program asks `GET /latest` (no key) at every start, for its update question. A collector
+  after 0.3.11 that shows the administrator question asks just before that question, earlier ones only
+  once it was answered. So a `/latest` that nothing follows is a copy somebody closed at one of the
+  questions at start. After a yes, the copy started as administrator asks again: two requests.
 - Nothing makes an update required: there is no oldest version that still works. So when an update's
   download is not complete after 60 seconds, a collector after 0.3.11 drops it, carries on with the
   version it has and tries again at its next start (10 MB in 60 seconds is 170 KB/s: slower lines never

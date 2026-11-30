@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import unittest.mock
@@ -1181,6 +1182,83 @@ class AdminRights(CollectorCase):
             self.assertEqual(collector.become_admin(["--fast"], sleep=waits.append), "started")
         self.assertEqual((waits, self.starts), ([5], [["--fast", "--elevated"]]))
         self.assertIn("A match is on", output.getvalue())
+
+    def start_packaged(self, latest_release):
+        """start() as the packaged Windows program does it, with this update check. Returns (exit code, what the window
+        showed, seconds until the question, seconds in all, the newer version offered or None)."""
+        class WindowsOs:                    # this computer's os, but named as Windows' until the update offer
+            name = "nt"
+
+            def __getattr__(self, name):
+                return getattr(os, name)
+
+        class Console(io.StringIO):
+            def isatty(self):
+                return True
+        offer, offered, asked_at, began = collector.offer_update, [], [], time.monotonic()
+
+        def offer_update(url, check):
+            collector.os = os               # from here on, what really runs here
+            return offer(url, check, ask=lambda prompt: offered.append(prompt) or "n", spawn=self.fail)
+
+        def ask_admin():
+            asked_at.append(time.monotonic() - began)
+            time.sleep(0.3)                 # the time it takes to read it: the check fails or answers meanwhile
+            return self.answer == "y"
+        with contextlib.ExitStack() as stack:
+            for target, name, value in ((sys, "frozen", True), (sys, "stdin", Console("\n")),
+                                        (collector, "os", WindowsOs()), (collector, "offer_update", offer_update),
+                                        (collector, "ask_admin", ask_admin), (collector, "latest_release", latest_release),
+                                        (collector, "remove_old_program", lambda: None)):
+                stack.enter_context(unittest.mock.patch.object(target, name, value, create=True))
+            errors = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            code, text = self.start()
+        return code, text + errors.getvalue(), asked_at, time.monotonic() - began, offered
+
+    def test_the_early_update_check_never_holds_up_the_question_the_start_or_the_end(self):
+        # Why: a check that hangs or fails while the question is on the screen must never keep anybody from answering,
+        # starting or leaving: everyone who starts the program gets it, and nobody who gives up tells us why.
+        self.addCleanup(collector.early_notes.clear)
+        self.addCleanup(collector.log.removeHandler, collector.early_log)
+        over, checks = threading.Event(), []
+        self.addCleanup(over.set)
+
+        def hangs(url):
+            checks.append(url)
+            over.wait(60)
+
+        def fails(url):
+            checks.append(url)
+            collector.log.warning("something to note")
+            raise OSError("no network")
+
+        def newer(url):
+            checks.append(url)
+            return {"version": "99.0.0", "sha256": "0" * 64, "url": url + "/download/x.exe"}
+
+        self.answer, self.outcomes = "y", ["started"]                   # yes: this copy ends at once
+        code, text, asked_at, took, offered = self.start_packaged(hangs)
+        self.assertEqual((code, len(checks), offered), (0, 1, []))
+        self.assertLess(asked_at[0], 2)
+        self.assertLess(took, 5)
+        self.saved.clear()
+        self.answer = "n"
+        with unittest.mock.patch.object(collector, "CHECK_SECONDS", 0.5):       # no: it starts without the answer
+            code, text, asked_at, took, offered = self.start_packaged(hangs)
+        self.assertEqual((code, len(checks), offered), (0, 2, []))
+        self.assertLess(asked_at[0], 2)
+        self.assertLess(took, 20)
+        self.assertIn("ArenaSweats collector", text)
+        code, text, _, _, offered = self.start_packaged(fails)
+        self.assertEqual((code, len(checks), offered), (0, 3, []))
+        self.assertTrue(text.startswith("ArenaSweats collector"), text)         # nothing of it was shown
+        with open(os.path.join(self.data_dir, "collector.log"), encoding="utf-8") as handle:
+            logged = handle.read()
+        self.assertIn("something to note", logged)                              # it is in the log file instead
+        self.assertIn("update check got no answer: no network", logged)
+        code, text, _, _, offered = self.start_packaged(newer)
+        self.assertEqual((code, len(checks), len(offered)), (0, 4, 1))          # one check, and its answer is used
+        self.assertIn("A new version of the collector is available: 99.0.0", text)
 
     def test_hidden_league_after_a_no_only_says_what_to_do(self):
         # Why: during a run nothing may pop up or wait for typing; the helper is told how to collect instead.

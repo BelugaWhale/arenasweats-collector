@@ -3795,9 +3795,9 @@ class Updates(WithServer):
                 return getattr(os, name)
         started, offer = [], collector.offer_update
 
-        def offer_update(url):
+        def offer_update(url, check):
             collector.os = os               # from here on, what really runs here
-            return offer(url, spawn=started.append)
+            return offer(url, check, spawn=started.append)
         argv = [self.program, "--server", self.url, "--key", self.key, "--league-dir", self.league_dir,
                 "--data-dir", self.data_dir, "--minutes", "0.04"] + list(flags)
         with contextlib.ExitStack() as stack:
