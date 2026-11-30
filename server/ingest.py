@@ -2062,9 +2062,10 @@ def held_text(estimate):
         return "not known (too few matches, or not one of China's servers)"
     best, low, high = ("over %.0f%%" % (100 * OVER) if share > OVER else "%.1f%%" % (100 * share) if share < 0.1 else
                        "%.0f%%" % (100 * share) for share in (estimate["best"], estimate["low"], estimate["high"]))
-    return "%s (%s to %s), an estimate with %s%s%s" % (
-        best, low, high, SHARES_VERSION, "" if estimate["measured"] else ": a rough one, Arena's share of games is only "
-        "assumed here", "; a new patch's share is provisional" if estimate["provisional"] else "")
+    return "%s%s, an estimate with %s%s%s" % (
+        best, " (%s to %s)" % (low, high) if estimate["low"] <= OVER else "", SHARES_VERSION,
+        "" if estimate["measured"] else ": a rough one, Arena's share of games is only assumed here",
+        "; a new patch's share is provisional" if estimate["provisional"] else "")
 
 
 def deeper_progress(db, platform, now):

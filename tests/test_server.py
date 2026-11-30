@@ -2345,7 +2345,7 @@ class SeasonHeld(ServerCase):
             mine = self.client.get("/v1/me", headers={"Authorization": "Bearer " + self.key}).get_json()
             self.assertEqual(tuple(mine["server_held_share_" + name] for name in ("estimate", "over", "rough")), wanted)
         self.assertEqual([ingest.held_text(self.held(platform, "2026-11-01")) for platform in ("HN1", "TJ100")],
-                         ["over 90% (over 90% to over 90%), an estimate with shares-2026-11-30",
+                         ["over 90%, an estimate with shares-2026-11-30",
                           "28% (22% to 37%), an estimate with shares-2026-11-30: a rough one, Arena's share of games is "
                           "only assumed here"])
 
