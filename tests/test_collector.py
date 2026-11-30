@@ -1983,6 +1983,19 @@ class WindowFacts(CollectorCase):
         self.assertEqual(collector.situation(connected[0][0]), "collecting")
         self.assertEqual(self.changes(said)[-1], "paused")
         self.assertEqual({self.dancing(window, *one) for one in connected}, {False})
+        self.fake.phase, start = "None", self.clock.now()               # idle, then it closes, and is back in a game
+        self.clock.at(start + 60, lambda: setattr(self.fake, "drop", lambda path: True))
+
+        def back():
+            self.fake.phase, self.fake.drop = "InProgress", lambda path: False
+        self.clock.at(start + 69, back)
+        made = self.collector(minutes=2)
+        said = self.seen(made)
+        self.quietly(made.run)
+        gone = next(number for number, (at, facts) in enumerate(said) if at > start + 50 and not facts["connected"])
+        again = [(facts, at) for at, facts in said[gone:] if facts["connected"]]
+        self.assertLess(again[0][1], start + 59 + collector.CLEAR_SECONDS)      # (its last look before is not too old)
+        self.assertEqual({self.dancing(window, *one) for one in again}, {False})
 
     def test_a_closed_client_is_not_collecting(self):
         # Why: after League closes, the collector's state still says "collecting" for a while; the window must not.
@@ -2007,6 +2020,16 @@ class WindowFacts(CollectorCase):
         self.assertEqual(window.current(), "stopped")                   # an unexpected error: start it again
         window.told = None
         self.assertEqual(window.current(), "failed")                    # (such as a second copy)
+
+        def broken():
+            raise KeyError("a mistake")
+        made = self.collector(minutes=0, server=StubServer())
+        made.step, made.sleep = broken, lambda seconds: None
+        window.attach(made)
+        window.code = 1
+        with self.assertRaises(collector.Fatal):
+            self.quietly(made.run)
+        self.assertEqual((window.told["failed"], window.current()), (True, "stopped"))
 
     def test_out_of_reach_it_goes_on_with_what_it_has_and_then_says_offline(self):
         # Why: the window must say what is true: without ArenaSweats the collector reads what it was handed and keeps the
