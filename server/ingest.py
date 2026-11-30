@@ -16,18 +16,21 @@ Manage keys / policy:  python server/ingest.py --help
 
 import argparse
 import base64
+import bisect
 import calendar
 import contextlib
 import gzip
 import hashlib
 import heapq
 import json
+import math
 import os
 import pathlib
 import re
 import secrets
 import shutil
 import sqlite3
+import statistics
 import sys
 import threading
 import time
@@ -118,7 +121,7 @@ UNKNOWN_SPAN = 86400             # with no held match to tell when a list's matc
 RETRY_SECONDS = 600              # first retry after a failed read; doubles each time
 MAX_INDEX = 1000                 # the furthest place in a list a report may name
 SETTLED_SECONDS = 2 * 86400      # a match this old that turns up in a list should be held by now (see seen_days)
-SEEN_MIN = 20                    # season_held leaves out the days played that lists showed fewer matches of than this
+SEEN_MIN = 20                    # held_shares leaves out the days played that lists showed fewer matches of than this
 
 # ---- deeper windows: the places of a list beyond what its first read listed (see take_window)
 MAX_DEPTH = 2000                 # no window starts further down a list than this (ten windows of 200 past the first read)
@@ -126,6 +129,24 @@ DEEPER_STOP_SHARE = 0.5          # deeper windows stop going out on a server whe
 DEEPER_STOP_MIN = 20             # (and at least this many) in the last DEEPER_JUDGE_DAYS days (UTC, today too) did not give
 DEEPER_JUDGE_DAYS = 2            # the places asked for: their clients answer from copies, or do not start where asked. Once
                                  # those days have passed with none answered, windows go out again, and the next ones tell.
+
+# ---- how much of the season is held (see season_held): Arena's share of all games on China's servers, on each patch.
+# A copy of the website's table (ArenaSweats-webapp backend/china_arena_shares.py, which says where the numbers come
+# from). Change both together, with a new version: the health dashboard warns when they differ (see shares_fingerprint).
+SHARES_VERSION = "shares-2026-11-30"
+PATCH_STARTS = ("2026-10-06", "2026-10-22", "2026-11-05", "2026-11-19")      # the first day (UTC) of each patch ...
+MEASURED_SHARES = {              # ... and its shares, in percent: best, low, high (a high share gives a low share held)
+    "HN1": ((0.529, 0.487, 0.585), (0.347, 0.333, 0.375), (0.330, 0.325, 0.340), (0.294, 0.285, 0.306)),
+    "HN10": ((0.305, 0.265, 0.335), (0.226, 0.213, 0.240), (0.222, 0.215, 0.230), (0.205, 0.203, 0.210))}
+ASSUMED_SHARES = tuple(          # China's other servers were not measured: between HN10's and HN1's
+    (best, hn10[0], hn1[0]) for best, hn1, hn10 in zip((0.417, 0.287, 0.276, 0.250), MEASURED_SHARES["HN1"],
+                                                       MEASURED_SHARES["HN10"]))
+NEXT_PATCH = "2026-12-03"        # from this day on (a guess) the last patch's share is provisional, and its range is
+NEW_PATCH_WIDER = 0.35           # this much wider, until the new patch's has been measured
+LEAD_IN_MS = 3 * 86400000        # matches from this long before the season do not count, but show where the ids stood
+MAX_DAY_END_GAP = 6 * 3600       # how far apart the held matches either side of a day's end may be to measure the day
+MIN_SPAN = 86400                 # with less than this from the first held match to the last, there is no estimate
+OVER = 0.9                       # the estimate is not exact enough to say more than "over 90%" above this
 
 # ---- an install that reads the same list again (see note_read), and the trial of such reads (see trial_read): is the
 #      client's copy of a list gone soon enough to ask the same install for the list's next deeper window?
@@ -879,41 +900,148 @@ def policy():
     return jsonify(get_policy(g.db))
 
 
-def held_since(db, platform, season):
-    """Matches held of a server that were played since `season` (ms). Ids go up with time on a server (see played_at),
-    so the first held match of the season is found by halving the range of ids, and the rest are counted from the
-    index alone, without reading a record."""
+def first_held(db, platform, game_id):
+    """The first held match of a server from this id on: (id, when it was played in ms)."""
+    return db.execute("SELECT game_id, created_ms FROM games WHERE platform = ? AND game_id >= ? ORDER BY game_id LIMIT 1",
+                      (platform, game_id)).fetchone()
+
+
+def either_side(db, platform, moment, before, after):
+    """The two held matches either side of `moment` (ms), as in first_held, between two others: `before`, played before
+    it, and `after`, not. Ids go up with time on a server (see played_at), so the range of ids between them is halved
+    until no held match is left in it, without reading a record."""
+    low, high = before[0], after[0]
+    while high - low > 1:
+        middle = (low + high) // 2
+        found = first_held(db, platform, middle)
+        if found[1] < moment:
+            before, low = found, found[0]
+        else:
+            after, high = found, middle
+    return before, after
+
+
+def first_and_last(db, platform, since):
+    """A server's first held match played since `since` (ms) and the one with the highest id, or None with none."""
     low, high = db.execute("SELECT MIN(game_id), MAX(game_id) FROM games WHERE platform = ?", (platform,)).fetchone()
     if low is None:
-        return 0
+        return None
+    first, last = first_held(db, platform, low), first_held(db, platform, high)
+    if last[1] < since:
+        return None
+    return first if first[1] >= since else either_side(db, platform, since, first, last)[1], last
 
-    def from_season(game_id):           # whether the first held match from this id on was played in the season
-        return db.execute("SELECT created_ms FROM games WHERE platform = ? AND game_id >= ? ORDER BY game_id LIMIT 1",
-                          (platform, game_id)).fetchone()[0] >= season
-    if not from_season(high):
-        return 0
-    first = low
-    if not from_season(low):
-        while high - low > 1:
-            middle = (low + high) // 2
-            low, high = (low, middle) if from_season(middle) else (middle, high)
-        first = high
-    return db.execute("SELECT COUNT(*) FROM games WHERE platform = ? AND game_id >= ?", (platform, first)).fetchone()[0]
+
+def held_since(db, platform, season):
+    """Matches held of a server that were played since `season` (ms), counted from the index alone."""
+    ends = first_and_last(db, platform, season)
+    return db.execute("SELECT COUNT(*) FROM games WHERE platform = ? AND game_id >= ?",
+                      (platform, ends[0][0])).fetchone()[0] if ends else 0
+
+
+def shares_fingerprint():
+    """A short fingerprint of the table of shares, worked out as the website does (china_arena_shares.fingerprint)."""
+    table = [SHARES_VERSION, PATCH_STARTS, MEASURED_SHARES, ASSUMED_SHARES, NEXT_PATCH, NEW_PATCH_WIDER]
+    return hashlib.sha256(json.dumps(table, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def arena_share(platform, day):
+    """Arena's share of the games played on one of China's servers on a day of the table: best, low and high, 0 to 1."""
+    best, low, high = MEASURED_SHARES.get(platform, ASSUMED_SHARES)[sum(start <= day for start in PATCH_STARTS) - 1]
+    if day >= NEXT_PATCH:
+        low, high = low * (1 - NEW_PATCH_WIDER), high * (1 + NEW_PATCH_WIDER)
+    return best / 100, low / 100, high / 100
+
+
+def id_counter(points):
+    """The function counter(moment): how far a server's match ids had come at a moment (s), from `points` [(s, id)] in
+    time order. As the website works it out (china_season_held.counter_curve): on a straight line between two points;
+    before the first and after the last, at the server's own daily growth on weekdays and weekends."""
+    times, ids = [at for at, _ in points], [game_id for _, game_id in points]
+
+    def between(moment):
+        after = bisect.bisect_right(times, moment)
+        if after == len(times):
+            return ids[-1]
+        share = (moment - times[after - 1]) / (times[after] - times[after - 1])
+        return ids[after - 1] + (ids[after] - ids[after - 1]) * share
+
+    def measured(midnight):
+        after = bisect.bisect_right(times, midnight)
+        return 0 < after < len(times) and times[after] - times[after - 1] <= MAX_DAY_END_GAP
+
+    def weekend(midnight):           # (a UTC day is 08:00 to 08:00 in China, the day people play on)
+        return time.gmtime(midnight).tm_wday >= 5
+
+    days = {True: [], False: []}
+    for midnight in range(int(times[0]) // 86400 * 86400 + 86400, int(times[-1]) - 86400 + 1, 86400):
+        if measured(midnight) and measured(midnight + 86400):
+            days[weekend(midnight)].append(between(midnight + 86400) - between(midnight))
+    overall = (ids[-1] - ids[0]) / (times[-1] - times[0]) * 86400
+    rates = {kind: statistics.median(grown) if grown else overall for kind, grown in days.items()}
+
+    def growth(start, end):
+        return sum(rates[weekend(midnight)] * (min(end, midnight + 86400) - max(start, midnight)) / 86400
+                   for midnight in range(int(start) // 86400 * 86400, math.ceil(end), 86400))
+
+    def counter(moment):
+        if moment < times[0]:
+            return ids[0] - growth(moment, times[0])
+        if moment > times[-1]:
+            return ids[-1] + growth(times[-1], moment)
+        return between(moment)
+    return counter
+
+
+def season_held(db, platform, now, season, held):
+    """The share (0 to 1) of the Arena matches played on one of China's servers since `season` (ms) that is held:
+    {"best", "low", "high", "measured" (False: a rough estimate, as Arena's share of games there is only assumed),
+    "provisional" (a new patch is not measured yet)}. None where there is no estimate: outside China, with too few
+    matches, or for a season that began before the table of shares. `held`: the matches held (see held_since).
+
+    An estimate, worked out as the website does (ArenaSweats-webapp backend/china_season_held.py: change both). A match
+    of any game mode takes the server's next id. So how far the ids went up on a day, times Arena's share of that day's
+    games, is the number of Arena matches played. Where the ids were at each midnight is read off the held matches
+    either side of it, about 1,500 look-ups in all (about 30 ms for HN1). The website reads it off the middle match of
+    each hour instead, as ids follow the time a match began only roughly. From 127 times on 15-30 Nov 2026 the two
+    differed by at most 0.06 points."""
+    if not held or platform not in CHINA_SERVERS or utc_day(season // 1000) < PATCH_STARTS[0]:
+        return None
+    before, last = first_and_last(db, platform, season - LEAD_IN_MS)
+    points = {before, last}
+    for midnight in range((before[1] // 86400000 + 1) * 86400000, last[1] + 1, 86400000):
+        before, after = either_side(db, platform, midnight, before, last)
+        points |= {before, after}
+    points = sorted((created / 1000, game_id) for game_id, created in points)
+    if points[-1][0] - points[0][0] < MIN_SPAN:
+        return None
+    counter, played = id_counter(points), [0.0, 0.0, 0.0]
+    for day in range(season // 1000, now, 86400):
+        growth = counter(min(day + 86400, now)) - counter(day)
+        played = [total + growth * share for total, share in zip(played, arena_share(platform, utc_day(day)))]
+    if min(played) <= 0:
+        return None
+    best, high, low = (round(min(1.0, held / matches), 4) for matches in played)     # (a low share of games: more held)
+    return {"best": best, "low": low, "high": high, "measured": platform in MEASURED_SHARES,
+            "provisional": utc_day(now - 1) >= NEXT_PATCH}
 
 
 server_numbers = {}     # (database, server or None) -> (when worked out, what server_now gives)
 
 
 def server_now(db, platform, now, season):
-    """A server's matches held of this season and the share of the season held there as this week's list reads judge
-    it (see season_held); with no server, how many installs sent matches of each server in the last day. Worked out
-    again every ME_CACHE_SECONDS (on the live database about 25 ms and 300 ms)."""
+    """A server's matches held of this season and the share of the season held there (see season_held); with no server,
+    how many installs sent matches of each server in the last day. Worked out again every ME_CACHE_SECONDS."""
     key = (os.path.abspath(db_path()), platform)
     if key not in server_numbers or now - server_numbers[key][0] >= ME_CACHE_SECONDS:
-        server_numbers[key] = (now, dict(db.execute(
-            "SELECT platform, COUNT(DISTINCT contributor_id) FROM games INDEXED BY games_by_arrival WHERE received_at > ? "
-            "GROUP BY platform", (now - 86400,))) if platform is None else
-            (held_since(db, platform, season), season_held(db, platform, now)))
+        if platform is None:
+            numbers = dict(db.execute(
+                "SELECT platform, COUNT(DISTINCT contributor_id) FROM games INDEXED BY games_by_arrival WHERE "
+                "received_at > ? GROUP BY platform", (now - 86400,)))
+        else:
+            held = held_since(db, platform, season)
+            numbers = held, season_held(db, platform, now, season, held)
+        server_numbers[key] = (now, numbers)
     return server_numbers[key][1]
 
 
@@ -921,9 +1049,10 @@ def server_now(db, platform, now, season):
 def me():
     """What this install has done, for the collector's own window: its matches a day (UTC) for the last ME_DAYS days,
     oldest first, and in all; its server (the last it asked for work on), that server's matches held of this season,
-    the share of the season held there (an estimate: see season_held), and how many installs sent matches of it in the
-    last day; and China's servers by how many installs sent matches of each in the last day, the fewest first. Nothing
-    about any other install. Cheap enough to be asked once a minute by every install."""
+    the share of the season held there (an estimate: see season_held) as OVER at most, whether it is more than that and
+    whether it is a rough one, and how many installs sent matches of it in the last day; and China's servers by how many
+    installs sent matches of each in the last day, the fewest first. Nothing about any other install. Cheap enough to be
+    asked once a minute by every install."""
     db, now = g.db, int(clock())
     rules = get_policy(db)
     first = utc_day(now - (ME_DAYS - 1) * 86400)
@@ -933,12 +1062,15 @@ def me():
                        (g.contributor,)).fetchone()[0]
     server = db.execute("SELECT platform FROM contributors WHERE id = ?", (g.contributor,)).fetchone()[0] or None
     helpers = server_now(db, None, now, rules["season_start"])
-    held, share = server_now(db, server, now, rules["season_start"]) if server else (0, None)
+    held, estimate = server_now(db, server, now, rules["season_start"]) if server else (0, None)
     return jsonify({
         "days": [{"day": day, "matches": days.get(day, 0)}
                  for day in (utc_day(now - back * 86400) for back in range(ME_DAYS - 1, -1, -1))],
         "total": total, "server": server, "season_start": time.strftime("%Y-%m-%d", time.gmtime(rules["season_start"] / 1000)),
-        "server_held": held, "server_held_share_estimate": share, "server_helpers": helpers.get(server, 0),
+        "server_held": held, "server_held_share_estimate": min(estimate["best"], OVER) if estimate else None,
+        "server_held_share_over": bool(estimate) and estimate["best"] > OVER,
+        "server_held_share_rough": bool(estimate) and not estimate["measured"],
+        "server_helpers": helpers.get(server, 0),
         "servers": sorted(({"server": platform, "helpers": helpers.get(platform, 0)} for platform in CHINA_SERVERS),
                           key=lambda entry: entry["helpers"])})
 
@@ -1884,19 +2016,6 @@ def sizes(db, platform, since, banded=False):
     return out
 
 
-def season_held(db, platform, now):
-    """The share of the season's matches held, as judged by the list reads of the last 7 days: for each day played that
-    they showed SEEN_MIN or more matches of (played at least SETTLED_SECONDS before the read), the share of those held
-    already (see seen_days), and the average of those days, each day counted alike. (Lists show the latest days most,
-    which are held most: on HN1 on 26 Nov the matches they showed were 79% held, the days 55% on average; HN1 plays
-    a similar number of Arena matches every day.) An estimate, and it leans high: the lists read belong to players
-    found through held matches. None: no such days."""
-    shares = [held / seen for seen, held in db.execute(
-        "SELECT SUM(seen), SUM(held) FROM seen_days WHERE platform = ? AND day > ? GROUP BY played",
-        (platform, utc_day(now - 7 * 86400))) if seen >= SEEN_MIN]
-    return round(sum(shares) / len(shares), 3) if shares else None
-
-
 def progress(db, platform, now):
     """How far the server's lists are from being read: lists seen back to the season's start, lists as far back as
     one request goes (a client lists LIST_CAP at most), and lists not read in one request yet (of those, how many
@@ -1906,6 +2025,7 @@ def progress(db, platform, now):
     held yet that the next WORTH_NEXT of those lists in the order they are handed out should show, a list, and all of
     them together (an estimate: see worths). None where nothing was measured."""
     ceiling = block_limit(db)
+    season = get_policy(db)["season_start"]
     counts = dict(db.execute("SELECT back, COUNT(*) FROM players INDEXED BY players_top WHERE platform = ? "
                              "AND back IN (1, 2) GROUP BY back", (platform,)))
     order = worths(db, platform, now)["order"]
@@ -1933,7 +2053,18 @@ def progress(db, platform, now):
             "days_left_regulars": round(hours["regulars"] / a_day, 1) if a_day and hours["regulars"] is not None else None,
             "worth_next": round(next_worth / taken, 1) if taken else None,
             "worth_left": round(sum(worth * players for worth, _, players in order)),
-            "season_held": season_held(db, platform, now)}
+            "season_held": season_held(db, platform, now, season, held_since(db, platform, season))}
+
+
+def held_text(estimate):
+    """season_held's result in words."""
+    if not estimate:
+        return "not known (too few matches, or not one of China's servers)"
+    best, low, high = ("over %.0f%%" % (100 * OVER) if share > OVER else "%.1f%%" % (100 * share) if share < 0.1 else
+                       "%.0f%%" % (100 * share) for share in (estimate["best"], estimate["low"], estimate["high"]))
+    return "%s (%s to %s), an estimate with %s%s%s" % (
+        best, low, high, SHARES_VERSION, "" if estimate["measured"] else ": a rough one, Arena's share of games is only "
+        "assumed here", "; a new patch's share is provisional" if estimate["provisional"] else "")
 
 
 def deeper_progress(db, platform, now):
@@ -2152,9 +2283,7 @@ def cmd_stats(db, _args):
         if state["worth_next"] is not None:
             print("  what they should show (an estimate): about %.1f Arena matches not held yet a list for the next %d "
                   "handed out, %d in all of them" % (state["worth_next"], WORTH_NEXT, state["worth_left"]))
-        held = state["season_held"]
-        print("  the season held: about %s, the days played averaged, judged by the list reads of the last 7 days "
-              "(it leans high)" % ("%.0f%%" % (100 * held) if held is not None else "? (none)"))
+        print("  the season held: %s" % held_text(state["season_held"]))
         for day, pages, places, lists, failed, saved, back, seen, held, new in db.execute(
                 "SELECT day, pages, places, lists, failed, saved, back, seen, held, new FROM read_days "
                 "WHERE platform = ? AND day >= ? ORDER BY day", (platform, utc_day(now - 2 * 86400))):
@@ -2466,6 +2595,7 @@ def relay_status(db, now):
                 "SELECT COUNT(*) FROM urgent_games u WHERE u.until > ? AND NOT EXISTS "
                 "(SELECT 1 FROM games g WHERE g.platform = u.platform AND g.game_id = u.game_id)", (now,)).fetchone()[0],
             "uploads_paused": backlog_full(db), "platforms": platforms, "reads": reads,
+            "arena_shares": {"version": SHARES_VERSION, "fingerprint": shares_fingerprint()},
             "installs_seen": {label: dict(db.execute(
                 "SELECT state, COUNT(*) FROM contributor_seen WHERE seen_at > ? GROUP BY state", (now - seconds,)))
                 for label, seconds in (("last_hour", 3600), ("last_day", 86400))},

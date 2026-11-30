@@ -217,11 +217,11 @@ Live at `https://arenasweats.lol/collector/` on the website server.
     gone) and the days the regulars' lists take at that (`days_left_regulars`). Then what
     those reads should show, as step 3 above judges it: the Arena matches not held yet a
     list for the next 1,000 handed out (`worth_next`) and in all of them (`worth_left`). And
-    `season_held`: for each day played, the share held of the matches this week's list
-    reads showed that were played 2 days or more before the read (see `seen_days`),
-    averaged over the days (each counted alike: lists show the latest days most, and those
-    are held most; on 26 Nov HN1's were 79% held, its days 55% on average). An estimate
-    that leans high. Where nothing was measured the value is null.
+    `season_held`, for China's servers: an estimate of the share held of the season's
+    Arena matches (`best`, `low` and `high`, 0 to 1), whether Arena's share of games there
+    was `measured` (if not, it is a rough estimate), and whether a new patch makes it
+    `provisional` (see "How much of the season is held" below). Where nothing was measured
+    the value is null.
   - `read_days`, per server and day: lists handed out and the places asked for in them,
     reads reported, failed and from a saved copy, matches listed, lists that reached the
     season's start, the Arena matches shown, and how many of those were held already or
@@ -549,12 +549,40 @@ Trust covers what a match says, not its size or shape:
 | `server` | The server it last asked for work on, a platform code such as `"HN1"`; `null` until it has asked. |
 | `season_start` | The season's first day, `"2026-10-06"`. |
 | `server_held` | Matches held of that server played since the season began, from every install. |
-| `server_held_share_estimate` | An estimate between 0 and 1 of the share of that server's season held: for each day played, the share held of the matches this week's list reads showed that were played at least 2 days before, averaged over the days (`season_held` in `relay status`; it leans high). `null` until lists there have been read. |
+| `server_held_share_estimate` | An estimate, from 0 to 0.9, of the share held of that server's Arena matches since the season began (see "How much of the season is held" below). `null` while there are too few matches, and outside China. |
+| `server_held_share_over` | `true` when the estimate is over 0.9. It is not exact enough to say more, so `server_held_share_estimate` stays 0.9: show "over 90%", never a number. |
+| `server_held_share_rough` | `true` when it is a rough estimate (every server but HN1 and HN10): say so beside it. |
 | `server_helpers` | Installs that sent matches of that server in the last 24 hours (this one included). |
 | `servers` | China's eight servers, the fewest helpers first: `{"server": "GZ100", "helpers": 0}`, helpers as in `server_helpers`. Platform codes only; the collector names them. |
 
 The install's own numbers come from a count kept as matches arrive (`contributor_days`); the server's
 are worked out again every 5 minutes. It may be asked once a minute.
+
+### How much of the season is held
+
+`season_held` is worked out as on the website (ArenaSweats-webapp `backend/china_season_held.py`),
+from this server's own matches, so `GET /v1/me`, the website's China banner and the health
+dashboard agree. Every game on a server, of any mode, takes the next match id. So how far the ids
+went up on a day, times Arena's share of that day's games, is about how many Arena matches were
+played. The share held is the matches held divided by the sum of those days, since the season began.
+
+- **Arena's share of games** differs by server and patch. It was measured only for HN1 and HN10
+  (30 Nov 2026). China's other servers are assumed to be between the two, so their estimate is rough.
+  The table here is a copy of the website's `backend/china_arena_shares.py`. Change both together,
+  with a new version. `relay status` gives the copy's version and fingerprint (`arena_shares`), and
+  the health dashboard's China tab warns when they differ from the website's. A test on each side
+  also holds the fingerprint.
+- **A new patch:** from `NEXT_PATCH` on (3 Dec 2026, a guess) the last share is used as provisional,
+  with a range 35% wider for those days, until the new one has been measured.
+- **Ids between matches:** where the ids were at each midnight is read off the held matches either
+  side of it, and extrapolated before the first and after the last. The website uses the middle match
+  of each hour instead. From 127 times on 15-30 Nov 2026 (the real matches), the two differed by at
+  most 0.06 points. Matches of the 3 days before the season only help to find where it began.
+- **Cost:** on a local copy of the 685,000 matches of 30 Nov 2026, kept in memory, 31 ms for HN1 and 14 ms
+  for HN10, plus 36 and 13 ms to count their matches as before. Only index look-ups and the start of single rows
+  are read, and nothing is locked. `GET /v1/me` works it out again every 5 minutes for each server and process.
+- **Until 30 Nov 2026** it was judged by what list reads showed, which lean towards the matches
+  already held.
 
 ## Commands
 

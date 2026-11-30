@@ -1046,7 +1046,7 @@ class ListsInOneRequest(ServerCase):
         self.assertEqual((state["places_left"], state["places_left_regulars"]), (400, 200))   # one read of 200 each
         self.assertEqual(state["seconds_a_place"], 0.08)
         self.assertAlmostEqual(state["hours_left"], 400 * 0.08 / 3600, delta=0.1)
-        self.assertEqual(state["season_held"], 0.53)
+        self.assertIsNone(state["season_held"])             # (OC1 is not one of China's servers: see SeasonHeld)
         # Every day 53% held (the one day judged), 4 matches a day (no list's pace judged): 200 reach back 50 days, and
         # a player's Arena matches a day are their held ones over the days held, at most 80% of their 4.
         worth = lambda games: min(games / (0.53 * self.days), 0.8 * 4) * 0.47 * min(50, self.days)
@@ -1060,8 +1060,7 @@ class ListsInOneRequest(ServerCase):
         self.assertIn("to read those once each: about 0 client hours at 0.080 s a listed match;", stats)
         self.assertIn("what they should show (an estimate): about %.1f Arena matches not held yet a list for the next "
                       "1000 handed out" % state["worth_next"], stats)
-        self.assertIn("the season held: about 53%, the days played averaged, judged by the list reads of the last 7 "
-                      "days", stats)
+        self.assertIn("the season held: not known (too few matches, or not one of China's servers)", stats)
 
     def test_the_lists_worth_the_most_matches_not_held_are_read_first(self):
         # Client time is the volunteers' own. A read shows a list's latest 200 matches at most, so the players in the
@@ -2239,19 +2238,16 @@ class Me(ServerCase):
         self.post(self.on("HN1", 7, 8), key=bob)
         self.post(self.on("HN10", 9), key=bob)
         self.send("/v1/work", {"platform": "HN1", "more": False, "reports": []})   # (its server: where it asks for work)
-        self.db.execute("INSERT INTO seen_days(day, platform, played, seen, held) VALUES(?, 'HN1', '2026-10-10', 200, 120)",
-                        (utc_date(self.now),))
-        self.db.commit()
         mine = self.me()
         self.assertEqual(len(mine["days"]), ingest.ME_DAYS)
         self.assertEqual(mine["days"][-1], {"day": utc_date(self.now), "matches": 1})
         self.assertEqual(mine["days"][-3], {"day": utc_date(self.now - 2 * 86400), "matches": 3})
         self.assertEqual(mine["days"][0]["day"], utc_date(self.now - (ingest.ME_DAYS - 1) * 86400))
         self.assertEqual(sum(day["matches"] for day in mine["days"]), 4)
-        self.assertEqual({name: mine[name] for name in ("total", "server", "server_held", "server_held_share_estimate",
-                                                        "server_helpers", "season_start")},
-                         {"total": 6, "server": "HN1", "server_held": 8, "server_held_share_estimate": 0.6,
-                          "server_helpers": 2, "season_start": ingest.DEFAULT_SEASON_START})
+        self.assertEqual({name: mine[name] for name in ("total", "server", "server_held", "server_helpers",
+                                                        "season_start")},
+                         {"total": 6, "server": "HN1", "server_held": 8, "server_helpers": 2,
+                          "season_start": ingest.DEFAULT_SEASON_START})
         self.assertEqual(mine["servers"][-2:], [{"server": "HN10", "helpers": 1}, {"server": "HN1", "helpers": 2}])
         self.assertEqual(mine["servers"][0], {"server": "NJ100", "helpers": 0})   # the fewest helpers first
         self.assertEqual({entry["server"] for entry in mine["servers"]}, set(ingest.CHINA_SERVERS))
@@ -2285,6 +2281,80 @@ class Me(ServerCase):
         self.assertEqual(self.me()["total"], 5)
         self.post(self.games[5:6])
         self.assertEqual(self.me()["total"], 6)
+
+
+class SeasonHeld(ServerCase):
+    """How much of a server's season is held (season_held), in /v1/me and in `stats`."""
+
+    def setUp(self):
+        super().setUp()
+        ingest.server_numbers.clear()
+        self.admin("policy", "--season-start", "2026-10-09")
+        self.season = ingest.date_ms("2026-10-09")
+        self.day = 86400000
+
+    def hold(self, platform, first_day, days, step):
+        """A match every hour for `days` days (UTC), with the ids `step` apart."""
+        first = ingest.date_ms(first_day)
+        self.db.executemany("INSERT INTO games VALUES(?, ?, ?, 0, 1, x'')",
+                            [(platform, 10 ** 9 + step * hour, first + 3600000 * hour) for hour in range(24 * days)])
+        self.db.commit()
+
+    def held(self, platform, day):
+        now = ingest.date_ms(day) // 1000
+        return ingest.season_held(self.db, platform, now, self.season, ingest.held_since(self.db, platform, self.season))
+
+    def test_each_day_counts_with_the_share_of_its_own_patch(self):
+        # Why: with another patch's share, or with matches from before the season, every volunteer would be told that
+        # their server is fuller or emptier than it is.
+        for platform in ("HN1", "TJ100", "OC1"):
+            self.hold(platform, "2026-10-07", 18, 1000)             # to 24 Oct; the ids go up by 24,000 a day
+        self.db.execute("INSERT INTO games VALUES('GZ100', 5, ?, 0, 1, x'')", (self.season + self.day,))
+        held, a_day = 16 * 24, 24_000                                # 13 days of 16.20 and 3 of the next patch
+        hn1 = self.held("HN1", "2026-10-25")
+        for name, first, then in (("best", 0.529, 0.347), ("low", 0.585, 0.375), ("high", 0.487, 0.333)):
+            self.assertAlmostEqual(hn1[name], held / (a_day * (13 * first + 3 * then) / 100), places=4)
+        self.assertEqual((hn1["measured"], hn1["provisional"]), (True, False))
+        rough = self.held("TJ100", "2026-10-25")
+        self.assertAlmostEqual(rough["best"], held / (a_day * (13 * 0.417 + 3 * 0.287) / 100), places=4)
+        self.assertFalse(rough["measured"])
+        # Half a day after the last match: the ids went on as before, for half a day.
+        later = ingest.season_held(self.db, "HN1", ingest.date_ms("2026-10-25") // 1000 + 43200, self.season, held)
+        self.assertAlmostEqual(later["best"], held / (a_day * (13 * 0.529 + 3.5 * 0.347) / 100), places=4)
+        for platform in ("GZ100", "CQ100", "OC1"):                   # one match; none; not in China
+            self.assertIsNone(self.held(platform, "2026-10-25"))
+
+    def test_a_new_patch_is_provisional_with_a_wider_range(self):
+        # Why: a new patch can change Arena's share a lot, so its first days must not pass for measured ones.
+        self.hold("HN1", "2026-10-09", 60, 1000)
+        before, after = self.held("HN1", ingest.NEXT_PATCH), self.held("HN1", "2026-12-08")
+        self.assertEqual((before["provisional"], after["provisional"]), (False, True))
+        self.assertLess(before["high"] - before["low"], after["high"] - after["low"])
+        best, low, high = ingest.MEASURED_SHARES["HN1"][-1]
+        for share, wanted in zip(ingest.arena_share("HN1", ingest.NEXT_PATCH), (best, low * 0.65, high * 1.35)):
+            self.assertAlmostEqual(share, wanted / 100)
+
+    def test_a_volunteer_never_sees_an_exact_number_above_90_percent(self):
+        # Why: "100%" reads as done, and a volunteer stops; a window that only knows the number must not show it either.
+        self.hold("HN1", "2026-10-07", 25, 100)                      # far more held than any share allows
+        self.hold("TJ100", "2026-10-07", 25, 1000)
+        self.now = ingest.date_ms("2026-11-01") / 1000
+        for platform, wanted in (("HN1", (0.9, True, False)), ("TJ100", (0.2774, False, True)),
+                                 ("GZ100", (None, False, False))):
+            self.send("/v1/work", {"platform": platform, "more": False, "reports": []})
+            mine = self.client.get("/v1/me", headers={"Authorization": "Bearer " + self.key}).get_json()
+            self.assertEqual(tuple(mine["server_held_share_" + name] for name in ("estimate", "over", "rough")), wanted)
+        self.assertEqual([ingest.held_text(self.held(platform, "2026-11-01")) for platform in ("HN1", "TJ100")],
+                         ["over 90% (over 90% to over 90%), an estimate with shares-2026-11-30",
+                          "28% (22% to 37%), an estimate with shares-2026-11-30: a rough one, Arena's share of games is "
+                          "only assumed here"])
+
+    def test_the_table_of_shares_is_the_websites(self):
+        # Why: if the website's table changes and this one does not, volunteers and the website are told different
+        # figures. The website's test (supports/test_china_season_held.py) holds the same fingerprint: change both.
+        self.assertEqual((ingest.SHARES_VERSION, ingest.shares_fingerprint()), ("shares-2026-11-30", "d905fbdc9dfe03ad"))
+        self.assertEqual(json.loads(self.relay("status"))["arena_shares"],
+                         {"version": "shares-2026-11-30", "fingerprint": "d905fbdc9dfe03ad"})
 
 
 class Limits(ServerCase):
