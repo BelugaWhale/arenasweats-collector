@@ -69,14 +69,20 @@ import argparse
 import base64
 import calendar
 import contextlib
+import ctypes
+import ctypes.wintypes as wintypes
 import errno
+import functools
 import glob
 import gzip
 import hashlib
 import http.client
+import io
 import json
 import logging
 import logging.handlers
+import lzma
+import math
 import ntpath
 import os
 import queue
@@ -86,6 +92,7 @@ import socket
 import sqlite3
 import ssl
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1842,13 +1849,17 @@ def network_setup(url):
 # ---------------------------------------------------------------------------
 # The upload address
 # ---------------------------------------------------------------------------
+def secure(url):
+    """Whether ArenaSweats may be asked there: over https (or on this computer, for tests)."""
+    return bool(re.match(r"https://|http://(127\.0\.0\.1|localhost)(:\d+)?(/|$)", url))
+
+
 class Server:
     """ArenaSweats' upload address. Match records and the upload key are all it is sent."""
 
     def __init__(self, url, key):
         self.url = url.rstrip("/")
-        local_test = re.match(r"http://(127\.0\.0\.1|localhost)(:\d+)?(/|$)", self.url)
-        if not (self.url.startswith("https://") or local_test):
+        if not secure(self.url):
             raise Fatal("The upload address must start with https://")
         self.key = key or None      # None until this install has signed up (Collector.sign_up)
         self.state = "starting"     # what this collector is doing, sent with every request (see Collector.heartbeat)
@@ -1862,19 +1873,24 @@ class Server:
         self.hold_pace = False      # after a request without them has been answered, so they can never be what
         self.pace_again = False     # keeps the requests from getting through
 
+    def headers(self, said):
+        """What every request to ArenaSweats carries: what the collector is doing and why (`said`), and the key."""
+        headers = {"Accept": "application/json", "User-Agent": "arenasweats-collector/" + VERSION,
+                   "X-Collector-State": said[0] + ("_fast" if self.fast else ""), "X-Collector-Detail": said[1]}
+        if self.key:
+            headers["Authorization"] = "Bearer " + self.key
+        return headers
+
     def call(self, method, path, payload=None, timeout=30):
         """Returns (status, parsed JSON or None, seconds the server asked us to wait).
         Status 0 = unreachable; `problem` then says why."""
-        headers = {"Accept": "application/json", "User-Agent": "arenasweats-collector/" + VERSION,
-                   "X-Collector-State": self.state + ("_fast" if self.fast else ""), "X-Collector-Detail": self.detail}
         self.told = (self.state, self.detail)
+        headers = self.headers(self.told)
         pace = None
         if not self.hold_pace:
             pace, self.pace = self.pace, None
-        if self.key:
-            headers["Authorization"] = "Bearer " + self.key
-            if pace:
-                headers["X-Collector-Pace"] = pace
+        if self.key and pace:
+            headers["X-Collector-Pace"] = pace
         body = None
         if payload is not None:
             body = gzip.compress(json.dumps(payload, separators=(",", ":")).encode())
@@ -1894,6 +1910,18 @@ class Server:
         retry = answer_headers.get("Retry-After")
         wait = int(retry) if retry and re.fullmatch(r"[0-9]{1,5}", retry) else 0
         return status, parse_json(raw), min(3600, wait)
+
+    def me(self):
+        """This install's own numbers, for the window (GET /v1/me): (status, parsed JSON or None); status 0 = no answer.
+        It runs beside the collector, so it leaves `told`, `problem` and the pace numbers to `call`, and says again what
+        `call` said last: ArenaSweats hears of a change when it would without the window."""
+        try:
+            status, raw, _ = request_url(self.url + "/v1/me", timeout=15,
+                                         headers=self.headers(self.told or (self.state, self.detail)))
+        except NoAnswer as error:
+            log.info("GET /v1/me got no answer: %s", error)
+            return 0, None
+        return status, parse_json(raw)
 
 
 # ---------------------------------------------------------------------------
@@ -2037,6 +2065,17 @@ class Collector:
         self.retries = 0                   # how often it has started over after an unexpected error (see RETRY_WAITS)
         self.elevated = is_elevated()      # this copy runs as administrator (None: not Windows)
         self.found_code = ""               # which step of the search found the client in use (report_found)
+        # For the window, when there is one (see facts). Nothing here depends on it.
+        self.listener = None               # called with facts() after each change
+        self.state = self.detail = ""      # what set_state set last
+        self.client_note = ""              # why the client cannot be read: "login" (found, nobody is logged in yet) or
+                                           # "admin" (hidden: a yes to the administrator question is needed)
+        self.resuming = False              # paused, but the client is idle again: RESUME_GRACE is running
+        self.reachable = None              # whether ArenaSweats answered well the last time (None: not asked yet)
+        self.full = False                  # nothing is collected, as too many matches wait to be sent (outbox_full)
+        self.failed = False                # an unexpected error ended the run
+        self.report_path = None            # the file a finished test run wrote
+        self.beside = threading.Lock()     # held while the window's own request to ArenaSweats is on its way (see tell)
         # Administrator rights (asked at start, see main), for the reason codes: this copy runs as administrator;
         # or asked and answered no (or nothing), or --no-admin; or answered yes and Windows did not start it so.
         start = "no" if getattr(opts, "no_admin", False) else getattr(opts, "admin_start", None)
@@ -2153,6 +2192,7 @@ class Collector:
             raise
         except Exception as error:
             log.exception("unexpected error")       # logged here so a test run's report includes it
+            self.failed = True
             self.tell_end("error", error_code(error))
             raise Fatal(both("Unexpected error. Details are in collector.log in the data folder.",
                              "发生意外错误。详细信息在 data 文件夹里的 collector.log 中。", 0)) from error
@@ -2169,6 +2209,7 @@ class Collector:
         except ClientGone as error:
             log.warning("client gone: %s. Collector: %s", error, self.doing())
             self.last_lcu, self.lcu = self.lcu, None
+            self.notify()
             self.watch.look(self.doing)     # which of the client's programs are still running
             self.tell_endings()
             self.say(both("The League client closed. Waiting for it to open again.",
@@ -2228,6 +2269,7 @@ class Collector:
                 steps.append("lock_" + (by_lockfile[0] if by_lockfile else "none"))
             if by_command_line is not None:
                 steps.append("cmd_" + (by_command_line[0] if by_command_line else "none"))
+            self.client_note = "login" if answered else ""
             if answered:
                 self.say(both("Found the League client. Waiting for you to log in.",
                               "已找到英雄联盟客户端，等待你登录。"), once=True)
@@ -2240,6 +2282,7 @@ class Collector:
                     self.say(both("The League client is open, but the collector cannot reach it yet. It keeps trying.",
                                   "英雄联盟客户端已打开，但采集器暂时连接不上它，正在继续尝试。"), once=True)
                 else:                       # only the question at start can change this: say so, ask nothing here
+                    self.client_note = "admin"
                     self.say(both("Windows hides the League client from the collector, because League runs as "
                                   "administrator.\n         To collect: close this window, start the collector again "
                                   "and answer y to the administrator question.",
@@ -2283,7 +2326,7 @@ class Collector:
         if last is None or (lcu.base, lcu.headers) != (last.base, last.headers):     # not the same client again
             self.client_gave = Counter()
             self.client_matches.clear()
-        self.lcu = lcu
+        self.lcu, self.idle_at = lcu, float("-inf")     # (whether you are playing is still to be asked)
         self.set_state("collecting")
         if puuid != self.me:
             if self.me is not None:
@@ -2316,9 +2359,12 @@ class Collector:
 
     def step(self):
         try:
-            if self.outbox_full():
+            self.full = self.outbox_full()
+            if self.full:
                 self.upload()
-            if self.outbox_full():
+                self.full = self.outbox_full()
+            if self.full:
+                self.notify()
                 self.say("ArenaSweats is not taking uploads from this collector right now, so collection is paused.",
                          once=True)
                 self.sleep(60)
@@ -2729,7 +2775,9 @@ class Collector:
                 self.say("Cannot reach ArenaSweats right now. Trying again later.")
             del self.reports[:-MAX_WORK_PLAYERS]        # keep only the latest reports while it is away
             self.next_ask = self.now() + wait
+            self.heard(False)
             return
+        self.heard(True)
         self.work_failures, self.introduced = 0, True
         del self.reports[:sent]
         self.apply_policy(work.get("policy"))
@@ -2794,8 +2842,10 @@ class Collector:
                         self.paused = False
                         self.say(both("The pause is over. Collection resumed.", "暂停结束，继续采集。"))
                     return
+                self.resuming = True
+                self.notify()
             else:
-                self.busy_at = self.now()
+                self.busy_at, self.idle_at, self.resuming = self.now(), float("-inf"), False
                 why = phase_code(status, phase)
                 if not self.paused:
                     self.paused = True
@@ -2969,6 +3019,7 @@ class Collector:
             log.info("match %s not stored: %s", game_id, problem)
             return None, problem
         self.stats["matches"] += 1
+        self.notify()
         if not self.described:
             self.described = True
             log.info("first Arena match this run: %s", describe(game))
@@ -3009,6 +3060,7 @@ class Collector:
             self.message = message
             if message:
                 self.say("Message from ArenaSweats: " + "".join(c for c in message[:200] if c.isprintable()))
+                call_attention()
 
     def bad_key(self):
         self.server = None
@@ -3022,6 +3074,7 @@ class Collector:
             key = as_dict(data).get("key")
             if status == 201 and isinstance(key, str) and KEY_RE.fullmatch(key):
                 self.server.key = key
+                self.heard(True)
                 save_config(key=key)
                 log.info("signed up with ArenaSweats as %.40s", as_dict(data).get("name"))
                 self.say(both("Signed up with ArenaSweats.", "已在 ArenaSweats 注册。"))
@@ -3037,6 +3090,7 @@ class Collector:
     def cannot_reach(self, status, minutes=None):
         """Say briefly, in English and Simplified Chinese, why ArenaSweats could not be reached and
         when the next try is. The details are in the log file, which the last line names."""
+        self.heard(False)
         english, chinese = why_unreachable(status, self.server.problem)
         when = (("Trying again in %d min." % minutes, "%d 分钟后重试。" % minutes) if minutes
                 else ("Trying again shortly.", "稍后重试。"))
@@ -3046,9 +3100,30 @@ class Collector:
 
     def set_state(self, state, detail=""):
         """What the collector is doing now, and when it is not collecting why (a short fixed code), for the next
-        request to ArenaSweats."""
+        request to ArenaSweats and for the window."""
+        self.state, self.detail = state, detail
         if self.server:
             self.server.state, self.server.detail = state, detail
+        self.notify()
+
+    def facts(self):
+        """What the window is told of this collector (see situation): plain values, as it uses them in other threads."""
+        return {"state": self.state, "detail": self.detail, "note": self.client_note,
+                "connected": self.lcu is not None, "idle_at": self.idle_at, "resuming": self.resuming,
+                "reachable": self.reachable, "full": self.full, "work": bool(self.todo or self.flying),
+                "failures": self.failures, "lists_off": tuple(sorted(self.limit.stopped)), "fast": self.fast_on,
+                "matches": self.stats["matches"], "failed": self.failed, "report": self.report_path}
+
+    def notify(self):
+        """Tell the window, if there is one. It only keeps what it was told last, so nothing here waits for it."""
+        if self.listener is not None:
+            self.listener(self.facts())
+
+    def heard(self, well):
+        """Note for the window whether ArenaSweats answered well."""
+        if well != self.reachable:
+            self.reachable = well
+            self.notify()
 
     def heartbeat(self, state, detail=""):
         """While it waits, still tell ArenaSweats every 10 minutes what it is doing and why, so a paused collector
@@ -3086,11 +3161,15 @@ class Collector:
             except Exception:
                 log.exception("the last numbers cannot go with it")
         self.server.hold_pace = False       # (this may be the last request: the numbers that wait go with it)
-        try:
+        alone = self.beside.acquire(timeout=1)      # (the window's own request, if one is on its way, says what was
+        try:                                        # said before this: it must not be the last one ArenaSweats gets)
             status, _, _ = self.server.call("GET", "/v1/policy", timeout=5)     # not keeping the person waiting
             log.info("told ArenaSweats: %s %s (status %s)", state, detail, status)
         except Exception:
             log.exception("could not tell ArenaSweats: %s %s", state, detail)
+        finally:
+            if alone:
+                self.beside.release()
         if waiting:
             self.server.pace = self.server.pace or waiting
 
@@ -3105,6 +3184,7 @@ class Collector:
     def refresh_policy(self, first=False):
         self.policy_at = self.now()
         status, data, _ = self.server.call("GET", "/v1/policy")
+        self.heard(status == 200)
         if status == 200:
             self.apply_policy(data)
             if first:
@@ -3208,7 +3288,8 @@ class Collector:
           off: [seconds of collecting without match lists, because the League client or the PC was short of memory
             (paused is not in it); the limits that did it (see MemoryLimit): 1 the League client's, 2 the PC's, 3 both]
         And what may use up the PC's memory (Windows only, as far as Windows says; whole MB):
-          memory: private memory of [this program, the League client (LeagueClient), its window programs]
+          memory: private memory of [this program (its window and dancer included), the League client (LeagueClient),
+            its window programs]
           peak: the most private memory that [this program, the League client] used at a look (every WATCH_SECONDS)
             since the last report
           client: [minutes the client has run; and since this program connected to it, the match lists it fetched
@@ -3296,7 +3377,8 @@ class Collector:
             self.status()
             log.info("match types seen in match lists: %s", dict(self.modes.most_common()))
         if self.test_run:
-            path = write_report(self.data_dir, self.store, (self.me or "none")[:8])
+            path = self.report_path = write_report(self.data_dir, self.store, (self.me or "none")[:8])
+            self.notify()
             self.say("Test run finished. Please send this one file back:")
             self.say("  " + path)
 
@@ -3480,7 +3562,14 @@ def _console_timed_input(seconds):
             time.sleep(0.05)
 
 
-def offer_update(base_url, check=None, ask=timed_input, spawn=subprocess.Popen):
+def start_new_program(command):
+    """Start the new program. It has this one's name, so PyInstaller would take it for a part of this one and have it
+    use the files this one unpacked, which are deleted as this one ends. PYINSTALLER_RESET_ENVIRONMENT makes it unpack
+    its own. (Programs up to 0.3.12 start it without this: see start_hook.py.)"""
+    subprocess.Popen(command, env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"))
+
+
+def offer_update(base_url, check=None, ask=timed_input, spawn=start_new_program):
     """When ArenaSweats has a newer collector, ask whether to update; on yes, or no answer within ANSWER_SECONDS,
     install and start it. Returns True when the new version was started (this one should then stop). `check`: the
     update check that is already on its way (check_early); without one, it checks now."""
@@ -3503,6 +3592,8 @@ def offer_update(base_url, check=None, ask=timed_input, spawn=subprocess.Popen):
         return False
     print("A new version of the collector is available: %s (you have %s)." % (release["version"], VERSION))
     print("有新版本的采集器：%s（当前 %s）。" % (release["version"], VERSION))
+    if window:
+        window.offered = release["version"]
     try:
         answer = ask("Update now? 现在更新？ [Y/n]  No answer = update / 不回答即更新: ")
     except (EOFError, KeyboardInterrupt):
@@ -3515,9 +3606,11 @@ def offer_update(base_url, check=None, ask=timed_input, spawn=subprocess.Popen):
         print("Keeping version %s." % VERSION)
         return False
     print("Downloading %s ..." % release["version"])
+    starts_with("updating")
     try:
         install_update(release, sys.executable)
     except (OSError, ValueError, http.client.HTTPException) as error:
+        starts_with("starting")
         print("The update did not work (%s). Carrying on with version %s." % (error, VERSION))
         return False
     print("Updated to %s. Starting it ..." % release["version"])
@@ -3568,8 +3661,10 @@ def become_admin(argv, sleep=time.sleep):
     if game_running():
         print(both("A match is on, and Windows' permission box would cover it: the collector waits until it ends.",
                    "正在进行一局游戏，Windows 的权限窗口会挡住它：采集器等这局结束后再继续。", 0))
+        starts_with("paused")
         while game_running():
             sleep(5)
+        starts_with("starting")
     return start_elevated(list(argv) + ["--elevated"])
 
 
@@ -3582,34 +3677,68 @@ def remove_old_program():
         pass
 
 
-def load_config(folder):
-    """config.json beside the program may hold: server, key, league_dir, and admin (true: the person chose to have
-    it start as administrator, see ask_admin)."""
+def read_config(folder):
+    """config.json beside the program may hold: server, key, league_dir, admin (true: the person chose to have it start
+    as administrator, see ask_admin), and the window's choices: lang ("en" or "zh"), dancer (a champion's id), dancer_on
+    (false: no dancer), dancer_at (where it was dragged to, see DesktopDancer) and dancers_dir (see --dancers-dir).
+    Raises OSError or ValueError when it is there and cannot be used."""
     try:
         with open(os.path.join(folder, "config.json"), "r", encoding="utf-8-sig") as handle:
             config = json.load(handle)
-        return config if isinstance(config, dict) else {}
+    except FileNotFoundError:
+        return {}
+    if not isinstance(config, dict):
+        raise ValueError("it does not hold settings")
+    return config
+
+
+def load_config(folder):
+    """read_config, but empty when it cannot be used."""
+    try:
+        return read_config(folder)
     except (OSError, ValueError):
         return {}
 
 
-def save_config(**values):
-    """Keep `values` in config.json beside the program; a value of None removes that setting."""
-    folder = program_dir()
-    config = load_config(folder)
-    config.update(values)
-    config = {name: value for name, value in config.items() if value is not None}
+def write_file(path, data):
+    """Write a whole file, or leave the one that is there as it was: the new one only gets its name once all of it is
+    on the disk."""
+    part = "%s.%d.part" % (path, threading.get_ident())
     try:
-        with open(os.path.join(folder, "config.json"), "w", encoding="utf-8") as handle:
-            json.dump(config, handle, indent=2, ensure_ascii=False)
-    except OSError as error:
+        with open(part, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(part, path)
+    finally:
+        if os.path.exists(part):
+            os.remove(part)
+
+
+config_lock = threading.Lock()      # the window saves its choices while the collector may save its key
+
+
+def save_config(careful=False, **values):
+    """Keep `values` in config.json beside the program; a value of None removes that setting. `careful` (for the window's
+    choices): when config.json is there and cannot be read, it stays as it is, as the key in it is worth more."""
+    folder = program_dir()
+    try:
+        with config_lock:
+            config = read_config(folder) if careful else load_config(folder)
+            config.update(values)
+            config = {name: value for name, value in config.items() if value is not None}
+            write_file(os.path.join(folder, "config.json"),
+                       json.dumps(config, indent=2, ensure_ascii=False).encode())
+    except (OSError, ValueError) as error:
         log.warning("could not save config.json: %s", error)
+        call_attention()
+        reason = getattr(error, "strerror", None) or error
         print(both("Could not save config.json beside the program (%s). The collector carries on, but next time\n"
                    "it will not remember this. Move ArenaSweatsCollector.exe into a folder of its own that you can\n"
                    "write to."
-                   % (error.strerror or error),
+                   % reason,
                    "无法在程序旁边保存 config.json（%s）。采集器会继续运行，但下次启动时不会记得这次的设置。"
-                   "请把 ArenaSweatsCollector.exe 移到一个你可以写入的单独文件夹。" % (error.strerror or error), 0))
+                   "请把 ArenaSweatsCollector.exe 移到一个你可以写入的单独文件夹。" % reason, 0))
 
 
 def set_quick_edit(on):
@@ -3660,8 +3789,8 @@ def lock_single_instance():
 
 
 def answerable():
-    """Whether somebody can answer a question in the window (the console check the start-up questions use)."""
-    return bool(sys.stdin and sys.stdin.isatty())
+    """Whether somebody can answer the start-up questions: in the collector's window, or in a console."""
+    return window is not None or bool(sys.stdin and sys.stdin.isatty())
 
 
 def is_elevated():
@@ -3715,6 +3844,2024 @@ def export(data_dir, target):
     print("Wrote %d matches to %s" % (count, target))
 
 
+# ---------------------------------------------------------------------------
+# The window: what the collector is doing, what it has collected, the start-up questions and, behind "?", the lines a
+# console would show. And the dancer: a champion in a corner of the desktop. tkinter, from the standard library, is
+# only loaded for the window.
+# ---------------------------------------------------------------------------
+window = None           # the collector's window while it is open (Window); None: the console
+windows_made = []       # kept to the end: Tk ends the whole program when a window is cleaned up in another thread
+TICK_MS = 500           # how often the window looks at what the collector told it
+ME_SECONDS = 60         # how often it asks ArenaSweats for this install's numbers (GET /v1/me) at most,
+ME_LOOK_SECONDS = 2     # ... and how often it looks whether it is time
+FAILING_AFTER = 3       # match-history requests failed in a row before it says that the client does not reply
+WARM_SECONDS = 600      # with nothing collected yet, it says "warming up" for this much of collecting at most
+CLEAR_SECONDS = 30      # the dancer goes when the client has not said for this long that you are not playing
+CHART_MINUTES = 60      # minutes in the chart, with its moving end
+LEVELS = (0, 100, 1000, 5000)   # matches collected in this run from which each of FACES is shown
+FACES = ("smile", "fire", "cool", "stars")
+
+# What the window says. For each state: its light ("go": it collects; "wait": it waits by itself, and nothing needs
+# doing; "act": you have to do something), what the dancer does ("dance", "death" again and again, None: it is not
+# there), then the words and the line under them, in English and in Chinese. It collects in those with "dance".
+STATES = {
+    "starting": ("wait", None, "STARTING", "", "正在启动", ""),
+    "updating": ("wait", None, "UPDATING", "", "正在更新", ""),
+    "asking": ("wait", None, "YES OR NO?", "", "请选择", ""),
+    "first": ("go", "dance", "WARMING UP", "", "准备中", ""),
+    "collecting": ("go", "dance", "COLLECTING", "", "采集中", ""),
+    "fast": ("go", "dance", "FAST MODE", "", "快速采集中", ""),
+    "lists_paused": ("act", "dance", "RESTART LEAGUE", "WHEN IT SUITS YOU", "请重启客户端", "方便时再重启即可"),
+    "low_memory": ("act", "dance", "CLOSE SOME APPS", "OR RESTART LEAGUE", "请关闭一些程序", "或重启客户端"),
+    "paused": ("wait", None, "PAUSED", "", "已暂停", ""),
+    "paused_back": ("act", None, "PAUSED", "GO BACK TO THE LOBBY", "已暂停", "请回到房间或主页"),
+    "not_ready": ("wait", None, "LEAGUE IS LOADING", "", "客户端未就绪", ""),
+    "no_league": ("act", "death", "OPEN LEAGUE", "", "请打开英雄联盟", ""),
+    "login": ("act", "death", "LOG IN", "", "请登录", ""),
+    "no_client": ("wait", None, "FINDING LEAGUE", "", "正在连接客户端", ""),
+    "admin": ("act", "death", "NEEDS ADMIN", "CLOSE, REOPEN, CLICK YES", "需要管理员", "关闭后重新打开，选“是”"),
+    "failing": ("wait", "death", "NO REPLY YET", "", "客户端无响应", ""),
+    "offline": ("wait", "death", "OFFLINE", "", "离线", ""),
+    "switched_off": ("wait", None, "ON A BREAK", "", "暂时停用", ""),
+    "retrying": ("wait", "death", "TRYING AGAIN", "", "稍后重试", ""),
+    "stopped": ("act", "death", "STOPPED", "START ME AGAIN", "已停止", "请重新启动采集器"),
+    "failed": ("act", "death", "STOPPED", "SEE ? FOR WHY", "已停止", "原因见“?”"),
+    "test_done": ("act", "death", "TEST DONE", "SEND THE FILE: SEE ?", "测试完成", "请发回文件，见“?”"),
+}
+NEWS = {"en": "NEW MESSAGE: SEE ?", "zh": "有新消息，见“?”"}     # the line when there is something to read (call_attention)
+# The start-up questions: what Enter answers (as in the console), then in each language the title and two lines. (The
+# update's is which version it is and which comes.)
+QUESTIONS = {
+    "admin": ("n", {"en": ("RUN AS ADMIN?", "LEAGUE IN CHINA NEEDS IT.", "YES IS REMEMBERED."),
+                    "zh": ("管理员运行？", "国服英雄联盟需要。", "选“是”会被记住。")}),
+    "update": ("y", {"en": ("UPDATE NOW?", "%s > %s", ""), "zh": ("现在更新？", "%s > %s", "")}),
+    "fast": ("n", {"en": ("FAST MODE?", FAST_SPEEDUP + "X FASTER. BETA: ONLY FOR", "ACCOUNTS THAT DON'T MATTER."),
+                   "zh": ("开快速模式？", "快 %s 倍。测试版：" % FAST_SPEEDUP, "只用于不重要的账号。")})}
+WORDS = {
+    "en": {"title": "ArenaSweats collector", "collected": "COLLECTED", "in": "MATCHES IN", "all": "ALL TIME",
+           "best": "BEST DAY", "rate": "/MIN", "dancer": "DANCER", "none": "NONE YET", "switch": "中文",
+           "yes": "YES", "no": "NO",
+           "about": "Reads Arena match history from your own League client, read-only, and shares it with ArenaSweats.\n"
+                    "Open source, MIT licence: "},
+    "zh": {"title": "ArenaSweats 采集器", "collected": "采集场数", "in": "用时", "all": "总计", "best": "单日最高",
+           "rate": "场/分", "dancer": "小人", "none": "暂无", "switch": "EN", "yes": "是", "no": "否",
+           "about": "从你自己的英雄联盟客户端读取斗魂竞技场的对局记录（只读不改），并分享给 ArenaSweats。\n"
+                    "开源，MIT 许可证："}}
+RIOT_NOTICE = (
+    "ArenaSweats isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone "
+    "officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are "
+    "trademarks or registered trademarks of Riot Games, Inc. The dancing champions are Riot Games' art.",
+    "ArenaSweats 未获得 Riot Games 的认可，不代表 Riot Games 或任何正式参与制作或管理 Riot Games 产品的人员的观点或意见。"
+    "Riot Games 及所有相关产品均为 Riot Games, Inc. 的商标或注册商标。跳舞的英雄是 Riot Games 的美术作品。")
+DEMO_STATES = tuple(name for name in STATES if name != "asking") + tuple("ask_" + kind for kind in QUESTIONS)
+# The pauses that end by themselves, as phase_code gives them. The others end once you are back in the lobby or on the
+# home screen. (phase_status_...: the client does not say whether you are playing.)
+PASSING = {phase_code(200, phase) for phase, (_, _, ends) in PAUSE_STATES.items() if ends != "back"}
+
+
+def situation(facts):
+    """What the window says (a key of STATES) about a Collector that runs, from its facts()."""
+    state, detail = facts["state"], facts["detail"]
+    if not facts["connected"]:
+        if facts["note"] and state in ("waiting_for_client", "client_unreachable"):
+            return facts["note"]
+        if state == "starting" and facts["reachable"] is False:
+            return "offline"            # (it signs up with ArenaSweats before it looks for League)
+        # (no_client also as the client has just closed or stopped answering: it is looked for again within 10 seconds)
+        return {"starting": "starting", "retrying": "retrying", "waiting_for_client": "no_league"}.get(state, "no_client")
+    if state == "paused":
+        if facts["resuming"] or detail in PASSING:
+            return "paused"
+        return "not_ready" if detail.startswith("phase_status_") else "paused_back"
+    if facts["reachable"] is False and (facts["full"] or not facts["work"]):
+        return "offline"                # (until then it goes on with what ArenaSweats handed out, and keeps the matches)
+    if state == "switched_off" or facts["full"]:
+        return "switched_off"
+    if facts["failures"] >= FAILING_AFTER:
+        return "failing"
+    if facts["lists_off"]:              # (whatever the state says: it also changes for other reasons)
+        return "lists_paused" if "league_memory" in facts["lists_off"] else "low_memory"
+    return "fast" if facts["fast"] else "collecting"
+
+
+def starts_with(name):
+    """Before there is a Collector: what the window, if there is one, says (a key of STATES)."""
+    if window:
+        window.begins = name
+
+
+def asking(kind):
+    """How a start-up question (a key of QUESTIONS) is asked: in the window when there is one, else in the console."""
+    return {"ask": window.asker(kind)} if window else {}
+
+
+def call_attention():
+    """There is something to read in the details: the window, if there is one, says so until they are opened."""
+    if window:
+        window.unread = True
+
+
+def data_folder(opts):
+    """Where collected data, the log and the dancers are kept: --data-dir, or "data" beside the program."""
+    return os.path.abspath(opts.data_dir or os.path.join(program_dir(), "data"))
+
+
+def is_whole(value, low, high):
+    return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+
+
+def read_me(data):
+    """(all matches this install has sent, the most on one day) from GET /v1/me. None for a number that is missing
+    (the best day, from an older ArenaSweats) or that cannot be right."""
+    return tuple(value if is_whole(value, 0, 10 ** 12) else None
+                 for value in (as_dict(data).get("total"), as_dict(data).get("best_day")))
+
+
+class Rates:
+    """The run's length and its matches a minute, for the window, worked out from the number of matches so far. Each
+    whole minute fixes one point of the chart: its matches, or None (a gap) when it collected for less than half of it.
+    The chart's moving end is the last 60 seconds (last_minute)."""
+
+    def __init__(self):
+        self.minutes = deque(maxlen=CHART_MINUTES - 1)
+        self.matches = self.seconds = self.collected_for = 0    # (seconds: pauses included)
+        self.part = self.part_on = self.part_matches = 0        # the minute that is not whole yet: how much of it has
+        self.recent = deque()                                   # passed, how much of that it collected, its matches
+
+    def step(self, passed, matches, collecting):
+        """`passed` seconds have gone by. There are `matches` now, and it is collecting or not."""
+        collecting = collecting and passed < 120        # (after more than that, the PC has slept)
+        new, self.matches = matches - self.matches, matches
+        self.part_matches += new
+        while passed > 0:
+            part = min(passed, 60 - self.part)
+            passed -= part
+            self.seconds += part
+            self.part += part
+            if collecting:
+                self.part_on += part
+                self.collected_for += part
+            if self.part >= 60:
+                self.minutes.append(self.part_matches if self.part_on >= 30 else None)
+                self.part = self.part_on = self.part_matches = 0
+        if new:
+            self.recent.append((self.seconds, new))
+        while self.recent and self.recent[0][0] <= self.seconds - 60:
+            self.recent.popleft()
+
+    def last_minute(self):
+        return sum(matches for _, matches in self.recent)
+
+
+# ---- the dancer -------------------------------------------------------------------------------------------------
+# ArenaSweats serves a manifest at DANCERS + "manifest.json":
+#   {"version": 2, "champions": [{"id": "Teemo", "name_en": "Teemo", "name_zh": "提莫", "file": "Teemo.dancer",
+#     "bytes": 1112068, "sha256": "3647df..."}]}
+# Only the chosen champion's file is downloaded, and kept in the data folder. It is checked against its size and
+# SHA-256 whenever it is read. None of them is in this program or its repository.
+DANCERS = "/dancers/"
+MAX_DANCER_BYTES = 8 * 1024 * 1024
+MAX_DANCER_PIXELS = 40 * 1024 * 1024    # of all a champion's frames together (a byte each)
+Champion = namedtuple("Champion", "id name_en name_zh file bytes sha256")       # one in the manifest
+Dancer = namedtuple("Dancer", "width height scenes colours pixels")             # what is in its file: see read_dancer
+Scene = namedtuple("Scene", "fps hold frames")      # hold: seconds the last frame stays; frames: (x, y, width, height, start)
+
+
+def read_manifest(data):
+    """[Champion] from a dancers' manifest, checked. Raises ValueError when it is not one."""
+    champions = [Champion(*(as_dict(item).get(name) for name in Champion._fields))
+                 for item in as_list(as_dict(data).get("champions"))[:200]]
+    if as_dict(data).get("version") != 2 or not champions or not all(
+            all(isinstance(text, str) for text in (one.id, one.name_en, one.name_zh, one.file, one.sha256))
+            and re.fullmatch(r"[A-Za-z0-9_]{1,40}", one.id) and re.fullmatch(r"[A-Za-z0-9_]{1,64}\.dancer", one.file)
+            and all(0 < len(name) <= 40 and name.isprintable() for name in (one.name_en, one.name_zh))
+            and is_whole(one.bytes, 1, MAX_DANCER_BYTES) and re.fullmatch(r"[0-9a-f]{64}", one.sha256)
+            for one in champions):
+        raise ValueError("the dancers' manifest is not usable")
+    return champions
+
+
+def dancers_on_offer(folder, base, kept):
+    """[Champion]: from `folder` (--dancers-dir) when given, else from ArenaSweats at `base`. ArenaSweats' manifest is
+    kept in the folder `kept`, for when there is no `base` (the demo) or no answer. Raises OSError or ValueError."""
+    path = os.path.join(folder or kept, "manifest.json")
+    if not folder and (base or not os.path.isfile(path)):
+        try:
+            if not base:
+                raise ValueError("none are kept on this computer")
+            status, body, _ = request_url(base + DANCERS + "manifest.json", timeout=15,
+                                          headers={"User-Agent": "arenasweats-collector/" + VERSION})
+            if status != 200:
+                raise ValueError("ArenaSweats answered with status %d" % status)
+            champions = read_manifest(parse_json(body))
+        except (OSError, ValueError):
+            if not os.path.isfile(path):
+                raise
+        else:
+            os.makedirs(kept, exist_ok=True)
+            write_file(path, body)
+            return champions
+    with open(path, "rb") as handle:
+        return read_manifest(parse_json(handle.read().decode("utf-8-sig")))
+
+
+def check_dancer(champion, packed):
+    """Raise ValueError unless `packed` is the file the manifest names."""
+    if len(packed) != champion.bytes or hashlib.sha256(packed).hexdigest() != champion.sha256:
+        raise ValueError("%s is not the file its manifest names" % champion.file)
+
+
+def dancer_path(champion, folder, base, kept):
+    """Where a champion's file is (see dancers_on_offer). When `kept` does not hold the one the manifest names, it is
+    downloaded, and checked before it is kept. Raises OSError or ValueError when there is none."""
+    path = os.path.join(folder or kept, champion.file)
+    if not folder:
+        try:
+            with open(path, "rb") as handle:
+                check_dancer(champion, handle.read(champion.bytes + 1))
+        except (OSError, ValueError):
+            if not base:
+                raise
+            status, body, _ = request_url("%s%s%s?v=%s" % (base, DANCERS, champion.file, champion.sha256[:12]),
+                                          headers={"User-Agent": "arenasweats-collector/" + VERSION},
+                                          limit=champion.bytes + 1)
+            if status != 200:
+                raise ValueError("%s: ArenaSweats answered with status %d" % (champion.file, status))
+            check_dancer(champion, body)
+            os.makedirs(kept, exist_ok=True)
+            write_file(path, body)
+    return path
+
+
+def read_dancer(path, champion):
+    """A champion's frames from its file, checked (see check_dancer). A frame is a rectangle in the champion's box, one
+    byte per pixel (which of 256 colours), from `start` on in `pixels`; a colour is blue, green, red, alpha, the first
+    three already multiplied by alpha. Raises OSError, EOFError, lzma.LZMAError, KeyError, TypeError or ValueError when
+    it cannot be used."""
+    with open(path, "rb") as handle:
+        packed = handle.read(champion.bytes + 1)
+    check_dancer(champion, packed)
+    with lzma.open(io.BytesIO(packed)) as source:
+        data = json.loads(source.readline(1 << 20))
+        width, height, scenes, total = data["width"], data["height"], {}, 0
+        if not (data["version"] == 1 and 16 <= width <= 1024 and 16 <= height <= 1024):
+            raise ValueError("%s is not a dancer this version can show" % champion.file)
+        for name in ("dance", "death"):
+            scene = data["scenes"][name]
+            if not (1 <= scene["fps"] <= 60 and 0 <= scene["hold"] <= 30 and 1 <= len(scene["frames"]) <= 1000):
+                raise ValueError("%s: its %s is not usable" % (champion.file, name))
+            for x, y, wide, high, start in scene["frames"]:
+                if not (0 <= x < x + wide <= width and 0 <= y < y + high <= height and
+                        0 <= start <= MAX_DANCER_PIXELS - wide * high):
+                    raise ValueError("%s: a frame of its %s is not usable" % (champion.file, name))
+                total = max(total, start + wide * high)
+            scenes[name] = Scene(scene["fps"], scene["hold"], scene["frames"])
+        colours, pixels, at = source.read(1024), bytearray(total), 0
+        while at < total:               # (a piece at a time, so that they are never in memory twice)
+            piece = source.read(min(1 << 20, total - at))
+            if not piece:
+                raise ValueError("%s ends too early" % champion.file)
+            pixels[at:at + len(piece)] = piece
+            at += len(piece)
+    return Dancer(width, height, scenes, colours, pixels)
+
+
+def read_place(value):
+    """Where the dancer was dragged to, (x, y), as it is kept in config.json. None: nowhere, or it cannot be right."""
+    good = isinstance(value, list) and len(value) == 2 and all(is_whole(part, -10 ** 5, 10 ** 5) for part in value)
+    return tuple(value) if good else None
+
+
+class DesktopDancer:
+    """The champion in the bottom right corner of the main screen, just above the taskbar, or where it was dragged to.
+    A window of its own, with smooth edges (each pixel has its own transparency: UpdateLayeredWindow), that never takes
+    the focus, and that is neither in the taskbar nor in Alt+Tab. Clicks on its empty parts go to what is behind it.
+    The champion itself can be dragged, with nothing but the mouse messages Windows sends to this window. It is above
+    ordinary windows, but never above a game or another fullscreen program: while one is shown (in_the_way), the
+    game's program runs (`game`), or `allowed` says no, there is no window at all, and nothing is drawn.
+
+    Use it from any thread: show(path, champion, "dance" or "death"), show(None) for no dancer (its frames are then
+    freed), and close(). It works in a thread of its own, so that it stays smooth while the collector or its window is
+    busy. When something fails, it says so (`say`), once, and is not there. A file that cannot be used is tried again
+    at the next show().
+    `allowed` (asked for every frame) and `game` (every GAME_SECONDS while it is shown) are called in that thread.
+    `place` is where its bottom centre, where it stands, was dropped last (None: never, it is in the corner): the same
+    for every champion. It only changes as the champion is dropped. All this thread's places are in pixels at 100%
+    scaling (see prepare)."""
+    LOOK_SECONDS = 0.25         # how often it looks for fullscreen programs (and at once when another window comes in front)
+    HIDDEN_SECONDS = 1.0        # ... and while it is hidden
+    GAME_SECONDS = 2.0
+    DRAG_SECONDS = 0.005        # how often it looks for the mouse's messages while it is dragged (otherwise: every frame)
+    AGAIN_SECONDS = 60          # after something failed
+    REACH = 200                 # this much above its place, and half of it on either side, stays on one screen, above
+                                # the taskbar: half of a champion or more, in every frame of its dance (3 champions)
+    # What Windows says about the user: not there, busy or a fullscreen program, a fullscreen game, presenting, a
+    # fullscreen app (1, 2, 3, 4, 7). Left out: 5 (nothing special) and 6 (quiet hours).
+    AWAY = (1, 2, 3, 4, 7)
+    # Windows' own windows that can be as large as the screen: the desktop, the Start menu and its like, Alt+Tab.
+    SHELL = ("Progman", "WorkerW", "#32769", "Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow")
+
+    def __init__(self, say, allowed=lambda: True, game=lambda: False, place=None):
+        self.say, self.allowed, self.game, self.place = say, allowed, game, place
+        self.wanted, self.closing = None, False
+        self.window = self.dc = self.bitmap = self.said = self.kind = None
+        self.grip = self.dragged = None     # while it is dragged: where the mouse holds it, and where it is by now
+        self.looking = False                # it looks at what is behind it (in_the_way)
+        self.game_on, self.game_looked = False, float("-inf")
+        self.drawn_frames = 0               # (how many it has drawn, for tests)
+        self.wake = threading.Event()
+        self.thread = threading.Thread(target=self.run, name="dancer", daemon=True)
+        self.thread.start()
+
+    def show(self, path, champion=None, scene="dance"):
+        self.wanted = (path, champion, scene) if path else None
+        self.wake.set()
+
+    def close(self):
+        self.closing = True
+        self.wake.set()
+        self.thread.join(5)
+
+    # -- everything below happens in the dancer's own thread -----------------------------------------------------
+    def run(self):
+        try:
+            self.prepare()
+            self.dance()
+        except Exception as error:      # (nothing that goes wrong here may touch the collector)
+            self.failed(error)
+        finally:
+            self.attempt(self.hide)
+            if self.kind:
+                self.attempt(self.user.UnregisterClassW, self.kind, self.program)
+
+    def dance(self):
+        shown = dancer = front = None
+        began = looked = 0.0
+        while True:
+            self.wake.clear()
+            if self.closing:
+                return
+            wanted = self.wanted
+            if wanted != shown:
+                if not (wanted and shown and wanted[:2] == shown[:2] and dancer):
+                    self.hide()
+                    dancer = None       # (so that two champions are never in memory at once)
+                    dancer = wanted and self.attempt(read_dancer, *wanted[:2])
+                shown, began = wanted, time.perf_counter()
+            if not dancer:
+                shown = None
+                self.wake.wait()
+                continue
+            now, foreground, allowed = time.perf_counter(), self.user.GetForegroundWindow(), self.allowed()
+            if not (self.window and allowed and foreground == front and now - looked < self.LOOK_SECONDS):
+                front, looked = foreground, now
+                away = not allowed or self.attempt(self.in_the_way, dancer, front)
+                if away is not False:
+                    self.hide()
+                    self.wake.wait(self.AGAIN_SECONDS if away is None else self.HIDDEN_SECONDS)
+                    continue
+            scene = dancer.scenes[shown[2]]
+            if not self.window:
+                began = now
+            turn = int((now - began) * scene.fps)       # (by the clock: when the PC is busy it leaves frames out)
+            at = min(turn % (len(scene.frames) + round(scene.hold * scene.fps)), len(scene.frames) - 1)
+            if self.attempt(self.draw, dancer, scene.frames[at]) is None:
+                self.hide()
+                self.wake.wait(self.AGAIN_SECONDS)
+                continue
+            time.sleep(min(max(began + (turn + 1) / scene.fps - time.perf_counter(), 0.001),
+                           self.DRAG_SECONDS if self.grip else 0.1))
+
+    def attempt(self, work, *given):
+        """What `work` gives back, or None (and it is said) when it fails."""
+        try:
+            return work(*given)
+        except Exception as error:
+            self.failed(error)
+            return None
+
+    def failed(self, error):
+        text = "%s: %s" % (type(error).__name__, error)
+        if text != self.said:
+            self.said = text
+            self.say(text)
+
+    def prepare(self):
+        self.user, self.gdi = ctypes.WinDLL("user32", use_last_error=True), ctypes.WinDLL("gdi32", use_last_error=True)
+        self.shell, kernel = ctypes.WinDLL("shell32"), ctypes.WinDLL("kernel32")
+        handle, number, text, anything = wintypes.HANDLE, ctypes.c_int, wintypes.LPCWSTR, ctypes.c_void_p
+        wide, long = ctypes.c_size_t, ctypes.c_ssize_t      # WPARAM, LPARAM
+        for library, name, result, *takes in (
+                (self.user, "GetForegroundWindow", handle), (self.user, "WindowFromPoint", handle, wintypes.POINT),
+                (self.user, "GetAncestor", handle, handle, wintypes.UINT),
+                (self.user, "GetWindowLongW", wintypes.LONG, handle, number),
+                (self.user, "GetClassNameW", number, handle, wintypes.LPWSTR, number),
+                (self.user, "GetWindowRect", wintypes.BOOL, handle, anything),
+                (self.user, "MonitorFromWindow", handle, handle, wintypes.DWORD),
+                (self.user, "MonitorFromPoint", handle, wintypes.POINT, wintypes.DWORD),
+                (self.user, "GetMonitorInfoW", wintypes.BOOL, handle, anything),
+                (self.user, "SystemParametersInfoW", wintypes.BOOL, wintypes.UINT, wintypes.UINT, anything, wintypes.UINT),
+                (self.user, "LoadCursorW", handle, handle, anything),
+                (self.user, "RegisterClassW", wintypes.ATOM, anything),
+                (self.user, "UnregisterClassW", wintypes.BOOL, text, handle),
+                (self.user, "CreateWindowExW", handle, wintypes.DWORD, text, text, wintypes.DWORD, number, number, number,
+                 number, handle, handle, handle, anything),
+                (self.user, "DefWindowProcW", long, handle, wintypes.UINT, wide, long),
+                (self.user, "UpdateLayeredWindow", wintypes.BOOL, handle, handle, anything, anything, handle, anything,
+                 wintypes.DWORD, anything, wintypes.DWORD),
+                (self.user, "ShowWindow", wintypes.BOOL, handle, number),
+                (self.user, "SetCapture", handle, handle), (self.user, "ReleaseCapture", wintypes.BOOL),
+                (self.user, "DestroyWindow", wintypes.BOOL, handle),
+                (self.user, "PeekMessageW", wintypes.BOOL, anything, handle, wintypes.UINT, wintypes.UINT, wintypes.UINT),
+                (self.user, "DispatchMessageW", long, anything),
+                (self.gdi, "CreateCompatibleDC", handle, handle),
+                (self.gdi, "CreateDIBSection", handle, handle, anything, wintypes.UINT, anything, handle, wintypes.DWORD),
+                (self.gdi, "SelectObject", handle, handle, handle), (self.gdi, "DeleteObject", wintypes.BOOL, handle),
+                (self.gdi, "DeleteDC", wintypes.BOOL, handle), (kernel, "GetModuleHandleW", handle, text),
+                (self.shell, "SHQueryUserNotificationState", ctypes.c_long, anything)):
+            function = getattr(library, name)
+            function.restype, function.argtypes = result, takes
+        # In this thread, 100% scaling counts as the size of everything, and Windows enlarges the window to the screen's
+        # own scaling (125%, 150%) as it shows it: that costs nothing here. It gives the mouse's and the screens' places
+        # in the same way. (Windows 10 from 2016 on; before, the champion is smaller at such a scaling.)
+        if hasattr(self.user, "SetThreadDpiAwarenessContext"):
+            self.user.SetThreadDpiAwarenessContext(ctypes.c_void_p(-1))         # DPI_AWARENESS_CONTEXT_UNAWARE
+        procedure = ctypes.WINFUNCTYPE(long, handle, wintypes.UINT, wide, long)
+
+        class WindowClass(ctypes.Structure):        # WNDCLASSW
+            _fields_ = [("style", wintypes.UINT), ("procedure", procedure), ("extra", number * 2), ("program", handle),
+                        ("icon", handle), ("cursor", handle), ("back", handle), ("menu", text), ("name", text)]
+
+        self.procedure = procedure(self.message)    # (Windows calls it as long as there is a window: it is kept with self)
+        self.program = kernel.GetModuleHandleW(None)
+        kind = WindowClass(0, self.procedure, (0, 0), self.program, None, self.user.LoadCursorW(None, 32646),
+                           None, None, "ArenaSweatsDancer%d" % threading.get_ident())       # (32646: IDC_SIZEALL)
+        if not self.user.RegisterClassW(ctypes.byref(kind)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        self.kind = kind.name
+
+    def corner(self, dancer):
+        """The box's top left corner: where it is being dragged; with its bottom centre where it was dropped; or at the
+        bottom right of the main screen, without its taskbar (its work area), also when the place where it was dropped
+        is on no screen now."""
+        if self.dragged:
+            return self.dragged
+        place = self.place and self.within_reach(*self.place)
+        if place:
+            return place[0] - dancer.width // 2, place[1] - dancer.height
+        area = wintypes.RECT()
+        if not self.user.SystemParametersInfoW(0x30, 0, ctypes.byref(area), 0):         # SPI_GETWORKAREA
+            raise ctypes.WinError(ctypes.get_last_error())
+        return area.right - dancer.width, area.bottom - dancer.height
+
+    def within_reach(self, x, y, nearest=0):
+        """A place, moved so that REACH around it is in its screen's work area. None when it is on no screen (unless
+        `nearest` is 2: then the nearest one is taken), or on one that is too small."""
+        half, screen = self.REACH // 2, (wintypes.LONG * 10)(40)    # MONITORINFO: its size, the screen, its work area, flags
+        monitor = self.user.MonitorFromPoint(wintypes.POINT(x, y - half), nearest)
+        if not (monitor and self.user.GetMonitorInfoW(monitor, screen)):
+            return None
+        left, top, right, bottom = screen[5:9]
+        if min(right - left, bottom - top) < self.REACH:
+            return None
+        return min(max(x, left + half), right - half), min(max(y, top + self.REACH), bottom)
+
+    def in_the_way(self, dancer, front):
+        """Whether a game or another fullscreen program is shown. Windows says so; or the window in front, or one of
+        those behind the dancer (at nine points; a game may stay open on this screen while another one is used), covers
+        its whole screen; or the game's program runs."""
+        state = ctypes.c_int()
+        if self.shell.SHQueryUserNotificationState(ctypes.byref(state)) == 0 and state.value in self.AWAY:
+            return True
+        left, top = self.corner(dancer)
+        right, bottom = left + dancer.width - 1, top + dancer.height - 1
+        self.looking = True             # (its own window lets these through to what is behind it: see message)
+        try:
+            behind = {self.user.WindowFromPoint(wintypes.POINT(x, y))
+                      for x in (left, (left + right) // 2, right) for y in (top, (top + bottom) // 2, bottom)}
+        finally:
+            self.looking = False
+        if self.window and self.window in behind:       # (never seen; without this, a game behind it would be missed)
+            raise OSError("Windows does not say what is behind the dancer")
+        if any(self.covers_screen(window) for window in behind | {front} if window):
+            return True
+        if time.perf_counter() - self.game_looked >= self.GAME_SECONDS:
+            self.game_on, self.game_looked = bool(self.game()), time.perf_counter()
+        return self.game_on
+
+    def covers_screen(self, window):
+        window = self.user.GetAncestor(window, 2) or window         # GA_ROOT: the whole window, not a part of it
+        name = ctypes.create_unicode_buffer(64)
+        self.user.GetClassNameW(window, name, 64)
+        if name.value in self.SHELL or self.user.GetWindowLongW(window, -16) & 0xC00000 == 0xC00000:
+            return False            # (one with a title bar is an ordinary window, as large as the screen it may be)
+        mine, screen = wintypes.RECT(), (wintypes.LONG * 10)(40)
+        if not (self.user.GetWindowRect(window, ctypes.byref(mine)) and
+                self.user.GetMonitorInfoW(self.user.MonitorFromWindow(window, 2), screen)):
+            return False            # (it has just been closed)
+        return mine.left <= screen[1] and mine.top <= screen[2] and mine.right >= screen[3] and mine.bottom >= screen[4]
+
+    def open(self, dancer):
+        width, height = self.size = dancer.width, dancer.height
+        self.dc, bits = self.gdi.CreateCompatibleDC(None), ctypes.c_void_p()
+        header = struct.pack("<IiiHHIIiiII", 40, width, -height, 1, 32, 0, 0, 0, 0, 0, 0)       # 32 bits, top row first
+        self.bitmap = self.gdi.CreateDIBSection(self.dc, header, 0, ctypes.byref(bits), None, 0)
+        if not self.bitmap:
+            raise ctypes.WinError(ctypes.get_last_error())
+        self.old_bitmap = self.gdi.SelectObject(self.dc, self.bitmap)
+        self.canvas = memoryview((ctypes.c_ubyte * (width * height * 4)).from_address(bits.value)).cast("B")
+        self.address = bits.value
+        self.tables = [dancer.colours[channel::4] for channel in range(4)]
+        self.room = bytearray(4 * max(frame[2] * frame[3] for scene in dancer.scenes.values() for frame in scene.frames))
+        self.frame, self.where = None, None
+        # WS_POPUP: no border. The rest: LAYERED (its own transparency: where that is complete, clicks go to what is
+        # behind), NOACTIVATE (never the focus), TOOLWINDOW (not in the taskbar or Alt+Tab), TOPMOST.
+        self.window = self.user.CreateWindowExW(0x80000 | 0x8000000 | 0x80 | 0x8, self.kind, "ArenaSweats dancer",
+                                                0x80000000, 0, 0, width, height, None, None, self.program, None)
+        if not self.window:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def draw(self, dancer, frame):
+        """Put a frame into the window (which is opened when there is none). Returns True."""
+        new = not self.window
+        if new:
+            self.open(dancer)
+        where = self.corner(dancer)
+        if frame is not self.frame or where != self.where:
+            x, y, width, height, start = frame
+            size, across = width * height, 4 * dancer.width
+            index = dancer.pixels[start:start + size]
+            for channel, table in enumerate(self.tables):
+                self.room[channel:4 * size:4] = index.translate(table)
+            ctypes.memset(self.address, 0, len(self.canvas))
+            rows, to = memoryview(self.room), y * across + 4 * x
+            for at in range(0, 4 * size, 4 * width):
+                self.canvas[to:to + 4 * width] = rows[at:at + 4 * width]
+                to += across
+            if not self.user.UpdateLayeredWindow(
+                    self.window, None, ctypes.byref(wintypes.POINT(*where)),
+                    ctypes.byref(wintypes.SIZE(dancer.width, dancer.height)), self.dc, ctypes.byref(wintypes.POINT(0, 0)), 0,
+                    b"\0\0\xff\1", 2):          # (over what is behind, by each pixel's alpha; ULW_ALPHA)
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.frame, self.where = frame, where
+            self.drawn_frames += 1
+        if new:
+            self.user.ShowWindow(self.window, 4)            # SW_SHOWNOACTIVATE
+        message = wintypes.MSG()
+        while self.user.PeekMessageW(ctypes.byref(message), None, 0, 0, 1):     # (Windows expects this of every window)
+            self.user.DispatchMessageW(ctypes.byref(message))
+        return True
+
+    def message(self, window, kind, wide, long):
+        """The window's procedure: what Windows tells it. No error may leave it."""
+        try:
+            if kind == 0x84 and self.looking:       # WM_NCHITTEST, while it looks at what is behind it
+                return -1                           # HTTRANSPARENT: Windows goes on to the window behind
+            if kind == 0x21:                        # WM_MOUSEACTIVATE
+                return 3                            # MA_NOACTIVATE: a click does not give it the focus
+            if kind in (0x200, 0x201, 0x202, 0x215):
+                self.mouse(kind, wide, *struct.unpack("hh", struct.pack("I", long & 0xFFFFFFFF)))
+                return 0
+        except Exception as error:
+            self.failed(error)
+        return self.user.DefWindowProcW(window, kind, wide, long)
+
+    def mouse(self, kind, buttons, x, y):
+        """One of the mouse's messages, with its place in the window."""
+        if kind == 0x201:                                       # WM_LBUTTONDOWN: the left button holds it here
+            self.grip = (x, y)
+            self.user.SetCapture(self.window)                   # (from now on its moves come here, wherever it goes)
+        elif self.grip and kind == 0x200 and buttons & 1:       # WM_MOUSEMOVE, with the left button down: it follows
+            where = self.where[0] + x - self.grip[0], self.where[1] + y - self.grip[1]
+            if where != self.where:
+                if not self.user.UpdateLayeredWindow(self.window, None, ctypes.byref(wintypes.POINT(*where)), None, None,
+                                                     None, 0, None, 0):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                self.where = self.dragged = where
+        elif self.grip:     # WM_LBUTTONUP, a move without the button (it was let go unseen), or WM_CAPTURECHANGED: another
+            self.let_go(True)                                   # window has taken the mouse
+
+    def let_go(self, dropped):
+        """The drag ends. When it is dropped, it stays there, moved onto a screen when too little of it is on one. (When
+        it has to hide, it comes back at its place from before.)"""
+        dragged, self.grip, self.dragged = self.dragged, None, None
+        self.user.ReleaseCapture()
+        if dropped and dragged:
+            self.place = self.within_reach(dragged[0] + self.size[0] // 2, dragged[1] + self.size[1], 2)
+
+    def hide(self):
+        """Close the window and free its picture."""
+        if self.grip:
+            self.let_go(False)
+        if self.window:
+            self.user.DestroyWindow(self.window)
+        if self.bitmap:
+            self.canvas.release()
+            self.gdi.SelectObject(self.dc, self.old_bitmap)
+            self.gdi.DeleteObject(self.bitmap)
+        if self.dc:
+            self.gdi.DeleteDC(self.dc)
+        self.window = self.bitmap = self.dc = None
+
+
+# ---- the window's letters and pictures ----------------------------------------------------------------------------
+# Everything is drawn on a grid of "units": 2 real pixels at 100% scaling, 3 at 150%, 4 at 200%. So it is always crisp,
+# and nothing is cut off at another scaling.
+BLACK, GOLD, RED, WHITE = (0, 0, 0), (215, 168, 78), (166, 75, 68), (240, 240, 240)     # the website's colours
+GLASS, DARK = (206, 170, 98), (30, 14, 12)      # the LCD, and what it shows,
+SHADOW, UNLIT = (160, 126, 64), (192, 156, 86)  # ... its shadow on the glass, and shapes that are not lit
+SHELL = [(0, (186, 66, 58)), (0.16, (160, 52, 47)), (0.55, (128, 38, 36)), (1, (84, 22, 24))]
+MENU_BACK, EDGE = (24, 10, 10), (120, 48, 44)   # (EDGE: the window's thin edge, Windows 11)
+LCD = (18, 58, 168, 140)                        # the LCD's place, width and height, in units
+DROP = ("...o...", "...o...", "..ooo..", "..owo..", ".owwoo.", ".owooo.", "oowoood", "ooooood", ".ooood.", "..ddd..")
+WET = {"o": ((250, 240, 236), 0.72), "w": (WHITE, 1), "d": ((40, 6, 12), 0.55)}
+
+
+def read_letters(text):
+    """{letter: its rows of on and off}, from a line for each letter."""
+    return {name: [[mark == "#" for mark in row] for row in rows]
+            for name, *rows in (line.split() for line in text.strip().splitlines())}
+
+
+LETTERS = read_letters("""
+A .###. #...# #...# ##### #...# #...# #...#
+B ####. #...# #...# ####. #...# #...# ####.
+C .#### #.... #.... #.... #.... #.... .####
+D ####. #...# #...# #...# #...# #...# ####.
+E ##### #.... #.... ####. #.... #.... #####
+F ##### #.... #.... ####. #.... #.... #....
+G .#### #.... #.... #..## #...# #...# .####
+H #...# #...# #...# ##### #...# #...# #...#
+I ### .#. .#. .#. .#. .#. ###
+J ...## ....# ....# ....# #...# #...# .###.
+K #...# #..#. #.#.. ##... #.#.. #..#. #...#
+L #.... #.... #.... #.... #.... #.... #####
+M #...# ##.## #.#.# #.#.# #...# #...# #...#
+N #...# ##..# ##..# #.#.# #..## #..## #...#
+O .###. #...# #...# #...# #...# #...# .###.
+P ####. #...# #...# ####. #.... #.... #....
+Q .###. #...# #...# #...# #.#.# #..#. .##.#
+R ####. #...# #...# ####. #.#.. #..#. #...#
+S .#### #.... #.... .###. ....# ....# ####.
+T ##### ..#.. ..#.. ..#.. ..#.. ..#.. ..#..
+U #...# #...# #...# #...# #...# #...# .###.
+V #...# #...# #...# #...# #...# .#.#. ..#..
+W #...# #...# #...# #.#.# #.#.# ##.## #...#
+X #...# #...# .#.#. ..#.. .#.#. #...# #...#
+Y #...# #...# .#.#. ..#.. ..#.. ..#.. ..#..
+Z ##### ....# ...#. ..#.. .#... #.... #####
+0 .###. #...# #...# #...# #...# #...# .###.
+1 .#. ##. .#. .#. .#. .#. ###
+2 .###. #...# ....# ..##. .#... #.... #####
+3 ####. ....# ....# .###. ....# ....# ####.
+4 #..#. #..#. #..#. ##### ...#. ...#. ...#.
+5 ##### #.... ####. ....# ....# #...# .###.
+6 .###. #.... #.... ####. #...# #...# .###.
+7 ##### ....# ...#. ..#.. ..#.. ..#.. ..#..
+8 .###. #...# #...# .###. #...# #...# .###.
+9 .###. #...# #...# .#### ....# ....# .###.
+. . . . . . . #
+, .. .. .. .. .. .# #.
+: . . # . # . .
+! # # # # # . #
+? .###. #...# ....# ..##. ..#.. ..... ..#..
+' # # . . . . .
+- ... ... ... ### ... ... ...
+/ ..# ..# .#. .#. .#. #.. #..
+> #... .#.. ..#. ...# ..#. .#.. #...
+""")
+LETTERS[" "] = [[False] * 2] * 7
+# The bold letters that are not clear when they are only made one unit wider:
+BOLD = read_letters("""
+M ##...## ###.### ####### ##.#.## ##...## ##...## ##...##
+N ##..## ###.## ###### ##.### ##..## ##..## ##..##
+W ##...## ##...## ##...## ##.#.## ####### ###.### ##...##
+""")
+DIGITS = read_letters("""
+0 .####. ##..## ##..## ##..## ##..## ##..## ##..## ##..## .####.
+1 .##. ###. .##. .##. .##. .##. .##. .##. ####
+2 .####. ##..## ....## ....## ..###. .###.. ##.... ##.... ######
+3 .####. ##..## ....## ....## ..###. ....## ....## ##..## .####.
+4 ##..## ##..## ##..## ##..## ###### ....## ....## ....## ....##
+5 ###### ##.... ##.... #####. ....## ....## ....## ##..## .####.
+6 .####. ##..## ##.... ##.... #####. ##..## ##..## ##..## .####.
+7 ###### ....## ....## ...##. ...##. ..##.. ..##.. ..##.. ..##..
+8 .####. ##..## ##..## ##..## .####. ##..## ##..## ##..## .####.
+9 .####. ##..## ##..## ##..## .##### ....## ....## ##..## .####.
+, .. .. .. .. .. .. .. ## ## .# #.
+- .... .... .... .... #### #### .... .... ....
+""")
+# The faces the LCD shows, 32 x 32 units: a row in 8 hexadecimal digits. ("shut": the smile blinks.)
+FACE_ROWS = {
+    "smile": "000ff00000781e0000c00300030000c0060000600c000030180000181000000820000004602004064030060240100202c0f81f03"
+             "80781e0180700e0180700e01800000018000000180000001c180018341c0038241e0078260f00f06207ffe04103ffc08181ff818"
+             "0c01803006000060030000c000c0030000781e00000ff000",
+    "shut": "000ff00000781e0000c00300030000c0060000600c000030180000181000000820000004600000064000000240000002c0000003"
+            "80f81f0180300c0180000001800000018000000180000001c180018341c0038241e0078260f00f06207ffe04103ffc08181ff818"
+            "0c01803006000060030000c000c0030000781e00000ff000",
+    "fire": "000080000000c0000000e0000001f0000001f0000001f8000041fc000061fc000073fc00007f3e00007f3ec000ff1ec000fe1fe0"
+            "01fe0fe003fe0ff007fc07f007fc07f00ff807f00fc003f80f8100f80f8280780f0540780f02a0700f055070070aa8f0070550e0"
+            "038aa8e0038551c001c2a38000e1470000381c0000018000",
+    "cool": "000ff00000781e0000c00300030000c0060000600c000030180000181000000820000004600000067ffffffe7ffffffefe7ff1ff"
+            "8c7ff3f18cfe73f18cfc23f184fc27e187fc37e187f81fe1c1f00f83400000024000020260100306203c0e04101ffc08180ff818"
+            "0c00c03006000060030000c000c0030000781e00000ff000",
+    "stars": "000ff00000781e0000c00300030000c0060000600c000030184002181040020820e0070460e007065ffffffa47fe7fe2c3f81fc3"
+             "81f00f8181f81f8183b81dc1831818c18000000180000001c30000c3438001c243e007c261ffff8621ffff8410ffff0818781e18"
+             "0c300c30061c38600303c0c000c0030000781e00000ff000"}
+# The website's icon (its favicon, made 128 pixels wide with 128 colours): the only picture.
+ICON = """
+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
+"""
+
+
+class Mask:
+    """A shape in one colour on the grid, kept as runs: rows[y] = [(x, length), ...]."""
+
+    def __init__(self, grid):
+        self.h, self.w, self.rows = len(grid), max(len(row) for row in grid), []
+        for row in grid:
+            runs, start = [], None
+            for x, on in enumerate(list(row) + [False]):
+                if on and start is None:
+                    start = x
+                elif not on and start is not None:
+                    runs.append((start, x - start))
+                    start = None
+            self.rows.append(runs)
+
+
+def chinese_shapes(text, faces=("SimSun", "Microsoft YaHei")):
+    """Chinese characters as 12 rows of on and off: {character: rows}, drawn by Windows into a small picture in memory.
+    SimSun has shapes made for exactly 12 pixels. Every Chinese Windows has it, and Windows 10 and 11 in English do
+    too. Without it, the next of `faces` is used (or what Windows has instead). Empty off Windows."""
+    if os.name != "nt":
+        return {}
+    gdi, pointer = ctypes.WinDLL("gdi32"), ctypes.c_void_p
+    for name in ("CreateCompatibleDC", "CreateDIBSection", "CreateFontW", "SelectObject"):
+        getattr(gdi, name).restype = pointer
+    wide, high, bits = 12 * len(text) + 12, 12, pointer()
+    header = struct.pack("<IiiHHIIiiII", 40, wide, -high, 1, 32, 0, 0, 0, 0, 0, 0)
+    dc = pointer(gdi.CreateCompatibleDC(None))
+    picture = pointer(gdi.CreateDIBSection(dc, header, 0, ctypes.byref(bits), None, 0))
+    old = [pointer(gdi.SelectObject(dc, picture))]
+    for name in faces:
+        font = pointer(gdi.CreateFontW(-12, 0, 0, 0, 400, 0, 0, 0, 134, 0, 0, 3, 0, name))      # (3: no smoothing)
+        before = pointer(gdi.SelectObject(dc, font))
+        face = ctypes.create_unicode_buffer(64)
+        gdi.GetTextFaceW(dc, 64, face)
+        if face.value in (name, {"SimSun": "宋体", "Microsoft YaHei": "微软雅黑"}[name]) or name == faces[-1]:
+            break
+        gdi.SelectObject(dc, before)
+        gdi.DeleteObject(font)
+    old.append(before)
+    sizes = (wintypes.LONG * 20)()                      # (a TEXTMETRICW: its 4th number is the space above the letters)
+    gdi.GetTextMetricsW(dc, ctypes.byref(sizes))
+    gdi.SetTextColor(dc, 0xFFFFFF)
+    gdi.SetBkColor(dc, 0)
+    for place, mark in enumerate(text):
+        gdi.TextOutW(dc, 12 * place, -(sizes[3] // 2), mark, 1)
+    gdi.GdiFlush()
+    raw = ctypes.string_at(bits, wide * high * 4)
+    for thing in old:
+        gdi.SelectObject(dc, thing)
+    gdi.DeleteObject(font)
+    gdi.DeleteObject(picture)
+    gdi.DeleteDC(dc)
+    shapes = {mark: [[raw[(y * wide + 12 * place + x) * 4] > 127 for x in range(12)] for y in range(high)]
+              for place, mark in enumerate(text)}
+    for mark in shapes.keys() & set("，。：？“”"):         # (these are mostly empty: one empty column on each side will do)
+        inked = [x for x in range(12) if any(row[x] for row in shapes[mark])]
+        if inked:
+            shapes[mark] = [[False] + row[inked[0]:inked[-1] + 1] + [False] for row in shapes[mark]]
+    return shapes
+
+
+chinese = {}            # the Chinese characters used so far, as chinese_shapes gives them
+
+
+@functools.lru_cache(256)
+def text_mask(text, bold=False):
+    """A line of text as a Mask: 7 units high, or 12 when it has Chinese in it. Bold is one unit wider. What is in
+    neither (a champion's name may have it) is a question mark."""
+    unknown = set(text) - set(LETTERS) - set(chinese)
+    if unknown:
+        chinese.update(chinese_shapes("".join(sorted(unknown))))
+    high = 12 if any(mark in chinese for mark in text) else 7
+    grid = [[] for _ in range(high)]
+    for mark in text:
+        if mark in chinese:
+            shape, top, after = chinese[mark], 0, 0
+        else:
+            shape, top, after = LETTERS.get(mark, LETTERS["?"]), 3 if high == 12 else 0, 1
+            if bold and mark in BOLD:
+                shape = BOLD[mark]
+            elif bold:
+                shape = [[(x < len(row) and row[x]) or (x and row[x - 1]) for x in range(len(row) + 1)] for row in shape]
+        wide = len(shape[0])
+        for y in range(high):
+            inside = 0 <= y - top < len(shape)
+            grid[y] += (shape[y - top] if inside else [False] * wide) + [False] * after
+    return Mask(grid)
+
+
+@functools.lru_cache(16)
+def number_mask(text):
+    """A number in bold digits 9 units high (a comma goes 2 lower)."""
+    grid = [[] for _ in range(11)]
+    for place, mark in enumerate(text):
+        shape = DIGITS[mark]
+        for y in range(11):
+            grid[y] += (shape[y] if y < len(shape) else [False] * len(shape[0])) + [False] * (place < len(text) - 1)
+    return Mask(grid)
+
+
+@functools.lru_cache(None)
+def lcd_digit(mark, wide, high, thick):
+    """A digit made of up to seven bars with pointed ends, as an LCD shows it, as a Mask."""
+    grid, half, middle = [[False] * wide for _ in range(high)], (high + thick) // 2, (thick - 1) / 2
+    for name in {"0": "abcdef", "1": "bc", "2": "abged", "3": "abgcd", "4": "fgbc", "5": "afgcd", "6": "afgedc",
+                 "7": "abcf", "8": "abcdefg", "9": "abcdfg"}[mark]:
+        for side in range(thick):
+            if name in "agd":                   # across: at the top, in the middle, at the bottom
+                y, cut = {"a": (0, side), "g": (half - thick, int(abs(side - middle))),
+                          "d": (high - thick, thick - 1 - side)}[name]
+                for x in range(1 + cut, wide - 1 - cut):
+                    grid[y + side][x] = True
+            else:                               # down: f and b in the upper half, e and c in the lower half
+                outer = side if name in "fe" else thick - 1 - side
+                inner = max(0, int(middle) - min(side, thick - 1 - side))
+                upper = name in "fb"
+                y, length = (1, half - 2) if upper else (half - thick + 1, high - half + thick - 2)
+                start, end = (outer, inner) if upper else (inner, outer)
+                for step in range(start, length - end):
+                    grid[y + step][side if name in "fe" else wide - thick + side] = True
+    return Mask(grid)
+
+
+@functools.lru_cache(None)
+def face_mask(name):
+    rows = (int(FACE_ROWS[name][at:at + 8], 16) for at in range(0, 256, 8))
+    return Mask([[bool(row >> (31 - x) & 1) for x in range(32)] for row in rows])
+
+
+def run_time(seconds, lang):
+    """How long the run has lasted: 37 seconds, 42 minutes, 1 hour 42, 3 days 4 hours."""
+    seconds = int(seconds)
+    minutes, hours, days = seconds // 60, seconds // 3600, seconds // 86400
+    if minutes < 1:
+        return ("%d秒" if lang == "zh" else "%d SEC") % seconds
+    if hours < 1:
+        return ("%d分钟" if lang == "zh" else "%d MIN") % minutes
+    if days < 1:
+        return ("%d小时%d分" if lang == "zh" else "%dH %dM") % (hours, minutes % 60)
+    return ("%d天%d小时" if lang == "zh" else "%dD %dH") % (days, hours % 24)
+
+
+def chart_top(values):
+    """The chart's height in matches a minute: the first round number that its highest point fits under, at least 10."""
+    most, power = max([10] + [value for value in values if value is not None]), 1
+    while True:
+        for step in (10, 15, 20, 30, 40, 60, 80):
+            if step * power >= most:
+                return step * power
+        power *= 10
+
+
+def mix(one, two, share):
+    """Colour `one` with this share of colour `two`."""
+    return tuple(int(a + (b - a) * share + 0.5) for a, b in zip(one, two))
+
+
+def fade(stops, at):
+    """The colour at `at` (0 to 1) of a gradient: [(place, colour), ...]."""
+    for (start, one), (end, two) in zip(stops, stops[1:]):
+        if at <= end:
+            return mix(one, two, max(0, (at - start) / (end - start)))
+    return stops[-1][1]
+
+
+@functools.lru_cache(512)
+def tint_table(value, share):
+    return bytes(int(old + (value - old) * share / 100 + 0.5) for old in range(256))
+
+
+class Picture:
+    """A picture being drawn, in real pixels: rows of red, green, blue. It is sent to Tk as it is (ppm)."""
+
+    def __init__(self, wide, high, colour=BLACK):
+        self.w, self.h = wide, high
+        self.x, self.y = 0, 0           # where its corner is in the window: everything is drawn at the window's places
+        self.b = bytearray(bytes(colour) * (wide * high))
+
+    def rect(self, x, y, wide, high, colour):
+        x, y = x - self.x, y - self.y
+        left, top, right, bottom = max(x, 0), max(y, 0), min(x + wide, self.w), min(y + high, self.h)
+        if left < right and top < bottom:
+            row, step, at = bytes(colour) * (right - left), self.w * 3, (top * self.w + left) * 3
+            for _ in range(bottom - top):
+                self.b[at:at + len(row)] = row
+                at += step
+
+    def tint(self, x, y, wide, high, colour, share):
+        """Mix a colour into what is there already."""
+        x, y = x - self.x, y - self.y
+        left, top, right, bottom = max(x, 0), max(y, 0), min(x + wide, self.w), min(y + high, self.h)
+        if left >= right:
+            return
+        tables = [tint_table(value, int(share * 100)) for value in colour]
+        for row in range(top, bottom):
+            start, end = (row * self.w + left) * 3, (row * self.w + right) * 3
+            for channel, table in enumerate(tables):
+                self.b[start + channel:end:3] = self.b[start + channel:end:3].translate(table)
+
+    def mask(self, mask, x, y, unit, colour):
+        """Draw a Mask with its units `unit` pixels wide."""
+        for number, runs in enumerate(mask.rows):
+            for start, length in runs:
+                self.rect(x + start * unit, y + number * unit, length * unit, unit, colour)
+
+    def crop(self, x, y, wide, high):
+        part = Picture(0, 0)
+        part.x, part.y, part.w, part.h = x, y, wide, high
+        for row in range(y - self.y, y - self.y + high):
+            start = row * self.w + x - self.x
+            part.b += self.b[start * 3:(start + wide) * 3]
+        return part
+
+    def octagon(self, x, y, wide, high, cut, colour, step=1):
+        """A box with cut corners, the cuts in steps of `step` pixels. `colour`: one, or a function of 0 to 1 (down)."""
+        for row in range(high):
+            edge = min(row, high - 1 - row) // step * step
+            inset = max(0, cut - edge - (step if edge < cut else 0)) if cut else 0
+            self.rect(x + inset, y + row, wide - 2 * inset, 1,
+                      colour(row / max(1, high - 1)) if callable(colour) else colour)
+
+    def bevel(self, x, y, wide, high, cut, thick, light, dark, step=1):
+        """An octagon whose edge catches the light from the top left: its edge only (what is inside stays)."""
+        inside = [bytes(self.b[((row - self.y) * self.w + x - self.x) * 3:((row - self.y) * self.w + x - self.x + wide) * 3])
+                  for row in range(y, y + high)]
+        inner = max(0, cut - thick // 2)
+
+        def inset(row, tall, corner):
+            edge = min(row, tall - 1 - row) // step * step
+            return max(0, corner - edge - (step if edge < corner else 0)) if corner else 0
+        side_light, side_dark = mix(light, dark, 0.28), mix(light, dark, 0.72)
+        for row in range(high):
+            out = inset(row, high, cut)
+            place = row - thick
+            if 0 <= place < high - 2 * thick:
+                into = thick + inset(place, high - 2 * thick, inner)
+                top = row < high / 2
+                corner_row = out > 0 or into > thick
+                left = (mix(light, side_light, 0.4) if top else mix(side_light, dark, 0.6)) if corner_row else side_light
+                right = (mix(side_dark, light, 0.35) if top else dark) if corner_row else side_dark
+                self.rect(x + out, y + row, into - out, 1, left)
+                self.rect(x + wide - into, y + row, into - out, 1, right)
+                at = ((y - self.y + row) * self.w + x - self.x + into) * 3
+                self.b[at:at + (wide - 2 * into) * 3] = inside[row][into * 3:(wide - into) * 3]
+            else:
+                self.rect(x + out, y + row, wide - 2 * out, 1, light if row < thick else dark)
+
+    def line(self, x0, y0, x1, y1, unit, colour):
+        """A line on the grid (in units)."""
+        dx, dy, x, y = abs(x1 - x0), -abs(y1 - y0), x0, y0
+        step_x, step_y, error = 1 if x0 < x1 else -1, 1 if y0 < y1 else -1, dx + dy
+        while True:
+            self.rect(x * unit, y * unit, unit, unit, colour)
+            if (x, y) == (x1, y1):
+                return
+            twice = 2 * error
+            if twice >= dy:
+                error, x = error + dy, x + step_x
+            if twice <= dx:
+                error, y = error + dx, y + step_y
+
+    def resized(self, size):
+        """A square picture at another size, each new pixel the average of what it covers."""
+        out, scale, old, spans = Picture(size, size), self.w / size, self.w, []
+        for place in range(size):
+            start, end = place * scale, (place + 1) * scale
+            cells = range(int(start), min(old, math.ceil(end - 1e-9)))
+            spans.append([(cell, min(end, cell + 1) - max(start, cell)) for cell in cells])
+        rows = []
+        for row in range(old):
+            line = self.b[row * old * 3:(row + 1) * old * 3]
+            rows.append([[sum(line[cell * 3 + channel] * part for cell, part in span) / scale for channel in range(3)]
+                         for span in spans])
+        out.b = bytearray(int(sum(rows[row][x][channel] * part for row, part in down) / scale + 0.5)
+                          for down in spans for x in range(size) for channel in range(3))
+        return out
+
+    def ppm(self):
+        return b"P6 %d %d 255\n" % (self.w, self.h) + self.b
+
+
+def windows_language():
+    """"zh" when Windows is shown in Chinese (any zh-*), else "en"."""
+    if os.name != "nt":
+        return "en"
+    return "zh" if ctypes.WinDLL("kernel32").GetUserDefaultUILanguage() & 0x3FF == 0x04 else "en"
+
+
+def screen_scale(root):
+    return root.winfo_fpixels("1i") / 96
+
+
+def title_bar(root):
+    """A black title bar with gold words (Windows 11; only a dark one on Windows 10 from 2020 on)."""
+    if os.name != "nt":
+        return
+    root.update_idletasks()
+    user32, dwm = ctypes.WinDLL("user32"), ctypes.WinDLL("dwmapi")
+    user32.GetParent.restype, user32.GetParent.argtypes = ctypes.c_void_p, (ctypes.c_void_p,)
+    handle = ctypes.c_void_p(user32.GetParent(root.winfo_id()))
+    for what, (red, green, blue) in ((20, (1, 0, 0)), (35, BLACK), (36, GOLD), (34, EDGE)):     # dark, bar, words, edge
+        value = ctypes.c_int(red | green << 8 | blue << 16)
+        dwm.DwmSetWindowAttribute(handle, what, ctypes.byref(value), 4)
+
+
+class WindowOutput(io.TextIOBase):
+    """What the program prints, for the window's details."""
+
+    def __init__(self, hear):
+        super().__init__()
+        self.hear = hear
+
+    def writable(self):
+        return True
+
+    def write(self, text):
+        self.hear(text)
+        return len(text)
+
+
+class Window:
+    """The collector's window, which is the program for most people: a red pocket toy with a gold LCD, in English or
+    Simplified Chinese. It sweats while it collects: the faster, the more.
+    Tk runs in the main thread, and the collector (start) in a thread of its own. That one leaves what it does (`told`),
+    what it prints (`text`) and its questions (`question`) here, and the window looks at them every TICK_MS. So the
+    collector never waits for the window, also when it is hidden or hangs, except for the answer to a start-up question,
+    and for that no longer than the question waits for a person. The window never comes to the front or takes the
+    keyboard by itself, except as it opens.
+    A part of it is only drawn when what it shows has changed (refresh), and nothing is while it is minimised."""
+    WIDE, HIGH = 204, 240                   # in units
+
+    def __init__(self, opts):
+        import tkinter
+        self.tkinter, self.opts = tkinter, opts
+        config = load_config(program_dir())
+        self.lang = opts.lang or config.get("lang")
+        if self.lang not in ("en", "zh"):
+            self.lang = windows_language()
+        self.address = (opts.server or config.get("server") or DEFAULT_SERVER).rstrip("/")
+        # What the collector's threads leave here.
+        self.made = self.told = None        # the Collector, once start() has made it (attach), and its latest facts()
+        self.begins = "starting"            # before that: what it does (starts_with)
+        self.text, self.heard, self.hearing = "", 0, threading.Lock()   # what it printed last, and how much in all
+        self.unread = self.explained = False    # there is something to read in the details (call_attention); they have
+                                            # opened by themselves after an error that ended the run
+        self.question = None                # the start-up question on screen: (its kind, when it ends, a queue for the answer)
+        self.offered = ""                   # the newer version that the update question is about
+        self.me = (None, None)              # ArenaSweats' numbers: read_me. None: not known
+        self.code = None                    # start() has ended, with this exit code
+        # The dancer. `champions`: those on offer, once known. `dancer_file`: (the path, the Champion) when it is there.
+        self.champions, self.dancer_file, self.dancer, self.guided = [], None, None, None
+        self.dancer_on = config.get("dancer_on") is not False
+        self.choice, self.place = config.get("dancer"), read_place(config.get("dancer_at"))
+        self.dancers_dir = opts.dancers_dir or config.get("dancers_dir")
+        # What is shown.
+        self.rates, self.level, self.state, self.working = Rates(), 0, "starting", False
+        self.asked, self.beat, self.visible, self.closed = None, 0, False, False
+        self.drawn, self.hots = {}, {}      # what each part was drawn from; the places that can be clicked
+        self.over = self.pressed = None     # the one under the mouse, and the one being pressed
+        self.menu = self.box = None         # the open champion menu, the open details
+        self.loops, self.waiting = [], {}
+        self.shut, self.drops, self.dice = False, [], random.Random(5)
+        self.ticked = time.monotonic()
+        if os.name == "nt":                 # draw at the screen's own scaling, not enlarged (and blurred) by Windows
+            try:
+                ctypes.OleDLL("shcore").SetProcessDpiAwareness(1)
+            except OSError:
+                pass                        # (Windows was already told)
+        root = self.root = tkinter.Tk()
+        root.withdraw()
+        root.report_callback_exception = self.window_failed
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        root.protocol("WM_SAVE_YOURSELF", self.session_ends)            # Windows signs out or shuts down
+        scale = screen_scale(root)
+        unit = max(1, int(2 * scale + 0.5))
+        while unit > 1 and self.HIGH * unit + 90 * scale > root.winfo_screenheight():
+            unit -= 1                       # (a small screen)
+        self.unit = unit
+        self.picture = tkinter.PhotoImage(master=root, data=ICON)
+        root.iconphoto(True, self.picture)
+        root.configure(bg="black")
+        root.resizable(False, False)
+        self.canvas = tkinter.Canvas(root, width=self.WIDE * unit, height=self.HIGH * unit, highlightthickness=0, bd=0,
+                                     bg="black")
+        self.canvas.pack()
+        self.screen = tkinter.PhotoImage(master=root, width=self.WIDE * unit, height=self.HIGH * unit)
+        self.canvas.create_image(0, 0, anchor="nw", image=self.screen)
+        self.base = Picture(self.WIDE * unit, self.HIGH * unit)
+        self.draw_base()
+        self.show(self.base)
+        for event, action in (("<Motion>", self.moved), ("<Leave>", self.moved), ("<ButtonPress-1>", self.press),
+                              ("<ButtonRelease-1>", self.release)):
+            self.canvas.bind(event, action)
+        for key, answer in (("<Return>", None), ("<KP_Enter>", None), ("y", "y"), ("n", "n")):
+            root.bind(key, lambda event, answer=answer: self.answer(answer))
+        root.bind("<Escape>", lambda event: self.close_menu())
+        root.bind("<Map>", lambda event: event.widget is root and self.shown(True))
+        root.bind("<Unmap>", lambda event: event.widget is root and self.shown(False))
+        self.refresh()
+        self.every(150 if opts.demo == "sped_up" else TICK_MS, self.tick, always=True)
+        self.every(1000, self.pulse)
+        self.every(170, self.sweat)
+        self.every(6500, self.blink)
+        title_bar(root)
+        root.deiconify()
+        if self.dancer_on:
+            self.fetch_dancer()
+
+    # -- pictures ------------------------------------------------------------------------------------------------
+    def part(self, x, y, wide, high):
+        """A part of the window (in units) as it is before anything changing is drawn on it."""
+        unit = self.unit
+        return self.base.crop(x * unit, y * unit, wide * unit, high * unit)
+
+    def show(self, picture):
+        """Put a drawn part on the screen."""
+        self.screen.tk.call(self.screen, "put", picture.ppm(), "-format", "ppm", "-to", picture.x, picture.y)
+
+    def words(self, part, text, x, y, colour, bold=False, shadow=None, middle=False, unit=None):
+        """Draw a line of text at (x, y) in units (`middle`: x is its middle); returns its width. Chinese is 12 units
+        high and Latin letters are 7, so y is the top of 7-unit letters and Chinese starts 3 higher."""
+        size, mask = self.unit, text_mask(text, bold)
+        unit = unit or size
+        wide = (mask.w - (0 if mask.h == 12 and ord(text[-1]) > 255 else 1)) * unit
+        left = x * size - (wide // 2 if middle else 0)
+        left -= left % unit if unit == size else 0
+        top = y * size - (3 * unit if mask.h == 12 else 0)
+        if shadow:
+            part.mask(mask, left, top + unit, unit, shadow)
+        part.mask(mask, left, top, unit, colour)
+        return wide / size
+
+    def draw_base(self):
+        """Everything that never changes: the shell, the icon, the LCD's glass and the status' slot."""
+        unit, base = self.unit, self.base
+        wide, high = base.w, base.h
+        base.octagon(0, 0, wide, high, 12 * unit, lambda at: fade(SHELL, at))
+        dice = random.Random(2)                         # flecks in the red
+        for _ in range(1500):
+            base.tint(dice.randrange(self.WIDE) * unit, dice.randrange(self.HIGH) * unit, unit, unit,
+                      *dice.choice((((255, 190, 120), 0.16), ((255, 150, 120), 0.10), (BLACK, 0.16))))
+        for side in (0, 1):                             # (not outside its cut corners)
+            for row in range(12 * unit):
+                for left in (0, wide - 12 * unit + row):
+                    base.rect(left, (high - 1 - row) if side else row, 12 * unit - row, 1, BLACK)
+        base.bevel(0, 0, wide, high, 12 * unit, 2 * unit, (236, 132, 112), (36, 8, 10))
+        base.bevel(2 * unit, 2 * unit, wide - 4 * unit, high - 4 * unit, 11 * unit, unit, (206, 90, 76), (64, 16, 18))
+        x, y, across, down = LCD
+        # the LCD's frame, sunk into the shell
+        base.octagon((x - 6) * unit, (y - 6) * unit, (across + 12) * unit, (down + 13) * unit, 8 * unit, (206, 88, 76))
+        base.octagon((x - 6) * unit, (y - 6) * unit, (across + 12) * unit, (down + 11) * unit, 8 * unit, (60, 18, 20))
+        base.octagon((x - 5) * unit, (y - 5) * unit, (across + 10) * unit, (down + 10) * unit, 7 * unit,
+                     lambda at: mix((34, 22, 22), (10, 6, 8), at))
+        base.bevel((x - 5) * unit, (y - 5) * unit, (across + 10) * unit, (down + 10) * unit, 7 * unit, unit,
+                   (236, 188, 100), (120, 78, 34))
+        for row in range(down * unit):
+            base.rect(x * unit, y * unit + row, across * unit, 1, mix((214, 180, 108), (196, 158, 88), row / (down * unit)))
+        for row in range(3 * unit):                     # the frame's shadow on the glass
+            base.tint(x * unit, y * unit + row, across * unit, 1, (70, 44, 18), 0.6 * (1 - row / (3 * unit)))
+            base.tint(x * unit + row, y * unit, 1, down * unit, (70, 44, 18), 0.45 * (1 - row / (3 * unit)))
+        for row in range(down * unit):                  # light falling across the glass
+            start = x * unit + int((down * unit - row) * 0.62) + 26 * unit
+            base.tint(start, y * unit + row, min(26 * unit, (x + across) * unit - start), 1, WHITE, 0.10)
+            start += 31 * unit
+            base.tint(start, y * unit + row, max(0, min(7 * unit, (x + across) * unit - start)), 1, WHITE, 0.10)
+        # the icon, set into the shell
+        whole = Picture(self.picture.width(), self.picture.height())
+        data = self.root.tk.call(self.picture, "data", "-format", "ppm")
+        whole.b = bytearray(bytes(data).split(b"\n", 3)[3])
+        size, left, top = 37 * unit, 12 * unit, 8 * unit
+        icon, middle = whole.resized(size), (size - 1) / 2
+        for row in range(-3 * unit, size + 3 * unit):
+            for place in range(-3 * unit, size + 3 * unit):
+                away = ((row - middle) ** 2 + (place - middle) ** 2) ** 0.5 - size / 2
+                if away < -0.5:
+                    at = (row * size + place) * 3
+                    base.rect(left + place, top + row, 1, 1, icon.b[at:at + 3])
+                elif away <= 2 * unit:
+                    base.rect(left + place, top + row, 1, 1, mix((52, 10, 12), (232, 120, 100), min(1, max(
+                        0, (row + place - middle * 2) / size / 1.4 + 0.5))))
+        # the status' dark slot
+        base.octagon(53 * unit, 6 * unit, 138 * unit, 17 * unit, 2 * unit, (206, 88, 76), unit)
+        base.octagon(53 * unit, 6 * unit, 138 * unit, 16 * unit, 2 * unit, (46, 8, 12), unit)
+        base.octagon(54 * unit, 7 * unit, 136 * unit, 14 * unit, unit, (12, 6, 8), unit)
+
+    def ink(self, part, mask, x, y):
+        """Show a dark shape on the LCD, with its shadow on the glass behind it. It is faint while nothing is collected."""
+        unit, clear = self.unit, self.working or self.asked
+        part.mask(mask, x * unit + unit, y * unit + unit, unit, SHADOW if clear else mix(SHADOW, GLASS, 0.6))
+        part.mask(mask, x * unit, y * unit, unit, DARK if clear else mix(DARK, GLASS, 0.4))
+
+    def lcd_text(self, part, text, x, y, right=False, bold=False):
+        mask = text_mask(text, bold)
+        left = x - (mask.w - (1 if ord(text[-1]) < 256 else 0) if right else 0)
+        self.ink(part, mask, left, y - (3 if mask.h == 12 else 0))
+        return mask.w
+
+    def lcd_number(self, part, number, right, y, wide, high, thick, gap, cells, commas=True):
+        """A number in LCD digits, ending at `right`, in a row of `cells` digits whose unlit bars show faintly."""
+        unit, digits, x = self.unit, "" if number is None else str(number), right
+        comma = Mask([[True] * thick] * thick + [[False] * (thick - 2) + [True, True], [False] * (thick - 2) + [True, False]])
+        for place in range(cells):
+            if commas and place and place % 3 == 0:
+                x -= thick + 1 - gap + 2
+                if place < len(digits):
+                    self.ink(part, comma, x + 1, y + high - thick)
+                else:
+                    part.mask(comma, (x + 1) * unit, (y + high - thick) * unit, unit, UNLIT)
+                x -= gap - 1
+            x -= wide
+            part.mask(lcd_digit("8", wide, high, thick), x * unit, y * unit, unit, UNLIT)
+            if place < len(digits):
+                self.ink(part, lcd_digit(digits[-1 - place], wide, high, thick), x, y)
+            x -= gap
+
+    def rule(self, part, y):
+        part.rect((LCD[0] + 5) * self.unit, (LCD[1] + y) * self.unit, (LCD[2] - 10) * self.unit, self.unit, (172, 136, 72))
+
+    # -- what changes --------------------------------------------------------------------------------------------
+    def current(self):
+        """What the window says now (a key of STATES)."""
+        facts = self.told
+        if self.question:
+            return "asking"
+        if self.opts.demo:
+            return self.state
+        if self.code is not None:           # start() has ended
+            if facts and facts["report"]:
+                return "test_done"
+            return "failed" if self.code and not (facts and facts["failed"]) else "stopped"
+        if not facts:
+            return self.begins
+        name = situation(facts)
+        if name in ("collecting", "fast") and not facts["matches"] and self.rates.collected_for < WARM_SECONDS:
+            return "first"
+        return name
+
+    def status(self):
+        """(light, words, line) now. Where there is room, the line says what else needs doing."""
+        at = 2 if self.lang == "en" else 4
+        light, words, line = STATES[self.state][0], STATES[self.state][at], STATES[self.state][at + 1]
+        lists_off = self.told and self.told["lists_off"]
+        if not line and lists_off and self.state in ("offline", "failing", "switched_off"):
+            line = STATES["lists_paused" if "league_memory" in lists_off else "low_memory"][at]
+        return light, words, line or (NEWS[self.lang] if self.unread else "")
+
+    def refresh(self):
+        """Draw what has changed."""
+        question, lang, rates = self.question, self.lang, self.rates
+        if bool(question) != bool(self.asked):
+            self.drawn.clear()              # (a question takes the place of the numbers and the chart)
+            for name in ("yes", "no"):
+                self.hots.pop(name, None)
+        self.asked, self.state = question, self.current()
+        working = self.working = STATES[self.state][1] == "dance"
+        status = self.status()
+        self.live = rates.last_minute() if working else None
+        level = max(number for number, start in enumerate(LEVELS) if rates.matches >= start)
+        if level != self.level:
+            self.level = level
+            if self.visible and not question:
+                self.flash(6)
+        asking = question and (question, self.seconds_left(), self.over, self.pressed)
+        beat = self.beat % 2
+        for name, seen in (("status", (status, beat if status[0] == "act" else 0)),
+                           ("question", (lang, asking)),
+                           ("main", (rates.matches, run_time(rates.seconds, lang), lang, working)),
+                           ("totals", (self.me, lang, working)),
+                           ("chart", (tuple(rates.minutes), self.live, lang, working)),
+                           ("head", (tuple(rates.minutes), self.live, lang, working, beat if working else 0)),
+                           ("controls", (lang, self.dancer_on, self.name(), self.over, self.pressed, bool(self.menu)))):
+            if (name == "question" and not asking) or (name in ("main", "totals", "chart", "head") and asking):
+                continue
+            if self.drawn.get(name) != seen:
+                self.drawn[name] = seen
+                getattr(self, "draw_" + name)()
+
+    def redraw(self):
+        self.drawn.clear()
+        self.refresh()
+
+    def draw_status(self):
+        light, text, line = self.status()
+        unit, part = self.unit, self.part(52, 5, 142, 36)
+        colour = {"go": (124, 226, 104), "wait": (246, 186, 74), "act": (255, 70, 56)}[light]
+        if light == "act" and self.beat % 2:
+            colour = mix(colour, BLACK, 0.65)
+        part.octagon(59 * unit, 10 * unit, 7 * unit, 7 * unit, 2 * unit, mix(colour, BLACK, 0.4), unit)
+        part.octagon(60 * unit, 11 * unit, 5 * unit, 5 * unit, unit, colour, unit)
+        part.rect(61 * unit, 12 * unit, unit, unit, mix(colour, WHITE, 0.8))
+        self.words(part, text, 71, 10, WHITE, self.lang == "en")
+        if line:
+            wide = text_mask(line).w + 8
+            left = 190 - wide if wide > 130 else 60
+            part.octagon(left * unit, 26 * unit, wide * unit, 15 * unit, 2 * unit, (46, 8, 12), unit)
+            part.octagon(left * unit, 25 * unit, wide * unit, 15 * unit, 2 * unit, (250, 222, 150), unit)
+            self.words(part, line, left + 4, 29, (70, 10, 12))
+        self.show(part)
+
+    def draw_main(self):
+        part, matches, words = self.part(LCD[0] + 2, LCD[1] + 3, LCD[2] - 3, 60), self.rates.matches, WORDS[self.lang]
+        x, y = LCD[0] + 5, LCD[1]
+        self.lcd_text(part, words["collected"], x, y + 6)
+        if matches < 1000000:
+            self.lcd_number(part, matches, x + 122, y + 17, 16, 31, 5, 3, 6)
+        else:
+            self.lcd_number(part, matches, x + 122, y + 17, 12, 31, 4, 3, 7)
+        wide = self.lcd_text(part, words["in"], x, y + 54)
+        self.lcd_text(part, run_time(self.rates.seconds, self.lang), x + wide + 3, y + 54, bold=self.lang == "en")
+        self.draw_face(part)
+        self.show(part)
+
+    def draw_face(self, part):
+        name = FACES[self.level]
+        self.ink(part, face_mask("shut" if self.shut and name == "smile" else name), LCD[0] + 132, LCD[1] + 16)
+
+    def draw_totals(self):
+        part = self.part(LCD[0] + 2, LCD[1] + 64, LCD[2] - 3, 31)
+        x, y = LCD[0] + 5, LCD[1]
+        self.rule(part, 66)
+        self.rule(part, 93)
+        for place, name, number in ((x, "all", self.me[0]), (x + 84, "best", self.me[1])):
+            self.lcd_text(part, WORDS[self.lang][name], place, y + 71)
+            self.ink(part, number_mask("---" if number is None else "{:,}".format(number)), place,
+                     y + (81 if self.lang == "en" else 82))
+        self.show(part)
+
+    def draw_chart(self):
+        unit, part = self.unit, self.part(LCD[0] + 2, LCD[1] + 95, LCD[2] - 3, 44)
+        left, bottom, highest = LCD[0] + 5, LCD[1] + 134, LCD[1] + 98
+        values = list(self.rates.minutes) + [self.live]
+        top = chart_top(values)
+        places = [None if value is None else bottom - int(value / top * (bottom - highest) + 0.5) for value in values]
+        for colour, shift in ((SHADOW, 1), (DARK if self.working else mix(DARK, GLASS, 0.4), 0)):
+            for number, (here, after) in enumerate(zip(places, places[1:] + [None])):
+                x = left + 2 * number
+                if here is None:
+                    if number % 2 == 0:
+                        part.rect((x + shift) * unit, (bottom + shift) * unit, 2 * unit, 2 * unit, colour)
+                elif after is None:
+                    part.rect((x + shift) * unit, (here + shift) * unit, unit, 2 * unit, colour)
+                else:
+                    for thick in (0, 1):
+                        part.line(x + shift, here + thick + shift, x + 2 + shift, after + thick + shift, unit, colour)
+        right = LCD[0] + LCD[2] - 5
+        self.lcd_number(part, None if self.live is None else min(self.live, 999), right, LCD[1] + 102, 8, 17, 3, 2, 3,
+                        commas=False)
+        self.lcd_text(part, WORDS[self.lang]["rate"], right, LCD[1] + 125, right=True)
+        self.show(part)
+        self.chart, self.head = part, None if self.live is None else (left + 2 * (len(places) - 1), places[-1])
+
+    def draw_head(self):
+        """The line's moving end, which blinks: a tiny part of the chart."""
+        if self.head:
+            unit, (x, y), size = self.unit, self.head, 2 - self.beat % 2
+            part = self.chart.crop((x - 3) * unit, (y - 3) * unit, 9 * unit, min(9, LCD[1] + 139 - y + 3) * unit)
+            for colour, shift in ((SHADOW, 1), (DARK, 0)):
+                part.octagon((x - size + shift) * unit, (y - size + shift) * unit, (2 * size + 2) * unit,
+                             (2 * size + 2) * unit, size * unit, colour, unit)
+            self.show(part)
+
+    def key(self, part, name, x, y, wide, high, action, on=True, gold=False):
+        """A key standing out of the shell, which can be clicked; returns how far it is pushed in."""
+        unit = self.unit
+        self.hots[name] = (x, y, wide, high + 2, action)
+        over = self.over == name and on
+        down = 2 if over and self.pressed == name else 0
+        part.octagon((x - 1) * unit, (y - 1) * unit, (wide + 2) * unit, (high + 4) * unit, 3 * unit, (40, 6, 10), unit)
+        part.octagon(x * unit, (y + 2) * unit, wide * unit, high * unit, 2 * unit, (96, 62, 24) if gold else (6, 4, 6), unit)
+        face = ((248, 212, 124), (206, 156, 72)) if gold else ((66, 52, 52), (30, 22, 24))
+        if over:
+            face = tuple(mix(colour, WHITE, 0.2) for colour in face)
+        part.octagon(x * unit, (y + down) * unit, wide * unit, high * unit, 2 * unit, lambda at: mix(*face, at), unit)
+        part.rect((x + 2) * unit, (y + down) * unit, (wide - 4) * unit, unit, mix(face[0], WHITE, 0.35))
+        return down
+
+    def draw_controls(self):
+        unit, part, words, english = self.unit, self.part(12, 207, 182, 30), WORDS[self.lang], self.lang == "en"
+        y, x = 212, 14
+        down = self.key(part, "dancer", x, y, 18, 17, self.toggle_dancer, gold=self.dancer_on)
+        if self.dancer_on:                  # a big tick
+            for step in range(12):
+                part.rect((x + 2 + step) * unit, (y + 7 + down + (step if step < 5 else 8 - step)) * unit, 2 * unit, 3 * unit,
+                          (72, 10, 12))
+        wide = int(self.words(part, words["dancer"], x + 23, y + 5, WHITE, False, (60, 12, 14)))
+        self.hots["dancer"] = (x, y, 24 + wide, 19, self.toggle_dancer)
+        left, right = x + 24 + wide + 4, 190
+        size = text_mask(words["switch"]).w + (6 if english else 8)         # (the language key's width)
+        name = self.name()
+        while text_mask(name).w + 16 > right - 17 - size - 2 - left:        # (a name too long for its key is cut off)
+            name = name[:-1]
+        wide = text_mask(name).w + 16
+        down = self.key(part, "menu", left, y, wide, 17, self.open_menu, self.dancer_on)
+        ink = (255, 226, 160) if self.dancer_on else (120, 100, 96)
+        self.words(part, name, left + 4, y + 5 + down, ink)
+        for row in range(3):                # its arrow
+            part.rect((left + wide - 9 + row) * unit, (y + 7 + down + row) * unit, (5 - 2 * row) * unit, unit, ink)
+        down = self.key(part, "details", right - 13, y, 13, 17, self.open_details)
+        self.words(part, "?", right - 13 + 4, y + 5 + down, WHITE)
+        down = self.key(part, "language", right - 17 - size, y, size, 17, self.switch_language)
+        self.words(part, words["switch"], right - 17 - size + (3 if english else 4), y + 5 + down, WHITE)
+        self.show(part)
+
+    def draw_question(self):
+        unit, part = self.unit, self.part(LCD[0] + 2, LCD[1] + 3, LCD[2] - 3, 88)
+        default, texts = QUESTIONS[self.asked[0]]
+        title, *lines = texts[self.lang]
+        if self.asked[0] == "update":
+            lines[0] %= (VERSION, self.offered)
+        x, y, mask = LCD[0] + 5, LCD[1], text_mask(title)
+        for colour, shift in ((SHADOW, unit), (DARK, 0)):
+            part.mask(mask, x * unit + shift, (y + (12 if mask.h == 7 else 8)) * unit + shift, 2 * unit, colour)
+        for row, line in enumerate(filter(None, lines)):
+            self.lcd_text(part, line, x, y + 46 + 15 * row)
+        self.show(part)
+        part = self.part(LCD[0] + 2, LCD[1] + 91, LCD[2] - 3, 48)
+        for place, (name, answer) in enumerate((("yes", "y"), ("no", "n"))):
+            left, top, wide, high = x + 80 * place, y + 97, 78, 32
+            main = answer == default
+            down = self.key(part, name, left, top, wide, high, lambda answer=answer: self.answer(answer), gold=main)
+            text = WORDS[self.lang][name] + (" %d" % self.seconds_left() if main else "")
+            self.words(part, text, left + wide // 2, top + 9 + down + (3 if self.lang == "zh" else 0),
+                       (60, 12, 12) if main else WHITE, middle=True, unit=2 * unit)
+        self.show(part)
+
+    # -- small animations, only while the window is seen -----------------------------------------------------------
+    def every(self, milliseconds, action, always=False):
+        """Call `action` again and again, but (unless `always`) not while the window is minimised."""
+        self.loops.append((milliseconds, action, always))
+        if always:
+            self.run_loop(len(self.loops) - 1)
+
+    def run_loop(self, number):
+        milliseconds, action, _ = self.loops[number]
+        self.waiting[number] = self.root.after(milliseconds, self.run_loop, number)     # (first: a mistake in the action,
+        action()                                                        # see window_failed, must not be the end of it)
+
+    def shown(self, visible):
+        if visible == self.visible or self.closed:
+            return
+        self.visible = visible
+        for number, (milliseconds, _, always) in enumerate(self.loops):
+            if not always:
+                if visible:
+                    self.waiting[number] = self.root.after(milliseconds, self.run_loop, number)
+                else:
+                    self.root.after_cancel(self.waiting.pop(number))
+        if visible:
+            self.refresh()
+
+    def pulse(self):
+        """Once a second: what blinks."""
+        self.beat += 1
+        self.refresh()
+
+    def blink(self):
+        """The smile shuts its eyes for a moment."""
+        if FACES[self.level] == "smile" and not self.asked:
+            self.shut = True
+            self.draw_face_alone()
+            self.root.after(170, self.open_eyes)
+
+    def open_eyes(self):
+        self.shut = False
+        self.draw_face_alone()
+
+    def draw_face_alone(self, there=True):
+        if not self.asked:
+            part = self.part(LCD[0] + 132, LCD[1] + 16, 33, 33)
+            if there:
+                self.draw_face(part)
+            self.show(part)
+
+    def flash(self, left):
+        """A new face blinks, as on old LCD toys."""
+        self.draw_face_alone(left % 2 == 0)
+        if left:
+            self.root.after(220, self.flash, left - 1)
+
+    def sweat(self):
+        """Drops of sweat run down the shell beside the LCD: the faster it collects, the more. None when it doesn't."""
+        if not self.drops and not self.working:
+            return                  # (nothing to draw or to work out while nothing is collected)
+        pace = self.live or 0
+        wanted = (pace > 0) + (pace >= 10) + (pace >= 25) + (pace >= 60)
+        if len(self.drops) < wanted and self.dice.random() < 0.25:
+            lane = self.dice.choice([lane for lane in (4, 193) if sum(drop[0] == lane for drop in self.drops) < 2])
+            if all(drop[0] != lane or drop[1] > 110 for drop in self.drops):
+                self.drops.append([lane, 46, 0])
+        unit = self.unit
+        for drop in list(self.drops):
+            x, before, wait = drop
+            if wait:
+                drop[2] -= 1
+                continue
+            drop[1] += self.dice.choice((1, 1, 2))
+            drop[2] = self.dice.choice((4, 9, 14)) if self.dice.random() < 0.08 else 0
+            part, top = self.part(x, before, 7, 10 + drop[1] - before), drop[1]
+            if top > 214:
+                self.drops.remove(drop)
+            else:
+                for row, line in enumerate(DROP):
+                    for place, mark in enumerate(line):
+                        if mark in WET:
+                            part.tint((x + place) * unit, (top + row) * unit, unit, unit, *WET[mark])
+            self.show(part)
+
+    # -- what the user does ----------------------------------------------------------------------------------------
+    def under(self, event):
+        """The name of what can be clicked under the mouse. While the menu is open, only what is in it."""
+        x, y = event.x / self.unit, event.y / self.unit
+        return next((name for name, (left, top, wide, high, _) in self.hots.items()
+                     if (not self.menu or name.startswith("pick")) and 0 <= x - left < wide and 0 <= y - top < high), None)
+
+    def moved(self, event):
+        over = None if str(event.type) == "Leave" else self.under(event)
+        if over != self.over:
+            self.over = over
+            self.canvas.configure(cursor="hand2" if over else "")
+            self.refresh()
+            if self.menu:
+                self.draw_menu()
+
+    def press(self, event):
+        self.pressed = self.under(event)
+        self.refresh()
+
+    def release(self, event):
+        pressed, self.pressed = self.pressed, None
+        over = self.under(event)
+        if self.menu and not (over or "").startswith("pick"):
+            self.close_menu()
+        elif pressed and pressed == over:
+            self.hots[pressed][4]()
+        self.refresh()
+
+    def switch_language(self):
+        self.lang, self.over = "en" if self.lang == "zh" else "zh", None
+        save_config(careful=True, lang=self.lang)
+        self.root.title(WORDS[self.lang]["title"])
+        if self.box and self.box.winfo_exists():
+            self.box.destroy()
+            self.open_details()
+        self.redraw()
+
+    def champion(self):
+        """The chosen Champion (the first one when it is not on offer); None while none are known."""
+        return next((one for one in self.champions if one.id == self.choice), (self.champions or [None])[0])
+
+    def name(self):
+        champion = self.champion()
+        return (champion.name_zh if self.lang == "zh" else champion.name_en.upper()) if champion else WORDS[self.lang]["none"]
+
+    def toggle_dancer(self):
+        self.dancer_on = not self.dancer_on
+        save_config(careful=True, dancer_on=None if self.dancer_on else False)
+        if self.dancer_on:
+            self.fetch_dancer()
+        self.guide_dancer()
+        self.refresh()
+
+    def open_menu(self):
+        """The champions, in a list above their key."""
+        if not self.dancer_on or not self.champions:
+            return
+        x, y, wide, _, _ = self.hots["menu"]
+        names = [one.name_zh if self.lang == "zh" else one.name_en.upper() for one in self.champions]
+        row = 15
+        wide, high = max([wide] + [text_mask(name).w + 12 for name in names]), row * len(names) + 6
+        self.menu = (x, y - high - 1, wide, high, row, names)
+        for number, champion in enumerate(self.champions):
+            self.hots["pick%d" % number] = (x, self.menu[1] + 3 + number * row, wide, row,
+                                            lambda champion=champion: self.choose(champion))
+        self.menu_photo = self.tkinter.PhotoImage(master=self.root, width=wide * self.unit, height=high * self.unit)
+        self.menu_item = self.canvas.create_image(x * self.unit, self.menu[1] * self.unit, anchor="nw", image=self.menu_photo)
+        self.draw_menu()
+
+    def draw_menu(self):
+        _, _, wide, high, row, names = self.menu
+        unit, chosen = self.unit, self.champions.index(self.champion())
+        menu = Picture(wide * unit, high * unit, GOLD)
+        menu.rect(unit, unit, (wide - 2) * unit, (high - 2) * unit, MENU_BACK)
+        for number, name in enumerate(names):
+            top, over = 3 + number * row, self.over == "pick%d" % number
+            if over:
+                menu.rect(2 * unit, top * unit, (wide - 4) * unit, row * unit, RED)
+            self.words(menu, name, 6, top + 4, GOLD if number == chosen and not over else WHITE)
+        self.menu_photo.configure(data=menu.ppm(), format="ppm")
+
+    def close_menu(self):
+        if self.menu:
+            self.canvas.delete(self.menu_item)
+            self.menu = None
+            for name in [name for name in self.hots if name.startswith("pick")]:
+                del self.hots[name]
+            self.refresh()
+
+    def choose(self, champion):
+        self.close_menu()
+        self.choice = champion.id
+        save_config(careful=True, dancer=champion.id)
+        self.fetch_dancer()
+        self.guide_dancer()
+
+    def open_details(self):
+        """What the program printed (the collector's own lines), and About with Riot's notice, in one small window."""
+        if self.box and self.box.winfo_exists():
+            return self.box.lift()
+        tk, words, unit, back = self.tkinter, WORDS[self.lang], self.unit, "#0b0808"
+        box = self.box = tk.Toplevel(self.root, bg=back, padx=7 * unit, pady=6 * unit)
+        box.title(words["title"])
+        box.resizable(False, False)
+        box.transient(self.root)
+
+        def label(text, size, colour, gap):
+            tk.Label(box, text=text, bg=back, fg="#%02x%02x%02x" % colour, wraplength=196 * unit, justify="left",
+                     font=("Microsoft YaHei UI", -size * unit // 2), anchor="w").pack(fill="x", pady=(0, gap * unit))
+        label("%s %s" % (words["title"], VERSION), 13, GOLD, 1)
+        label(words["about"] + "github.com/BelugaWhale/arenasweats-collector", 12, WHITE, 4)
+        log_text = self.log_text = tk.Text(
+            box, bg="black", fg="#b9a67c", font=("Consolas", -6 * unit), height=12, width=1, wrap="word", relief="flat",
+            highlightthickness=1, highlightbackground="#5a3c18", padx=3 * unit, pady=2 * unit, state="disabled")
+        log_text.bind("<Button-1>", lambda event: log_text.focus_set())     # (so that it can be copied with Ctrl+C)
+        log_text.pack(fill="x", pady=(0, 4 * unit))
+        for notice in RIOT_NOTICE:
+            label(notice, 12, (150, 138, 124), 2)
+        title_bar(box)
+        self.written = 0
+        self.write_details()
+
+    def write_details(self):
+        """Add what was printed since to the details, when they are open. They then count as read."""
+        if not (self.box and self.box.winfo_exists()):
+            return
+        self.unread = False
+        with self.hearing:
+            text, new, self.written = self.text, self.heard - self.written, self.heard
+        if new:
+            at_end, whole = self.log_text.yview()[1] > 0.999, int(self.log_text.index("end").split(".")[0]) > 2000
+            self.log_text.configure(state="normal")
+            if whole:                       # (it has grown long)
+                self.log_text.delete("1.0", "end")
+            self.log_text.insert("end", text if whole else text[-new:])
+            self.log_text.configure(state="disabled")
+            if at_end:
+                self.log_text.see("end")
+
+    def answer(self, answer):
+        """The user answers the question on screen, if there is one (None: Enter, which takes its default)."""
+        if self.question:
+            self.settle(self.question, answer or QUESTIONS[self.question[0]][0])
+            self.refresh()
+
+    def settle(self, question, answer):
+        self.question = None
+        question[2].put(answer)
+        if self.opts.demo:
+            self.demo_show("first")
+
+    def seconds_left(self):
+        return max(0, math.ceil(self.asked[1] - time.monotonic()))
+
+    # -- the collector ---------------------------------------------------------------------------------------------
+    def hear(self, text):
+        """Keep what the program printed. Called from any thread."""
+        with self.hearing:
+            self.text, self.heard = (self.text + text)[-50000:], self.heard + len(text)
+
+    def asker(self, kind):
+        """For start-up question `kind`: a function that asks it in the window and waits for the answer, as timed_input
+        does in the console. Called from the collector's thread. A window that hangs gives no answer, like a person who
+        is not there."""
+        def ask(prompt, seconds=ANSWER_SECONDS):
+            print(prompt, end="")
+            reply = queue.Queue()
+            self.question = (kind, time.monotonic() + seconds, reply)
+            try:
+                answer = reply.get(timeout=seconds + 2)
+            except queue.Empty:
+                answer = self.question = None
+            print(answer or "")
+            return answer
+        return ask
+
+    def attach(self, made):
+        """The collector start() made: from now on it tells the window what it does. Called from its thread."""
+        self.made, made.listener = made, self.listen
+        made.notify()
+        if made.server is not None:
+            threading.Thread(target=self.ask_numbers, args=(made, made.server), daemon=True).start()
+
+    def listen(self, facts):
+        self.told = facts
+
+    def ask_numbers(self, made, server):
+        """In a thread of its own: this install's numbers from ArenaSweats, at most once a minute, once it has its key.
+        Once there are any, not while you play or while the window is minimised. Not after the collector has ended, as
+        ArenaSweats would take it for running."""
+        asked = float("-inf")
+        while not self.closed and self.code is None:
+            wanted = self.me == (None, None) or (self.visible and made.state != "paused")
+            if server.key and wanted and time.monotonic() - asked >= ME_SECONDS:
+                asked = time.monotonic()
+                with made.beside:               # (see Collector.tell)
+                    status, data = (0, None) if made.ended else server.me()
+                if status == 200:
+                    self.me = read_me(data)
+            time.sleep(ME_LOOK_SECONDS)
+
+    def work(self):
+        """In the collector's thread: the program as it runs in a console (start)."""
+        try:
+            code = start(self.opts)
+        except Exception:
+            log.exception("unexpected error")
+            print(traceback.format_exc())
+            code = 1
+        self.code = code
+
+    def tick(self):
+        """Every TICK_MS, also while the window is minimised: take in what the collector did."""
+        now, code, facts = time.monotonic(), self.code, self.told
+        passed, self.ticked = now - self.ticked, now
+        question = self.question
+        if question and now >= question[1]:
+            self.settle(question, None)         # no answer in time: the question's own default (see ask_admin)
+        if self.opts.demo:
+            self.demo_step(passed)
+        elif facts:
+            self.rates.step(passed if code is None else 0, facts["matches"], STATES[self.current()][1] == "dance")
+        if code is not None and self.opts.handed_over:      # another copy runs now (as administrator, or the update)
+            return self.close()
+        self.state = self.current()
+        self.guide_dancer()
+        if code and not self.explained and self.root.focus_displayof():
+            self.explained = True               # (only once the window is used: by themselves, the details never come in
+            self.open_details()                 # front of anything else, such as a game)
+        self.write_details()
+        if self.visible:
+            self.refresh()
+
+    # -- the dancer --------------------------------------------------------------------------------------------------
+    def fetch_dancer(self):
+        """Find the dancers on offer and get the chosen one's file, in a thread of its own."""
+        if os.name != "nt":
+            return                              # (the dancer is for Windows only)
+        kept = os.path.join(data_folder(self.opts), "dancers")
+        base = self.address if not self.opts.demo and secure(self.address) else None
+
+        def fetch():
+            try:
+                self.champions = self.champions or dancers_on_offer(self.dancers_dir, base, kept)
+                champion = self.champion()
+                path = dancer_path(champion, self.dancers_dir, base, kept)
+                if champion == self.champion():     # (no other one was chosen meanwhile)
+                    self.dancer_file = path, champion
+            except Exception as error:          # (nothing that goes wrong with the dancer may touch anything else)
+                self.no_dancer("%s: %s" % (type(error).__name__, error))
+        threading.Thread(target=fetch, daemon=True).start()
+
+    def no_dancer(self, why):
+        """Say why there is no dancer, in the log and the details. Called from any thread."""
+        log.warning("no dancer: %s", why)
+        self.hear(time.strftime("%H:%M:%S ") + both("No dancer (%s)." % why, "无法显示小人（%s）。" % why) + "\n")
+
+    def dancer_allowed(self):
+        """Whether you are not playing, as far as the collector knows; the dancer asks this for every frame, in its own
+        thread. While it is connected to the client, that must have said so within CLEAR_SECONDS (it never has while the
+        collector is paused). Otherwise nothing can be asked, and the dancer only goes by what it sees itself."""
+        facts = self.told
+        if self.opts.demo or self.code is not None or not facts or not facts["connected"]:
+            return True
+        return time.perf_counter() - facts["idle_at"] < CLEAR_SECONDS
+
+    def guide_dancer(self):
+        """Have the dancer do what it should do now, and keep its place when it was dropped somewhere else."""
+        scene, found = STATES[self.state][1], self.dancer_file
+        wanted = found + (scene,) if self.dancer_on and scene and found and found[1] == self.champion() else (None,)
+        try:
+            if wanted != self.guided and (self.dancer or wanted[0]):
+                self.guided = wanted
+                if not self.dancer:
+                    self.dancer = DesktopDancer(self.no_dancer, self.dancer_allowed,
+                                                (lambda: False) if self.opts.demo else game_running, self.place)
+                self.dancer.show(*wanted)
+        except Exception as error:              # (such as no thread for it: it may not touch anything else)
+            self.no_dancer("%s: %s" % (type(error).__name__, error))
+        self.keep_place()
+
+    def keep_place(self):
+        place = self.dancer.place if self.dancer else self.place
+        if place != self.place:
+            self.place = place
+            save_config(careful=True, dancer_at=place and list(place))
+
+    # -- running -----------------------------------------------------------------------------------------------------
+    def close(self):
+        """The window is closed: tell ArenaSweats, as the console's close does (Collector.closing), then end."""
+        if self.closed:
+            return
+        self.closed = True
+        self.root.withdraw()
+        if self.dancer:
+            self.dancer.close()
+            self.keep_place()
+        if self.made is not None and self.code is None:
+            telling = threading.Thread(target=self.made.closing, args=(2,), daemon=True)
+            telling.start()
+            telling.join(6)
+        self.root.destroy()
+
+    def session_ends(self):
+        if self.made is not None and self.code is None:
+            self.made.closing(6)                # (Tk does not say whether Windows signs out or shuts down)
+
+    def window_failed(self, kind, error, trace):
+        """A mistake in the window's own code: never kept quiet."""
+        log.error("error in the window", exc_info=(kind, error, trace))
+        self.hear("".join(traceback.format_exception(kind, error, trace)))
+        self.unread = True
+
+    def run(self):
+        """Show the window until it is closed. Returns the exit code."""
+        self.root.title(WORDS[self.lang]["title"])
+        if self.opts.demo:
+            self.demo_start()
+        else:
+            threading.Thread(target=self.work, daemon=True).start()
+        self.root.mainloop()
+        return self.code or 0
+
+    # -- the demo: everything in it is made up -------------------------------------------------------------------------
+    def demo_start(self):
+        print("A demo: every number is made up, and nothing is collected. 这是演示：所有数字都是编造的，不会采集任何数据。")
+        if self.opts.minutes:
+            self.root.after(int(self.opts.minutes * 60000), self.close)
+        if self.opts.demo == "all":
+            self.demo_next(0)
+        else:
+            self.demo_show("collecting" if self.opts.demo == "sped_up" else self.opts.demo)
+
+    def demo_next(self, number):
+        self.root.after(5000, self.demo_next, number + 1)
+        self.demo_show(DEMO_STATES[number % len(DEMO_STATES)])
+
+    def demo_show(self, name):
+        """Show a state, with the numbers of a run that has lasted for a while (or has just begun)."""
+        asks = name[4:] if name.startswith("ask_") else None
+        self.question = (asks, time.monotonic() + (ADMIN_SECONDS if asks == "admin" else ANSWER_SECONDS),
+                         queue.Queue()) if asks else None
+        self.offered, self.me, self.rates, self.state = "9.9.9", (48918, 5230), Rates(), "asking" if asks else name
+        if not (asks or name in ("starting", "updating", "first") or self.opts.demo == "sped_up"):
+            for minute in range(102):
+                gap = minute > 92 and STATES[name][1] != "dance"
+                self.rates.step(60, self.rates.matches + (0 if gap else self.demo_pace()), not gap)
+        self.refresh()
+
+    def demo_pace(self):
+        """Matches in a minute: about 13, up and down."""
+        at = self.rates.seconds / 60
+        return max(0, round(random.gauss(12.7 * (1 + 0.28 * math.sin(at / 6.1) + 0.16 * math.sin(at / 2.3)), 2.5)))
+
+    def demo_step(self, passed):
+        passed *= 120 if self.opts.demo == "sped_up" else 1
+        working = STATES[self.state][1] == "dance"
+        new = int(self.demo_pace() * passed / 60 + random.random()) if working and self.state != "first" else 0
+        if self.state not in ("starting", "updating", "asking"):
+            self.rates.step(passed, self.rates.matches + new, working)
+            self.me = (self.me[0] + new, self.me[1])
+
+
+def run_window(opts):
+    """The program with its window (see Window): Tk in this thread, the collector (start) in another. With --demo, only
+    the window and the dancer. Returns the exit code."""
+    global window
+    log.addHandler(early_log)           # (what is logged before the log file is open goes there then)
+    try:
+        made = Window(opts)
+    except Exception as error:          # Tk could not start: say so where it can be seen, also with no console
+        message = both("The collector's window could not open (%s: %s)." % (type(error).__name__, error),
+                       "采集器的窗口无法打开（%s：%s）。" % (type(error).__name__, error), 0)
+        print(message)
+        if os.name == "nt":
+            ctypes.WinDLL("user32").MessageBoxW(None, message, "ArenaSweats collector", 0x10)
+        return 1
+    windows_made.append(made)
+    window, printed = made, sys.stdout
+    sys.stdout = WindowOutput(made.hear)
+    try:
+        return made.run()
+    finally:
+        sys.stdout, window = printed, None
+        log.removeHandler(early_log)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Collect Arena match history from your own League client (read-only).")
     parser.add_argument("--minutes", type=float,
@@ -3741,9 +5888,28 @@ def main(argv=None):
     parser.add_argument("--no-admin", action="store_true",
                         help="forget the choice to start as administrator, and don't ask about it this time")
     parser.add_argument("--elevated", action="store_true", help=argparse.SUPPRESS)  # started as administrator by a copy
+    parser.add_argument("--window", action="store_true",
+                        help="show the collector's window, as the packaged program always does")
+    parser.add_argument("--lang", choices=("en", "zh"), help="the window's language (default: the one chosen in it, else "
+                                                             "Windows' own)")
+    parser.add_argument("--dancers-dir", metavar="FOLDER",
+                        help="show the dancers from this folder (a manifest.json and its files) instead of downloading "
+                             "them from ArenaSweats")
+    parser.add_argument("--demo", nargs="?", const="all", choices=("all", "sped_up") + DEMO_STATES, metavar="STATE",
+                        help="only show the window and the dancer, with made-up numbers: no League client, no ArenaSweats. "
+                             "STATE: all (one after the other), sped_up, or one of: %s" % ", ".join(DEMO_STATES))
     opts = parser.parse_args(argv)
     opts.argv = list(sys.argv[1:] if argv is None else argv)       # to start again with (start_elevated)
+    opts.handed_over = False        # set when this copy started another one (as administrator, or the update)
+    packaged = getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS") and os.name == "nt"
+    if opts.demo or ((opts.window or packaged) and not opts.export):
+        return run_window(opts)
+    return start(opts)
 
+
+def start(opts):
+    """The collector as it starts: the questions at start, then collecting until it is closed or its time is up.
+    Returns the exit code. With a window, this runs in a thread of its own (see Window)."""
     for stream in (sys.stdout, sys.stderr):     # never crash on a character the console cannot show
         if stream and hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")
@@ -3758,7 +5924,7 @@ def main(argv=None):
     # copy that runs as administrator. A yes is kept in config.json; then later starts go to administrator at once.
     opts.admin_start = None         # for the reason codes: no (answered no, or nothing), declined (Windows did not)
     packaged = getattr(sys, "frozen", False) and os.name == "nt"        # the packaged Windows program: it alone updates
-    updates = packaged and not opts.no_update and not opts.export and bool(sys.stdin and sys.stdin.isatty())
+    updates = packaged and not opts.no_update and not opts.export and answerable()
     update_url, check = opts.server or config.get("server") or DEFAULT_SERVER, None
     if not opts.export and not opts.elevated and is_elevated() is False:
         wanted = config.get("admin") is True
@@ -3768,7 +5934,7 @@ def main(argv=None):
         elif not opts.no_admin and answerable():
             if updates:
                 check = check_early(update_url)
-            wanted = ask_admin()
+            wanted = ask_admin(**asking("admin"))
             if wanted:
                 save_config(admin=True)
                 print(both("Starting as administrator: Windows asks for your permission, then the collector opens in "
@@ -3777,6 +5943,7 @@ def main(argv=None):
                 opts.admin_start = "no"
         if wanted:
             if become_admin(opts.argv) == "started":
+                opts.handed_over = True
                 return 0
             save_config(admin=None)
             opts.admin_start = "declined"
@@ -3786,9 +5953,10 @@ def main(argv=None):
                        "Windows 没有以管理员身份启动采集器，所以这次以普通权限运行，下次启动时会再问。", 0))
     if packaged:
         remove_old_program()
-    if updates and offer_update(update_url, check):
+    if updates and offer_update(update_url, check, **asking("update")):
+        opts.handed_over = True
         return 0
-    data_dir = os.path.abspath(opts.data_dir or os.path.join(program_dir(), "data"))
+    data_dir = data_folder(opts)
     try:
         os.makedirs(data_dir, exist_ok=True)
     except OSError as error:
@@ -3832,16 +6000,18 @@ def main(argv=None):
             print(both("It sends the Arena matches it reads to ArenaSweats%s. Close this window to stop."
                        % (", for up to %g min" % opts.minutes if opts.minutes else ""),
                        "它会把读取到的斗魂竞技场对局发送给 ArenaSweats。关闭此窗口即可停止。", 0))
-        if server and opts.fast is None and sys.stdin and sys.stdin.isatty():
-            opts.fast = ask_fast_mode()         # after the update offer, so an update never asks twice
+        if server and opts.fast is None and answerable():
+            opts.fast = ask_fast_mode(**asking("fast"))     # after the update offer, so an update never asks twice
         opts.fast = bool(opts.fast)
-        log.info("fast mode: %s; administrator: %s", "on (experimental)" if opts.fast else "off",
-                 {True: "yes", False: "no", None: "not Windows"}[is_elevated()])
+        log.info("fast mode: %s; administrator: %s; %s", "on (experimental)" if opts.fast else "off",
+                 {True: "yes", False: "no", None: "not Windows"}[is_elevated()], "window" if window else "console")
         if opts.fast:
             print(FAST_ON)
         keep_awake()
         made = Collector(opts, data_dir, server)
-        with told_on_close(made.closing):
+        if window:
+            window.attach(made)             # (it tells ArenaSweats as it is closed, as told_on_close does for a console)
+        with contextlib.nullcontext() if window else told_on_close(made.closing):
             made.run()
     except KeyboardInterrupt:
         print("Stopped.")
@@ -3889,9 +6059,9 @@ def told_on_close(action):
 
 
 def keep_window_open():
-    """The packaged program's window closes as soon as it ends, so it first waits for Enter: the last message can
-    be read."""
-    if getattr(sys, "frozen", False) and sys.stdin and sys.stdin.isatty():
+    """The packaged program's console closes as soon as it ends, so it first waits for Enter: the last message can
+    be read. (The collector's own window stays open by itself.)"""
+    if window is None and getattr(sys, "frozen", False) and sys.stdin and sys.stdin.isatty():
         try:
             input("Press Enter to close. 按回车键关闭。")
         except (EOFError, KeyboardInterrupt):
