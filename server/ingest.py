@@ -1082,10 +1082,10 @@ def server_now(db, platform, now, season):
 def me():
     """What this install has done, for the collector's own window: its matches a day (UTC) for the last ME_DAYS days,
     oldest first, and in all; its server (the last it asked for work on), that server's matches held of this season,
-    the share of the season held there (an estimate: see season_held) as OVER at most, whether it is more than that and
-    whether it is a rough one, and how many installs sent matches of it in the last day; and China's servers by how many
-    installs sent matches of each in the last day, the fewest first. Nothing about any other install. Cheap enough to be
-    asked once a minute by every install."""
+    the best estimate of the share of the season held there (see season_held; null when there is none), and how many
+    installs sent matches of it in the last day; and China's servers by how many installs sent matches of each in the
+    last day, the fewest first. Nothing about any other install. Cheap enough to be asked once a minute by every
+    install."""
     db, now = g.db, int(clock())
     rules = get_policy(db)
     first = utc_day(now - (ME_DAYS - 1) * 86400)

@@ -501,10 +501,8 @@ Trust covers what a match says, not its size or shape:
   after 0.3.11 that shows the administrator question asks just before that question, earlier ones only
   once it was answered. So a `/latest` that nothing follows is a copy somebody closed at one of the
   questions at start. After a yes, the copy started as administrator asks again: two requests.
-- Nothing makes an update required: there is no oldest version that still works. So when an update's
-  download is not complete after 60 seconds, a collector after 0.3.11 drops it, carries on with the
-  version it has and tries again at its next start (10 MB in 60 seconds is 170 KB/s: slower lines never
-  get through). If a version ever must stop collecting, this server has to refuse it, not count on the update.
+- Nothing makes an update required: there is no oldest version that still works. If a version ever must
+  stop collecting, this server has to refuse it, not count on the update.
 - Every request records when that install was last seen and what it was doing
   (`X-Collector-State`: starting (signed up, no League client found yet; collectors up to 0.3.7
   say collecting here), collecting, lists_paused (after 0.3.11: collecting matches but no match lists, for want of
