@@ -2395,9 +2395,9 @@ class WindowShown(CollectorCase):
         window.unread = True
         self.assertEqual(window.status()[2], collector.NEWS["en"])
         window.open_details()
-        window.hear("19:01:13 after 之后\n")
+        window.hear("19:01:13 " + collector.both("after", "之后") + "\n")
         window.write_details()
-        self.assertTrue(window.log_text.get("1.0", "end").startswith("19:01:12 before\n19:01:13 after 之后\n"))
+        self.assertTrue(window.log_text.get("1.0", "end").startswith("19:01:12 before\n19:01:13 after\n之后\n"))
         self.assertFalse(window.unread)
         window.switch_language()                                        # (it is opened again, in the other language)
         self.assertIn("19:01:13 after", window.log_text.get("1.0", "end"))

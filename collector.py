@@ -5696,6 +5696,7 @@ class Window:
     # -- the collector ---------------------------------------------------------------------------------------------
     def hear(self, text):
         """Keep what the program printed. Called from any thread."""
+        text = text.replace("\n" + " " * 9, "\n")       # (the Chinese is only lined up in a console: see both)
         with self.hearing:
             self.text, self.heard = (self.text + text)[-50000:], self.heard + len(text)
 
