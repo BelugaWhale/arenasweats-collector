@@ -27,6 +27,15 @@ WHAT IT DOES
      keeps it in config.json beside the program. With --test-run it uploads
      nothing: it starts from your own matches, moves on to the players you met,
      and after 15 minutes saves everything in one file in the "data" folder.
+  4. Shows in its own window (see Window) what it is doing and what it has
+     collected, with this PC's totals (asked of ArenaSweats at most once a
+     minute). The start-up questions are asked there, and "?" shows the lines
+     it writes. Run from source, it uses the console unless --window.
+  5. While it collects, a champion dances in a corner of the desktop, or where
+     you drag it; it dies while something has to be done (see DesktopDancer).
+     It is never there while you queue or play, or while a fullscreen program
+     or the game runs. Its one file (1 to 3 MB) is downloaded from ArenaSweats
+     once. It can be switched off.
 
 WHAT IT NEVER DOES
   - It never changes anything. Every request to the League client is a GET to
@@ -54,8 +63,11 @@ WHAT IT NEVER DOES
     What it says of the League client's programs (memory, processor time,
     how long they have run) is only what Windows' list of running programs
     says. No program is opened for it.
-  - It keeps the computer awake while it runs (the screen can still turn off),
-    and stops a click in its window from freezing it.
+  - It looks at no key, no mouse button and nothing on the screen. The window
+    and the dancer only get what Windows sends every window: clicks on them.
+    For the dancer, it asks Windows which windows cover a whole screen, and
+    whether the game's name is in the list of running programs.
+  - It keeps the computer awake while it runs (the screen can still turn off).
   - It installs nothing. At start it asks whether to run as administrator,
     which the Chinese client needs (it runs as administrator, and Windows then
     hides it from other programs); a yes is kept in config.json (--no-admin
@@ -4146,15 +4158,18 @@ class DesktopDancer:
     at the next show().
     `allowed` (asked for every frame) and `game` (every GAME_SECONDS while it is shown) are called in that thread.
     `place` is where its bottom centre, where it stands, was dropped last (None: never, it is in the corner): the same
-    for every champion. It only changes as the champion is dropped. All this thread's places are in pixels at 100%
-    scaling (see prepare)."""
+    for every champion. It only changes as the champion is dropped. All places are in this thread's own pixels, as if
+    every screen's scaling were 100% (see prepare)."""
     LOOK_SECONDS = 0.25         # how often it looks for fullscreen programs (and at once when another window comes in front)
     HIDDEN_SECONDS = 1.0        # ... and while it is hidden
     GAME_SECONDS = 2.0
     DRAG_SECONDS = 0.005        # how often it looks for the mouse's messages while it is dragged (otherwise: every frame)
     AGAIN_SECONDS = 60          # after something failed
-    REACH = 200                 # this much above its place, and half of it on either side, stays on one screen, above
-                                # the taskbar: half of a champion or more, in every frame of its dance (3 champions)
+    BESIDE, ABOVE = 200, 300    # this much on either side of its place, and above it, stays on one screen, above the
+                                # taskbar: nearly all of each champion while it dances. So the middle of its window is on
+                                # that screen too. Between two screens with different scaling there is a gap in this
+                                # thread's pixels, and Windows puts a window whose middle is in it somewhere else (seen
+                                # with 150% and 100%).
     # What Windows says about the user: not there, busy or a fullscreen program, a fullscreen game, presenting, a
     # fullscreen app (1, 2, 3, 4, 7). Left out: 5 (nothing special) and 6 (quiet hours).
     AWAY = (1, 2, 3, 4, 7)
@@ -4165,7 +4180,7 @@ class DesktopDancer:
         self.say, self.allowed, self.game, self.place = say, allowed, game, place
         self.wanted, self.closing = None, False
         self.window = self.dc = self.bitmap = self.said = self.kind = None
-        self.grip = self.dragged = None     # while it is dragged: where the mouse holds it, and where it is by now
+        self.grip = self.dragged = None     # while it is dragged: where the mouse holds it, and its place by now
         self.looking = False                # it looks at what is behind it (in_the_way)
         self.game_on, self.game_looked = False, float("-inf")
         self.drawn_frames = 0               # (how many it has drawn, for tests)
@@ -4285,7 +4300,9 @@ class DesktopDancer:
         # own scaling (125%, 150%) as it shows it: that costs nothing here. It gives the mouse's and the screens' places
         # in the same way. (Windows 10 from 2016 on; before, the champion is smaller at such a scaling.)
         if hasattr(self.user, "SetThreadDpiAwarenessContext"):
-            self.user.SetThreadDpiAwarenessContext(ctypes.c_void_p(-1))         # DPI_AWARENESS_CONTEXT_UNAWARE
+            set_context = self.user.SetThreadDpiAwarenessContext
+            set_context.restype, set_context.argtypes = handle, (handle,)
+            set_context(ctypes.c_void_p(-1))        # DPI_AWARENESS_CONTEXT_UNAWARE
         procedure = ctypes.WINFUNCTYPE(long, handle, wintypes.UINT, wide, long)
 
         class WindowClass(ctypes.Structure):        # WNDCLASSW
@@ -4301,12 +4318,13 @@ class DesktopDancer:
         self.kind = kind.name
 
     def corner(self, dancer):
-        """The box's top left corner: where it is being dragged; with its bottom centre where it was dropped; or at the
-        bottom right of the main screen, without its taskbar (its work area), also when the place where it was dropped
-        is on no screen now."""
-        if self.dragged:
-            return self.dragged
-        place = self.place and self.within_reach(*self.place)
+        """The box's top left corner: with its bottom centre where it is being dragged or was dropped; or at the bottom
+        right of the main screen, without its taskbar (its work area), also when the place where it was dropped is on
+        no screen now."""
+        place = self.dragged
+        if not place and self.place:
+            x, y = self.place
+            place = self.on_screen(self.user.MonitorFromPoint(wintypes.POINT(x, y - 1), 0), x, y)
         if place:
             return place[0] - dancer.width // 2, place[1] - dancer.height
         area = wintypes.RECT()
@@ -4314,17 +4332,21 @@ class DesktopDancer:
             raise ctypes.WinError(ctypes.get_last_error())
         return area.right - dancer.width, area.bottom - dancer.height
 
-    def within_reach(self, x, y, nearest=0):
-        """A place, moved so that REACH around it is in its screen's work area. None when it is on no screen (unless
-        `nearest` is 2: then the nearest one is taken), or on one that is too small."""
-        half, screen = self.REACH // 2, (wintypes.LONG * 10)(40)    # MONITORINFO: its size, the screen, its work area, flags
-        monitor = self.user.MonitorFromPoint(wintypes.POINT(x, y - half), nearest)
-        if not (monitor and self.user.GetMonitorInfoW(monitor, screen)):
+    def on_screen(self, monitor, x, y):
+        """A place, moved so that BESIDE and ABOVE are in this screen's work area. None without a screen, or when it is
+        too small."""
+        _, _, (left, top, right, bottom) = self.screen(monitor) if monitor else (None, None, (0, 0, 0, 0))
+        if right - left < 2 * self.BESIDE or bottom - top < self.ABOVE:
             return None
-        left, top, right, bottom = screen[5:9]
-        if min(right - left, bottom - top) < self.REACH:
-            return None
-        return min(max(x, left + half), right - half), min(max(y, top + self.REACH), bottom)
+        return min(max(x, left + self.BESIDE), right - self.BESIDE), min(max(y, top + self.ABOVE), bottom)
+
+    def screen(self, monitor):
+        """(a screen's left and top, its width and height, its work area)."""
+        info = (wintypes.LONG * 10)(40)             # MONITORINFO: its size, the screen, its work area, flags
+        if not self.user.GetMonitorInfoW(monitor, info):
+            return (0, 0), (1, 1), (0, 0, 0, 0)     # (it has just been unplugged)
+        left, top, right, bottom = info[1:5]
+        return (left, top), (right - left, bottom - top), tuple(info[5:9])
 
     def in_the_way(self, dancer, front):
         """Whether a game or another fullscreen program is shown. Windows says so; or the window in front, or one of
@@ -4431,23 +4453,44 @@ class DesktopDancer:
         if kind == 0x201:                                       # WM_LBUTTONDOWN: the left button holds it here
             self.grip = (x, y)
             self.user.SetCapture(self.window)                   # (from now on its moves come here, wherever it goes)
-        elif self.grip and kind == 0x200 and buttons & 1:       # WM_MOUSEMOVE, with the left button down: it follows
-            where = self.where[0] + x - self.grip[0], self.where[1] + y - self.grip[1]
-            if where != self.where:
-                if not self.user.UpdateLayeredWindow(self.window, None, ctypes.byref(wintypes.POINT(*where)), None, None,
-                                                     None, 0, None, 0):
-                    raise ctypes.WinError(ctypes.get_last_error())
-                self.where = self.dragged = where
+        elif self.grip and kind == 0x200 and buttons & 1:       # WM_MOUSEMOVE, with the left button down
+            self.follow(x, y)
         elif self.grip:     # WM_LBUTTONUP, a move without the button (it was let go unseen), or WM_CAPTURECHANGED: another
             self.let_go(True)                                   # window has taken the mouse
 
+    def follow(self, x, y):
+        """The mouse, which holds it, is at (x, y) in the window now: go along, on the screen where the mouse is."""
+        left, top = self.where[0] + x, self.where[1] + y
+        monitor = self.user.MonitorFromPoint(wintypes.POINT(left, top), 0)
+        if not monitor and hasattr(self.user, "SetThreadDpiAwarenessContext"):
+            # It is on no screen in this thread's pixels (see BESIDE): find the mouse in real ones.
+            mine, before = wintypes.RECT(), self.user.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+            try:
+                self.user.GetWindowRect(self.window, ctypes.byref(mine))
+                left = mine.left + x * (mine.right - mine.left) // self.size[0]
+                top = mine.top + y * (mine.bottom - mine.top) // self.size[1]
+                monitor = self.user.MonitorFromPoint(wintypes.POINT(left, top), 2)          # (the nearest one)
+                real, real_size, _ = self.screen(monitor)
+            finally:
+                self.user.SetThreadDpiAwarenessContext(before)
+            corner, size, _ = self.screen(monitor)
+            left = corner[0] + (left - real[0]) * size[0] // real_size[0]
+            top = corner[1] + (top - real[1]) * size[1] // real_size[1]
+        place = self.on_screen(monitor, left - self.grip[0] + self.size[0] // 2, top - self.grip[1] + self.size[1])
+        if place and place != self.dragged:
+            self.dragged, where = place, (place[0] - self.size[0] // 2, place[1] - self.size[1])
+            if not self.user.UpdateLayeredWindow(self.window, None, ctypes.byref(wintypes.POINT(*where)), None, None, None,
+                                                 0, None, 0):
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.where = where
+
     def let_go(self, dropped):
-        """The drag ends. When it is dropped, it stays there, moved onto a screen when too little of it is on one. (When
-        it has to hide, it comes back at its place from before.)"""
+        """The drag ends, and it stays where it was dropped. (When it has to hide instead, it comes back at its place
+        from before.)"""
         dragged, self.grip, self.dragged = self.dragged, None, None
         self.user.ReleaseCapture()
         if dropped and dragged:
-            self.place = self.within_reach(dragged[0] + self.size[0] // 2, dragged[1] + self.size[1], 2)
+            self.place = dragged
 
     def hide(self):
         """Close the window and free its picture."""
@@ -5776,6 +5819,8 @@ class Window:
             telling = threading.Thread(target=self.made.closing, args=(2,), daemon=True)
             telling.start()
             telling.join(6)
+        for waiting in self.waiting.values():
+            self.root.after_cancel(waiting)
         self.root.destroy()
 
     def session_ends(self):

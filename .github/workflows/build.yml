@@ -43,9 +43,11 @@ jobs:
           version=$(python -c "import re; print(re.search(r'^VERSION = \"(.+)\"', open('collector.py', encoding='utf-8').read(), re.M).group(1))")
           test "v$version" = "$GITHUB_REF_NAME"
       - run: python -m pip install pyinstaller==6.19.0
-      - run: python -m PyInstaller --onefile --console --name ArenaSweatsCollector collector.py
-      - name: Check the program starts
-        run: dist\ArenaSweatsCollector.exe --help
+      - run: python -m PyInstaller ArenaSweatsCollector.spec
+      - name: Check the program starts, and its window opens and closes
+        run: |
+          $run = Start-Process -FilePath dist\ArenaSweatsCollector.exe -Wait -PassThru -ArgumentList "--demo", "--minutes", "0.05", "--data-dir", "$env:RUNNER_TEMP\demo"
+          if ($run.ExitCode -ne 0) { throw "the program ended with $($run.ExitCode)" }
       - name: Publish the release
         shell: bash
         env:
