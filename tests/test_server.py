@@ -1799,8 +1799,8 @@ class RepeatTrial(ServerCase):
                 ("29 of the 30 answers", [("fresh", 29, 60)], [6, 10, 15]),
                 ("30 answers", [("fresh", 28, 60), ("copy", 2, 60)], [10, 15]),
                 ("30 answered or still out", [("fresh", 20, 60), (None, 10, 60)], [10, 15]),
-                ("reads with no answer are replaced", [("fresh", 29, 60), (None, 5, late)], [6, 10, 15]),
-                ("but never beyond 40 handed out", [("fresh", 29, 60), (None, 11, late)], [10, 15]),
+                ("29 handed out, 5 of them never answered", [("fresh", 24, 60), (None, 5, late)], [6, 10, 15]),
+                ("30 handed out: one never answered is not replaced", [("fresh", 25, 60), (None, 5, late)], [10, 15]),
                 ("2 answers from the copy", [("copy", 2, 60)], [6, 10, 15]),
                 ("3 answers from the copy", [("copy", 3, 60)], [10, 15])):
             with self.subTest(name):

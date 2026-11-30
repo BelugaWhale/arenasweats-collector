@@ -386,8 +386,8 @@ ordinary deeper window is handed one of the trial's **in its place**:
   before something it said that may mean a restart. (A quick restart does not show: an install
   that has collected checks in every 10 minutes.)
 - Limits, counted from the database inside `work`'s write lock, so gunicorn's four workers share
-  them: 30 reads for each wait, with those still out; at most 40 handed out for each wait, with
-  ones for those that got no answer in 15 minutes; 30 to an install in all.
+  them: 30 reads handed out for each wait, so 90 in all, and 30 to an install in all. One that got
+  no answer counts too: it is not replaced.
 
 What an answer does:
 
@@ -405,7 +405,7 @@ install was handed the list, is still counted, but then changes nothing about th
 It stops by itself: each wait after 30 answers or 3 copies. All of it stops when more than 25% of
 at least 12 answers are `other`. It then stays stopped until it is switched on again (which does
 nothing while that is still so). `policy --deeper off` switches it off too, and it does not come
-back with `--deeper on`. Its results stay in `repeat_trial` (at most 120 rows, with a hash in
+back with `--deeper on`. Its results stay in `repeat_trial` (at most 90 rows, with a hash in
 place of the player).
 
 `ingest.py repeats` opens the database read-only. For each wait it shows how many were handed out,

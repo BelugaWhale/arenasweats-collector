@@ -159,7 +159,7 @@ TRIAL_WAITS = (6, 10, 15)        # minutes after the report of an install's read
                                  # that list. Each list has one of them (by its hash), and is tried once
 TRIAL_SPREAD = 240               # ... for this many seconds from then on
 TRIAL_READS = 30                 # reads for each wait (answered, or still out)
-TRIAL_HANDED = 40                # ... and at most this many handed out, with the ones for those that got no answer
+TRIAL_HANDED = 30                # ... and at most this many handed out, so 90 in all: one that gets no answer is not replaced
 TRIAL_INSTALL = 30               # reads handed to any one install at most, all waits together
 TRIAL_COPIES = 3                 # a wait stops at this many answers from the client's copy
 TRIAL_OTHER_MIN = 12             # all waits stop when, of at least this many answers,
