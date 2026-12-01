@@ -3897,7 +3897,7 @@ STATES = {
     "low_memory": ("act", "dance", "CLOSE SOME APPS", "OR RESTART LEAGUE", "请关闭一些程序", "或重启客户端"),
     "paused": ("wait", None, "PAUSED", "", "已暂停", ""),
     "paused_back": ("act", None, "PAUSED", "GO BACK TO THE LOBBY", "已暂停", "请回到房间或主页"),
-    "not_ready": ("wait", None, "LEAGUE IS LOADING", "", "客户端未就绪", ""),
+    "not_ready": ("wait", None, "LEAGUE LOADING", "", "客户端未就绪", ""),
     "no_league": ("act", "death", "OPEN LEAGUE", "", "请打开英雄联盟", ""),
     "login": ("act", "death", "LOG IN", "", "请登录", ""),
     "no_client": ("wait", None, "FINDING LEAGUE", "", "正在连接客户端", ""),
@@ -3922,11 +3922,13 @@ QUESTIONS = {
 WORDS = {
     "en": {"title": "ArenaSweats collector", "collected": "COLLECTED", "in": "MATCHES IN", "all": "ALL TIME",
            "best": "BEST DAY", "rate": "/MIN", "dancer": "DANCER", "switch": "中文",
-           "yes": "YES", "no": "NO",
+           "yes": "YES", "no": "NO", "details": "DETAILS",
+           "hint": "Right-click the dancer to change it. Drag to move it.",
            "about": "Reads Arena match history from your own League client, read-only, and shares it with ArenaSweats.\n"
                     "Open source, MIT licence: "},
     "zh": {"title": "ArenaSweats 采集器", "collected": "采集场数", "in": "用时", "all": "总计", "best": "单日最高",
            "rate": "场/分", "dancer": "小人", "switch": "EN", "yes": "是", "no": "否",
+           "details": "详情", "hint": "右键点击小人可以更换，拖动可以移动。",
            "about": "从你自己的英雄联盟客户端读取斗魂竞技场的对局记录（只读不改），并分享给 ArenaSweats。\n"
                     "开源，MIT 许可证："}}
 RIOT_NOTICE = (
@@ -4524,8 +4526,8 @@ class DesktopDancer:
 BLACK, GOLD, RED, WHITE = (0, 0, 0), (215, 168, 78), (166, 75, 68), (240, 240, 240)     # the website's colours
 GLASS, DARK = (206, 170, 98), (30, 14, 12)      # the LCD, and what it shows,
 SHADOW, UNLIT = (160, 126, 64), (192, 156, 86)  # ... its shadow on the glass, and shapes that are not lit
-SHELL = [(0, (186, 66, 58)), (0.16, (160, 52, 47)), (0.55, (128, 38, 36)), (1, (84, 22, 24))]
-EDGE = (120, 48, 44)            # (EDGE: the window's thin edge, Windows 11)
+SHELL = [(0, (186, 66, 58)), (0.16, (160, 52, 47)), (0.55, (128, 38, 36)), (1, (106, 29, 29))]
+EDGE, DEEP = (98, 22, 24), (90, 22, 24)         # the dark sides of its edge, clearly red: the window ends there
 LCD = (18, 58, 168, 140)                        # the LCD's place, width and height, in units
 
 
@@ -4889,6 +4891,11 @@ def tint_table(value, share):
     return bytes(int(old + (value - old) * share / 100 + 0.5) for old in range(256))
 
 
+def inset(row, high, cut, step=1):
+    """How far a row of a box with cut corners starts from its sides, the cuts in steps of `step` pixels."""
+    return max(0, cut - min(row, high - 1 - row) // step * step - step)
+
+
 class Picture:
     """A picture being drawn, in real pixels: rows of red, green, blue. It is sent to Tk as it is (ppm)."""
 
@@ -4935,9 +4942,8 @@ class Picture:
     def octagon(self, x, y, wide, high, cut, colour, step=1):
         """A box with cut corners, the cuts in steps of `step` pixels. `colour`: one, or a function of 0 to 1 (down)."""
         for row in range(high):
-            edge = min(row, high - 1 - row) // step * step
-            inset = max(0, cut - edge - (step if edge < cut else 0)) if cut else 0
-            self.rect(x + inset, y + row, wide - 2 * inset, 1,
+            side = inset(row, high, cut, step)
+            self.rect(x + side, y + row, wide - 2 * side, 1,
                       colour(row / max(1, high - 1)) if callable(colour) else colour)
 
     def bevel(self, x, y, wide, high, cut, thick, light, dark, step=1):
@@ -4945,16 +4951,12 @@ class Picture:
         inside = [bytes(self.b[((row - self.y) * self.w + x - self.x) * 3:((row - self.y) * self.w + x - self.x + wide) * 3])
                   for row in range(y, y + high)]
         inner = max(0, cut - thick // 2)
-
-        def inset(row, tall, corner):
-            edge = min(row, tall - 1 - row) // step * step
-            return max(0, corner - edge - (step if edge < corner else 0)) if corner else 0
         side_light, side_dark = mix(light, dark, 0.28), mix(light, dark, 0.72)
         for row in range(high):
-            out = inset(row, high, cut)
+            out = inset(row, high, cut, step)
             place = row - thick
             if 0 <= place < high - 2 * thick:
-                into = thick + inset(place, high - 2 * thick, inner)
+                into = thick + inset(place, high - 2 * thick, inner, step)
                 top = row < high / 2
                 corner_row = out > 0 or into > thick
                 left = (mix(light, side_light, 0.4) if top else mix(side_light, dark, 0.6)) if corner_row else side_light
@@ -5011,17 +5013,52 @@ def screen_scale(root):
     return root.winfo_fpixels("1i") / 96
 
 
-def title_bar(root):
-    """A black title bar with gold words (Windows 11; only a dark one on Windows 10 from 2020 on)."""
+def typed(library, *functions):
+    """A library of Windows', with what these functions give and take: (name, what it gives, *what it takes)."""
+    for name, result, *takes in functions:
+        function = getattr(library, name)
+        function.restype, function.argtypes = result, takes
+    return library
+
+
+@functools.lru_cache(None)
+def window_calls():
+    """(user32, gdi32) with what the window uses of them."""
+    handle, number, yes, anything = wintypes.HANDLE, ctypes.c_int, wintypes.BOOL, ctypes.c_void_p
+    return typed(
+        ctypes.WinDLL("user32", use_last_error=True), ("GetParent", handle, handle),
+        ("GetWindowRect", yes, handle, anything), ("ClientToScreen", yes, handle, anything),
+        ("SetWindowRgn", number, handle, handle, yes),
+        ("MonitorFromPoint", handle, wintypes.POINT, wintypes.DWORD), ("GetMonitorInfoW", yes, handle, anything)), typed(
+        ctypes.WinDLL("gdi32", use_last_error=True), ("ExtCreateRegion", handle, anything, wintypes.DWORD, anything))
+
+
+def only_body(root, wide, high, corner, owner=None):
+    """Cut a Tk window that is not shown yet down to its body: a box of this size with cut corners. Its title bar, its
+    frame and those corners are then no part of it, for the eye and for the mouse, and Windows draws no shadow, edge or
+    round corners for a window that is cut. It keeps the styles Tk gave it. So to Windows it is like any other window:
+    in the taskbar and in Alt+Tab, to be minimised, restored and closed. With an `owner`, it stays above that one, is
+    minimised with it, and is in neither. (With Tk's own `transient` it would be a new window, with its frame, whenever
+    the owner is restored.) Returns where the body is in the whole window."""
     if os.name != "nt":
-        return
+        return 0, 0
     root.update_idletasks()
-    user32, dwm = ctypes.WinDLL("user32"), ctypes.WinDLL("dwmapi")
-    user32.GetParent.restype, user32.GetParent.argtypes = ctypes.c_void_p, (ctypes.c_void_p,)
-    handle = ctypes.c_void_p(user32.GetParent(root.winfo_id()))
-    for what, (red, green, blue) in ((20, (1, 0, 0)), (35, BLACK), (36, GOLD), (34, EDGE)):     # dark, bar, words, edge
-        value = ctypes.c_int(red | green << 8 | blue << 16)
-        dwm.DwmSetWindowAttribute(handle, what, ctypes.byref(value), 4)
+    (user, gdi), whole, place = window_calls(), wintypes.RECT(), wintypes.POINT(0, 0)
+    outer = user.GetParent(root.winfo_id())
+    user.GetWindowRect(outer, ctypes.byref(whole))
+    user.ClientToScreen(root.winfo_id(), ctypes.byref(place))
+    x, y = place.x - whole.left, place.y - whole.top
+    shape = struct.pack("<4I4i", 32, 1, high, 16 * high, x, y, x + wide, y + high)      # RGNDATA: a rectangle for each row
+    for row in range(high):
+        side = inset(row, high, corner)
+        shape += struct.pack("<4i", x + side, y + row, x + wide - side, y + row + 1)
+    region = gdi.ExtCreateRegion(None, len(shape), shape)
+    if not region or not user.SetWindowRgn(outer, region, True):        # (from now on the region is Windows')
+        raise ctypes.WinError(ctypes.get_last_error())
+    if owner:                               # (-8: GWLP_HWNDPARENT; a 32-bit Python has no such function)
+        typed(user, ("SetWindowLongPtrW", wintypes.HANDLE, wintypes.HANDLE, ctypes.c_int, wintypes.HANDLE))
+        user.SetWindowLongPtrW(outer, -8, user.GetParent(owner.winfo_id()))
+    return x, y
 
 
 class WindowOutput(io.TextIOBase):
@@ -5039,101 +5076,84 @@ class WindowOutput(io.TextIOBase):
         return len(text)
 
 
-class Window:
-    """The collector's window, which is the program for most people: a red pocket toy with a gold LCD, in English or
-    Simplified Chinese.
-    Tk runs in the main thread, and the collector (start) in a thread of its own. That one leaves what it does (`told`),
-    what it prints (`text`) and its questions (`question`) here, and the window looks at them every TICK_MS. So the
-    collector never waits for the window, also when it is hidden or hangs, except for the answer to a start-up question,
-    and for that no longer than the question waits for a person. The window never comes to the front or takes the
-    keyboard by itself, except as it opens.
-    A part of it is only drawn when what it shows has changed (refresh), and nothing is while it is minimised."""
-    WIDE, HIGH = 204, 240                   # in units
+class Body:
+    """A window that is only a red body with cut corners (see only_body), on which everything is drawn in units. What is
+    in `hots` is clicked when the left button goes down and up on it. Anywhere else, the body itself is dragged: all of
+    it stays on one screen, the one where the mouse is, so that its keys can always be reached."""
+    CUT = 12                                # its cut corners, in units
+    over = pressed = None                   # what is under the mouse, and what is being pressed (names in `hots`)
+    held = None                             # where the mouse holds the body while it is dragged
+    inner = (0, 0)                          # where the body is in its whole window
+    closed = False
 
-    def __init__(self, opts):
-        self.opts, config = opts, load_config(program_dir())
-        self.lang = opts.lang or config.get("lang")
-        if self.lang not in ("en", "zh"):
-            self.lang = windows_language()
-        self.address = (opts.server or config.get("server") or DEFAULT_SERVER).rstrip("/")
-        # What the collector's threads leave here.
-        self.made = self.told = None        # the Collector, once start() has made it (attach), and its latest facts()
-        self.begins = "starting"            # before that: what it does (starts_with)
-        self.text, self.heard, self.hearing = "", 0, threading.Lock()   # what it printed last, and how much in all
-        self.unread = self.explained = False    # there is something to read in the details (call_attention); they have
-                                            # opened by themselves after an error that ended the run
-        self.question = None                # the start-up question on screen: (its kind, when it ends, a queue for the answer)
-        self.offered = ""                   # the newer version that the update question is about
-        self.me = (None, None)              # ArenaSweats' numbers: read_me. None: not known
-        self.code = None                    # start() has ended, with this exit code
-        # The dancer. `champions`: those on offer, once known. `dancer_file`: (the path, the Champion) when it is there.
-        self.champions, self.dancer_file, self.dancer, self.guided = [], None, None, None
-        self.dancer_on = config.get("dancer_on") is not False
-        self.choice, self.place = config.get("dancer"), read_place(config.get("dancer_at"))
-        self.dancers_dir = opts.dancers_dir or config.get("dancers_dir")
-        # What is shown.
-        self.rates, self.level, self.state, self.working = Rates(), 0, "starting", False
-        self.asked, self.beat, self.visible, self.closed = None, 0, False, False
-        self.mistake = None                 # the last one in its own code (window_failed)
-        self.drawn, self.hots = {}, {}      # what each part was drawn from; the places that can be clicked
-        self.over = self.pressed = None     # the one under the mouse, and the one being pressed
-        self.box = None                     # the open details
-        self.loops, self.waiting = [], {}
-        self.shut = False                   # (the smile's eyes)
-        self.ticked = time.monotonic()
-        self.build()
-        if self.dancer_on:
-            self.fetch_dancer()
-
-    def build(self):
-        """Open the window."""
-        import tkinter
-        self.tkinter = tkinter
-        if os.name == "nt":                 # draw at the screen's own scaling, not enlarged (and blurred) by Windows
-            try:
-                ctypes.OleDLL("shcore").SetProcessDpiAwareness(1)
-            except OSError:
-                pass                        # (Windows was already told)
-        root = self.root = tkinter.Tk()
+    def prepare(self, tkinter, root, unit):
+        """Get a new Tk window ready. It is only shown in the end (appear)."""
+        self.tkinter, self.root, self.unit = tkinter, root, unit
+        self.drawn, self.hots = {}, {}      # what each part was drawn from; {name: (x, y, width, height, what to do)}
+        red = "#%02x%02x%02x" % SHELL[1][1]
         root.withdraw()
-        root.report_callback_exception = self.window_failed
-        root.protocol("WM_DELETE_WINDOW", self.close)
-        root.protocol("WM_SAVE_YOURSELF", self.session_ends)            # Windows signs out or shuts down
-        scale = screen_scale(root)
-        unit = max(1, int(2 * scale + 0.5))
-        while unit > 1 and self.HIGH * unit + 90 * scale > root.winfo_screenheight():
-            unit -= 1                       # (a small screen)
-        self.unit = unit
-        self.picture = tkinter.PhotoImage(master=root, data=ICON)
-        root.iconphoto(True, self.picture)
-        root.configure(bg="black")
         root.resizable(False, False)
-        self.canvas = tkinter.Canvas(root, width=self.WIDE * unit, height=self.HIGH * unit, highlightthickness=0, bd=0,
-                                     bg="black")
+        root.configure(bg=red)
+        self.canvas = tkinter.Canvas(root, highlightthickness=0, bd=0, bg=red)
         self.canvas.pack()
-        self.screen = tkinter.PhotoImage(master=root, width=self.WIDE * unit, height=self.HIGH * unit)
-        self.canvas.create_image(0, 0, anchor="nw", image=self.screen)
-        self.base = Picture(self.WIDE * unit, self.HIGH * unit)
-        self.draw_base()
-        self.show(self.base)
         for event, action in (("<Motion>", self.moved), ("<Leave>", self.moved), ("<ButtonPress-1>", self.press),
                               ("<ButtonRelease-1>", self.release)):
             self.canvas.bind(event, action)
-        for key, answer in (("<Return>", None), ("<KP_Enter>", None), ("y", "y"), ("n", "n")):
-            root.bind(key, lambda event, answer=answer: self.answer(answer))
-        root.bind("<Map>", lambda event: event.widget is root and self.shown(True))
-        root.bind("<Unmap>", lambda event: event.widget is root and self.shown(False))
-        self.refresh()
-        self.every(150 if self.opts.demo == "sped_up" else TICK_MS, self.tick, always=True)
-        self.every(1000, self.pulse)
-        self.every(6500, self.blink)
-        if os.name == "nt":
-            # When another program, such as one that shares the screen, asks the window to draw itself just as Tk looks
-            # for its messages, Tk waits for another one without end, and its own timers are none. (Tk 8.6 on Windows
-            # 11 stopped 6 times in 77 s of that.) So Windows sends this thread one every second (WM_TIMER).
-            ctypes.WinDLL("user32").SetTimer(None, 0, 1000, None)
-        title_bar(root)
-        root.deiconify()
+
+    def draw_shell(self, wide, high):
+        """The body itself, of this size in pixels: `base`, which everything else is drawn on."""
+        unit, cut = self.unit, self.CUT * self.unit
+        self.canvas.configure(width=wide, height=high)
+        self.screen = self.tkinter.PhotoImage(master=self.root, width=wide, height=high)
+        self.canvas.create_image(0, 0, anchor="nw", image=self.screen)
+        base = self.base = Picture(wide, high, SHELL[1][1])
+        base.octagon(0, 0, wide, high, cut, lambda at: fade(SHELL, at))
+        dice = random.Random(2)                         # flecks in the red
+        for _ in range(1500):
+            base.tint(dice.randrange(wide // unit) * unit, dice.randrange(high // unit) * unit, unit, unit,
+                      *dice.choice((((255, 190, 120), 0.16), ((255, 150, 120), 0.10), (BLACK, 0.16))))
+        base.bevel(0, 0, wide, high, cut, 2 * unit, (236, 132, 112), EDGE)
+        base.bevel(2 * unit, 2 * unit, wide - 4 * unit, high - 4 * unit, cut - unit, unit, (206, 90, 76), DEEP)
+
+    def appear(self, middle, owner=None):
+        """Show the window, with its middle at this point of the screen."""
+        try:
+            self.inner = only_body(self.root, self.base.w, self.base.h, self.CUT * self.unit, owner)
+        except Exception as error:          # (then it has its frame, but everything in it works)
+            log.warning("the window keeps its frame: %s: %s", type(error).__name__, error)
+        self.put(middle[0] - self.base.w // 2, middle[1] - self.base.h // 2, middle)
+        self.root.deiconify()
+
+    # -- where it is -----------------------------------------------------------------------------------------------
+    def middle(self):
+        return self.root.winfo_rootx() + self.base.w // 2, self.root.winfo_rooty() + self.base.h // 2
+
+    def work_area(self, at):
+        """(left, top, right, bottom) of the screen at this point, or of the nearest one, without its taskbar."""
+        if os.name != "nt":
+            return 0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        user, info = window_calls()[0], (wintypes.LONG * 10)(40)     # MONITORINFO: its size, the screen, its work area, flags
+        if not user.GetMonitorInfoW(user.MonitorFromPoint(wintypes.POINT(*at), 2), info):
+            return None                     # (it has just been unplugged)
+        return tuple(info[5:9])
+
+    def inside(self, x, y, at):
+        """(x, y), or the nearest place from which the whole body is on the screen at `at`. (Should that be too small for
+        it, its top right corner is on it, where its keys are.)"""
+        area = self.work_area(at)
+        if area:
+            x, y = min(max(x, area[0]), area[2] - self.base.w), max(min(y, area[3] - self.base.h), area[1])
+        return x, y
+
+    def put(self, x, y, at):
+        x, y = self.inside(x, y, at)
+        self.root.geometry("+%d+%d" % (x - self.inner[0], y - self.inner[1]))
+
+    def stay(self):
+        """Come back when it is not wholly on a screen: one was unplugged, or has become smaller."""
+        x, y, at = self.root.winfo_rootx(), self.root.winfo_rooty(), self.middle()
+        if not self.held and self.inside(x, y, at) != (x, y):
+            self.put(x, y, at)
 
     # -- pictures ------------------------------------------------------------------------------------------------
     def part(self, x, y, wide, high):
@@ -5159,22 +5179,198 @@ class Window:
         part.mask(mask, left, top, unit, colour)
         return wide / size
 
+    def key(self, part, name, x, y, wide, high, action, gold=False, lit=None):
+        """A key standing out of the shell, which can be clicked; returns how far it is pushed in. `lit`: its face under
+        the mouse (otherwise it only gets lighter)."""
+        unit = self.unit
+        self.hots[name] = (x, y, wide, high + 2, action)
+        over = self.over == name
+        down = 2 if over and self.pressed == name else 0
+        part.octagon((x - 1) * unit, (y - 1) * unit, (wide + 2) * unit, (high + 4) * unit, 3 * unit, (40, 6, 10), unit)
+        part.octagon(x * unit, (y + 2) * unit, wide * unit, high * unit, 2 * unit, (96, 62, 24) if gold else (6, 4, 6), unit)
+        face = ((248, 212, 124), (206, 156, 72)) if gold else ((66, 52, 52), (30, 22, 24))
+        if over:
+            face = lit or tuple(mix(colour, WHITE, 0.2) for colour in face)
+        part.octagon(x * unit, (y + down) * unit, wide * unit, high * unit, 2 * unit, lambda at: mix(*face, at), unit)
+        part.rect((x + 2) * unit, (y + down) * unit, (wide - 4) * unit, unit, mix(face[0], WHITE, 0.35))
+        return down
+
+    def close_key(self, part, x, y):
+        down = self.key(part, "close", x, y, 14, 12, self.close, lit=((255, 112, 92), (222, 48, 40)))
+        for step in range(7):
+            for place in (step, 6 - step):
+                part.rect((x + 3 + place) * self.unit, (y + 2 + step + down) * self.unit, 2 * self.unit, 2 * self.unit, WHITE)
+
+    # -- the mouse -------------------------------------------------------------------------------------------------
+    def under(self, event):
+        """The name of what can be clicked under the mouse."""
+        x, y = event.x / self.unit, event.y / self.unit
+        return next((name for name, (left, top, wide, high, _) in self.hots.items()
+                     if 0 <= x - left < wide and 0 <= y - top < high), None)
+
+    def moved(self, event):
+        motion = event.type == self.tkinter.EventType.Motion
+        if motion and not event.state & 0x100:          # (the left button is up: it was let go unseen)
+            self.held = None
+        if self.held:
+            if motion:
+                at = event.x_root, event.y_root
+                self.put(at[0] - self.held[0], at[1] - self.held[1], at)
+            return
+        over = self.under(event) if motion else None
+        if over != self.over:
+            self.over = over
+            self.canvas.configure(cursor="hand2" if over else "")
+            self.refresh()
+
+    def press(self, event):
+        self.pressed = self.under(event)
+        self.held = None if self.pressed else (event.x, event.y)
+        self.refresh()
+
+    def release(self, event):
+        pressed, self.pressed, self.held = self.pressed, None, None
+        if pressed and pressed == self.under(event):
+            self.hots[pressed][4]()
+        if not self.closed:
+            self.refresh()
+
+
+class Details(Body):
+    """A second body, over the window: what the program printed (the collector's own lines), how to use the dancer, and
+    About with Riot's notice."""
+
+    def __init__(self, window):
+        tk, words, unit, back = window.tkinter, WORDS[window.lang], window.unit, "#0b0808"
+        self.prepare(tk, tk.Toplevel(window.root), unit)
+        self.root.title(words["title"])
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.bind("<Escape>", lambda event: self.close())
+        box = tk.Frame(self.canvas, bg=back, padx=5 * unit, pady=4 * unit)
+
+        def label(text, size, colour, gap):
+            tk.Label(box, text=text, bg=back, fg="#%02x%02x%02x" % colour, wraplength=196 * unit, justify="left",
+                     font=("Microsoft YaHei UI", -size * unit // 2), anchor="w").pack(fill="x", pady=(0, gap * unit))
+        label("%s %s" % (words["title"], VERSION), 13, GOLD, 1)
+        label(words["about"] + "github.com/BelugaWhale/arenasweats-collector", 12, WHITE, 4)
+        label(words["hint"], 12, GOLD, 4)
+        log_text = self.log_text = tk.Text(
+            box, bg="black", fg="#b9a67c", font=("Consolas", -6 * unit), height=12, width=1, wrap="word", relief="flat",
+            highlightthickness=1, highlightbackground="#5a3c18", padx=3 * unit, pady=2 * unit, state="disabled")
+        log_text.bind("<Button-1>", lambda event: log_text.focus_set())     # (so that it can be copied with Ctrl+C)
+        log_text.pack(fill="x", pady=(0, 4 * unit))
+        for notice in RIOT_NOTICE:
+            label(notice, 12, (150, 138, 124), 2)
+        box.update_idletasks()
+        wide, high = -(-box.winfo_reqwidth() // unit), -(-box.winfo_reqheight() // unit)        # in units
+        self.across = wide + 20
+        self.draw_shell(self.across * unit, (high + 36) * unit)
+        self.base.octagon(8 * unit, 23 * unit, (wide + 4) * unit, (high + 5) * unit, 3 * unit, (206, 88, 76), unit)
+        self.base.octagon(8 * unit, 23 * unit, (wide + 4) * unit, (high + 4) * unit, 3 * unit, (11, 8, 8), unit)
+        self.words(self.base, words["details"], 14, 10, WHITE, window.lang == "en", (60, 12, 14))
+        self.show(self.base)
+        self.canvas.create_window(10 * unit, 25 * unit, anchor="nw", window=box, width=wide * unit, height=high * unit)
+        self.refresh()
+
+    def refresh(self):
+        part = self.part(self.across - 29, 5, 19, 19)
+        self.close_key(part, self.across - 28, 7)
+        self.show(part)
+
+    def close(self):
+        self.closed = True
+        self.root.destroy()
+
+
+class Window(Body):
+    """The collector's window, which is the program for most people: a red pocket toy with a gold LCD, in English or
+    Simplified Chinese.
+    Tk runs in the main thread, and the collector (start) in a thread of its own. That one leaves what it does (`told`),
+    what it prints (`text`) and its questions (`question`) here, and the window looks at them every TICK_MS. So the
+    collector never waits for the window, also when it is hidden or hangs, except for the answer to a start-up question,
+    and for that no longer than the question waits for a person. The window never comes to the front or takes the
+    keyboard by itself, except as it opens.
+    A part of it is only drawn when what it shows has changed (refresh), and nothing is while it is minimised."""
+    WIDE, HIGH = 204, 240                   # in units
+    ROOM = 84                               # for the status' words, in units: bold ones where they fit
+
+    def __init__(self, opts):
+        self.opts, config = opts, load_config(program_dir())
+        self.lang = opts.lang or config.get("lang")
+        if self.lang not in ("en", "zh"):
+            self.lang = windows_language()
+        self.address = (opts.server or config.get("server") or DEFAULT_SERVER).rstrip("/")
+        # What the collector's threads leave here.
+        self.made = self.told = None        # the Collector, once start() has made it (attach), and its latest facts()
+        self.begins = "starting"            # before that: what it does (starts_with)
+        self.text, self.heard, self.hearing = "", 0, threading.Lock()   # what it printed last, and how much in all
+        self.unread = self.explained = False    # there is something to read in the details (call_attention); they have
+                                            # opened by themselves after an error that ended the run
+        self.question = None                # the start-up question on screen: (its kind, when it ends, a queue for the answer)
+        self.offered = ""                   # the newer version that the update question is about
+        self.me = (None, None)              # ArenaSweats' numbers: read_me. None: not known
+        self.code = None                    # start() has ended, with this exit code
+        # The dancer. `champions`: those on offer, once known. `dancer_file`: (the path, the Champion) when it is there.
+        self.champions, self.dancer_file, self.dancer, self.guided = [], None, None, None
+        self.dancer_on = config.get("dancer_on") is not False
+        self.choice, self.place = config.get("dancer"), read_place(config.get("dancer_at"))
+        self.dancers_dir = opts.dancers_dir or config.get("dancers_dir")
+        # What is shown.
+        self.rates, self.level, self.state, self.working = Rates(), 0, "starting", False
+        self.asked, self.beat, self.visible = None, 0, False
+        self.mistake = None                 # the last one in its own code (window_failed)
+        self.box = None                     # the details, once they have been opened (Details)
+        self.loops, self.waiting = [], {}
+        self.shut = False                   # (the smile's eyes)
+        self.ticked = time.monotonic()
+        self.build()
+        if self.dancer_on:
+            self.fetch_dancer()
+
+    def build(self):
+        """Open the window."""
+        import tkinter
+        if os.name == "nt":                 # draw at the screen's own scaling, not enlarged (and blurred) by Windows
+            try:
+                ctypes.OleDLL("shcore").SetProcessDpiAwareness(1)
+            except OSError:
+                pass                        # (Windows was already told)
+        root = tkinter.Tk()
+        root.withdraw()
+        root.report_callback_exception = self.window_failed
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        root.protocol("WM_SAVE_YOURSELF", self.session_ends)            # Windows signs out or shuts down
+        scale = screen_scale(root)
+        unit = max(1, int(2 * scale + 0.5))
+        while unit > 1 and self.HIGH * unit + 90 * scale > root.winfo_screenheight():
+            unit -= 1                       # (a small screen)
+        self.picture = tkinter.PhotoImage(master=root, data=ICON)
+        root.iconphoto(True, self.picture)
+        self.prepare(tkinter, root, unit)
+        self.draw_base()
+        self.show(self.base)
+        for key, answer in (("<Return>", None), ("<KP_Enter>", None), ("y", "y"), ("n", "n")):
+            root.bind(key, lambda event, answer=answer: self.answer(answer))
+        root.bind("<Map>", lambda event: event.widget is root and self.shown(True))
+        root.bind("<Unmap>", lambda event: event.widget is root and self.shown(False))
+        self.refresh()
+        self.every(150 if self.opts.demo == "sped_up" else TICK_MS, self.tick, always=True)
+        self.every(1000, self.pulse)
+        self.every(6500, self.blink)
+        if os.name == "nt":
+            # When another program, such as one that shares the screen, asks the window to draw itself just as Tk looks
+            # for its messages, Tk waits for another one without end, and its own timers are none. (Tk 8.6 on Windows
+            # 11 stopped 6 times in 77 s of that.) So Windows sends this thread one every second (WM_TIMER).
+            ctypes.WinDLL("user32").SetTimer(None, 0, 1000, None)
+        left, top, right, bottom = self.work_area((0, 0)) or (0, 0, 0, 0)       # (the main screen is always at (0, 0))
+        self.appear(((left + right) // 2, (top + bottom) // 2))
+
+    # -- pictures ------------------------------------------------------------------------------------------------
     def draw_base(self):
         """Everything that never changes: the shell, the icon, the LCD's glass and the status' slot."""
-        unit, base = self.unit, self.base
-        wide, high = base.w, base.h
-        base.octagon(0, 0, wide, high, 12 * unit, lambda at: fade(SHELL, at))
-        dice = random.Random(2)                         # flecks in the red
-        for _ in range(1500):
-            base.tint(dice.randrange(self.WIDE) * unit, dice.randrange(self.HIGH) * unit, unit, unit,
-                      *dice.choice((((255, 190, 120), 0.16), ((255, 150, 120), 0.10), (BLACK, 0.16))))
-        for side in (0, 1):                             # (not outside its cut corners)
-            for row in range(12 * unit):
-                for left in (0, wide - 12 * unit + row):
-                    base.rect(left, (high - 1 - row) if side else row, 12 * unit - row, 1, BLACK)
-        base.bevel(0, 0, wide, high, 12 * unit, 2 * unit, (236, 132, 112), (36, 8, 10))
-        base.bevel(2 * unit, 2 * unit, wide - 4 * unit, high - 4 * unit, 11 * unit, unit, (206, 90, 76), (64, 16, 18))
-        x, y, across, down = LCD
+        unit, (x, y, across, down) = self.unit, LCD
+        self.draw_shell(self.WIDE * unit, self.HIGH * unit)
+        base = self.base
         # the LCD's frame, sunk into the shell
         base.octagon((x - 6) * unit, (y - 6) * unit, (across + 12) * unit, (down + 13) * unit, 8 * unit, (206, 88, 76))
         base.octagon((x - 6) * unit, (y - 6) * unit, (across + 12) * unit, (down + 11) * unit, 8 * unit, (60, 18, 20))
@@ -5208,9 +5404,9 @@ class Window:
                     base.rect(left + place, top + row, 1, 1, mix((52, 10, 12), (232, 120, 100), min(1, max(
                         0, (row + place - middle * 2) / size / 1.4 + 0.5))))
         # the status' dark slot
-        base.octagon(53 * unit, 6 * unit, 138 * unit, 17 * unit, 2 * unit, (206, 88, 76), unit)
-        base.octagon(53 * unit, 6 * unit, 138 * unit, 16 * unit, 2 * unit, (46, 8, 12), unit)
-        base.octagon(54 * unit, 7 * unit, 136 * unit, 14 * unit, unit, (12, 6, 8), unit)
+        base.octagon(53 * unit, 6 * unit, 101 * unit, 17 * unit, 2 * unit, (206, 88, 76), unit)
+        base.octagon(53 * unit, 6 * unit, 101 * unit, 16 * unit, 2 * unit, (46, 8, 12), unit)
+        base.octagon(54 * unit, 7 * unit, 99 * unit, 14 * unit, unit, (12, 6, 8), unit)
 
     def ink(self, part, mask, x, y):
         """Show a dark shape on the LCD, with its shadow on the glass behind it. It is faint while nothing is collected."""
@@ -5297,6 +5493,7 @@ class Window:
                            ("totals", (self.me, lang, working)),
                            ("chart", (tuple(rates.minutes), self.live, lang, working)),
                            ("head", (tuple(rates.minutes), self.live, lang, working, beat if working else 0)),
+                           ("corner", (self.over, self.pressed)),
                            ("controls", (lang, self.dancer_on, self.over, self.pressed))):
             if (name == "question" and not asking) or (name in ("main", "totals", "chart", "head") and asking):
                 continue
@@ -5310,20 +5507,29 @@ class Window:
 
     def draw_status(self):
         light, text, line = self.status()
-        unit, part = self.unit, self.part(52, 5, 142, 36)
+        unit, part, below = self.unit, self.part(52, 5, 103, 19), self.part(52, 24, 142, 17)
         colour = {"go": (124, 226, 104), "wait": (246, 186, 74), "act": (255, 70, 56)}[light]
         if light == "act" and self.beat % 2:
             colour = mix(colour, BLACK, 0.65)
-        part.octagon(59 * unit, 10 * unit, 7 * unit, 7 * unit, 2 * unit, mix(colour, BLACK, 0.4), unit)
-        part.octagon(60 * unit, 11 * unit, 5 * unit, 5 * unit, unit, colour, unit)
-        part.rect(61 * unit, 12 * unit, unit, unit, mix(colour, WHITE, 0.8))
-        self.words(part, text, 71, 10, WHITE, self.lang == "en")
+        part.octagon(57 * unit, 10 * unit, 7 * unit, 7 * unit, 2 * unit, mix(colour, BLACK, 0.4), unit)
+        part.octagon(58 * unit, 11 * unit, 5 * unit, 5 * unit, unit, colour, unit)
+        part.rect(59 * unit, 12 * unit, unit, unit, mix(colour, WHITE, 0.8))
+        self.words(part, text, 68, 10, WHITE, self.lang == "en" and text_mask(text, True).w <= self.ROOM)
         if line:
             wide = text_mask(line).w + 8
             left = 190 - wide if wide > 130 else 60
-            part.octagon(left * unit, 26 * unit, wide * unit, 15 * unit, 2 * unit, (46, 8, 12), unit)
-            part.octagon(left * unit, 25 * unit, wide * unit, 15 * unit, 2 * unit, (250, 222, 150), unit)
-            self.words(part, line, left + 4, 29, (70, 10, 12))
+            below.octagon(left * unit, 26 * unit, wide * unit, 15 * unit, 2 * unit, (46, 8, 12), unit)
+            below.octagon(left * unit, 25 * unit, wide * unit, 15 * unit, 2 * unit, (250, 222, 150), unit)
+            self.words(below, line, left + 4, 29, (70, 10, 12))
+        self.show(part)
+        self.show(below)
+
+    def draw_corner(self):
+        """The keys that minimise and close it."""
+        unit, part = self.unit, self.part(155, 5, 38, 19)
+        down = self.key(part, "minimise", 157, 7, 14, 12, self.minimise, lit=((255, 226, 150), (222, 172, 84)))
+        part.rect(160 * unit, (14 + down) * unit, 8 * unit, 2 * unit, DARK if self.over == "minimise" else WHITE)
+        self.close_key(part, 176, 7)
         self.show(part)
 
     def draw_main(self):
@@ -5387,21 +5593,6 @@ class Window:
                 part.octagon((x - size + shift) * unit, (y - size + shift) * unit, (2 * size + 2) * unit,
                              (2 * size + 2) * unit, size * unit, colour, unit)
             self.show(part)
-
-    def key(self, part, name, x, y, wide, high, action, on=True, gold=False):
-        """A key standing out of the shell, which can be clicked; returns how far it is pushed in."""
-        unit = self.unit
-        self.hots[name] = (x, y, wide, high + 2, action)
-        over = self.over == name and on
-        down = 2 if over and self.pressed == name else 0
-        part.octagon((x - 1) * unit, (y - 1) * unit, (wide + 2) * unit, (high + 4) * unit, 3 * unit, (40, 6, 10), unit)
-        part.octagon(x * unit, (y + 2) * unit, wide * unit, high * unit, 2 * unit, (96, 62, 24) if gold else (6, 4, 6), unit)
-        face = ((248, 212, 124), (206, 156, 72)) if gold else ((66, 52, 52), (30, 22, 24))
-        if over:
-            face = tuple(mix(colour, WHITE, 0.2) for colour in face)
-        part.octagon(x * unit, (y + down) * unit, wide * unit, high * unit, 2 * unit, lambda at: mix(*face, at), unit)
-        part.rect((x + 2) * unit, (y + down) * unit, (wide - 4) * unit, unit, mix(face[0], WHITE, 0.35))
-        return down
 
     def draw_controls(self):
         unit, part, words, english = self.unit, self.part(12, 207, 182, 30), WORDS[self.lang], self.lang == "en"
@@ -5497,37 +5688,19 @@ class Window:
             self.root.after(220, self.flash, left - 1)
 
     # -- what the user does ----------------------------------------------------------------------------------------
-    def under(self, event):
-        """The name of what can be clicked under the mouse."""
-        x, y = event.x / self.unit, event.y / self.unit
-        return next((name for name, (left, top, wide, high, _) in self.hots.items()
-                     if 0 <= x - left < wide and 0 <= y - top < high), None)
-
-    def moved(self, event):
-        over = None if str(event.type) == "Leave" else self.under(event)
-        if over != self.over:
-            self.over = over
-            self.canvas.configure(cursor="hand2" if over else "")
-            self.refresh()
-
-    def press(self, event):
-        self.pressed = self.under(event)
-        self.refresh()
-
-    def release(self, event):
-        pressed, self.pressed = self.pressed, None
-        over = self.under(event)
-        if pressed and pressed == over:
-            self.hots[pressed][4]()
-        self.refresh()
+    def minimise(self):
+        self.over = None                    # (the mouse is not seen to leave its key)
+        self.root.iconify()                 # (not Windows' ShowWindow: Tk would call Python in the middle of it, which
+                                            # ends the whole program)
 
     def switch_language(self):
         self.lang, self.over = "en" if self.lang == "zh" else "zh", None
         save_config(careful=True, lang=self.lang)
         self.root.title(WORDS[self.lang]["title"])
-        if self.box and self.box.winfo_exists():
-            self.box.destroy()
-            self.open_details()
+        if self.box and not self.box.closed:
+            middle = self.box.middle()
+            self.box.close()
+            self.open_details(middle)
         self.redraw()
 
     def champion(self):
@@ -5542,48 +5715,29 @@ class Window:
         self.guide_dancer()
         self.refresh()
 
-    def open_details(self):
-        """What the program printed (the collector's own lines), and About with Riot's notice, in one small window."""
-        if self.box and self.box.winfo_exists():
-            return self.box.lift()
-        tk, words, unit, back = self.tkinter, WORDS[self.lang], self.unit, "#0b0808"
-        box = self.box = tk.Toplevel(self.root, bg=back, padx=7 * unit, pady=6 * unit)
-        box.title(words["title"])
-        box.resizable(False, False)
-        box.transient(self.root)
-
-        def label(text, size, colour, gap):
-            tk.Label(box, text=text, bg=back, fg="#%02x%02x%02x" % colour, wraplength=196 * unit, justify="left",
-                     font=("Microsoft YaHei UI", -size * unit // 2), anchor="w").pack(fill="x", pady=(0, gap * unit))
-        label("%s %s" % (words["title"], VERSION), 13, GOLD, 1)
-        label(words["about"] + "github.com/BelugaWhale/arenasweats-collector", 12, WHITE, 4)
-        log_text = self.log_text = tk.Text(
-            box, bg="black", fg="#b9a67c", font=("Consolas", -6 * unit), height=12, width=1, wrap="word", relief="flat",
-            highlightthickness=1, highlightbackground="#5a3c18", padx=3 * unit, pady=2 * unit, state="disabled")
-        log_text.bind("<Button-1>", lambda event: log_text.focus_set())     # (so that it can be copied with Ctrl+C)
-        log_text.pack(fill="x", pady=(0, 4 * unit))
-        for notice in RIOT_NOTICE:
-            label(notice, 12, (150, 138, 124), 2)
-        title_bar(box)
-        self.written = 0
+    def open_details(self, middle=None):
+        if self.box and not self.box.closed:
+            return self.box.root.lift()
+        self.box, self.written = Details(self), 0
         self.write_details()
+        self.box.appear(middle or self.middle(), self.root)
 
     def write_details(self):
         """Add what was printed since to the details, when they are open. They then count as read."""
-        if not (self.box and self.box.winfo_exists()):
+        if not self.box or self.box.closed:
             return
-        self.unread = False
+        self.unread, log_text = False, self.box.log_text
         with self.hearing:
             text, new, self.written = self.text, self.heard - self.written, self.heard
         if new:
-            at_end, whole = self.log_text.yview()[1] > 0.999, int(self.log_text.index("end").split(".")[0]) > 2000
-            self.log_text.configure(state="normal")
+            at_end, whole = log_text.yview()[1] > 0.999, int(log_text.index("end").split(".")[0]) > 2000
+            log_text.configure(state="normal")
             if whole:                       # (it has grown long)
-                self.log_text.delete("1.0", "end")
-            self.log_text.insert("end", text if whole else text[-new:])
-            self.log_text.configure(state="disabled")
+                log_text.delete("1.0", "end")
+            log_text.insert("end", text if whole else text[-new:])
+            log_text.configure(state="disabled")
             if at_end:
-                self.log_text.see("end")
+                log_text.see("end")
 
     def answer(self, answer):
         """The user answers the question on screen, if there is one (None: Enter, which takes its default)."""
@@ -5679,6 +5833,9 @@ class Window:
         self.write_details()
         if self.visible:
             self.refresh()
+            self.stay()
+            if self.box and not self.box.closed:
+                self.box.stay()
 
     # -- the dancer --------------------------------------------------------------------------------------------------
     def fetch_dancer(self):

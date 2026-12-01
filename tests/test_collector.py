@@ -2396,14 +2396,14 @@ class WindowShown(CollectorCase):
         window.open_details()
         window.hear("19:01:13 " + collector.both("after", "之后") + "\n")
         window.write_details()
-        self.assertTrue(window.log_text.get("1.0", "end").startswith("19:01:12 before\n19:01:13 after\n之后\n"))
+        self.assertTrue(window.box.log_text.get("1.0", "end").startswith("19:01:12 before\n19:01:13 after\n之后\n"))
         self.assertFalse(window.unread)
         window.switch_language()                                        # (it is opened again, in the other language)
-        self.assertIn("19:01:13 after", window.log_text.get("1.0", "end"))
+        self.assertIn("19:01:13 after", window.box.log_text.get("1.0", "end"))
         for number in range(2500):
             window.hear("line %d\n" % number)
             window.write_details()
-        text = window.log_text.get("1.0", "end")
+        text = window.box.log_text.get("1.0", "end")
         self.assertTrue(text.rstrip().endswith("line 2499") and len(text) < 120000)
 
     def test_after_an_error_the_details_open_once_the_window_is_used_and_only_then(self):
@@ -2418,11 +2418,11 @@ class WindowShown(CollectorCase):
                 window.tick()
             self.assertEqual(bool(window.box), opened, (code, used))
             if opened:
-                self.assertIn("already running", window.log_text.get("1.0", "end"))
-                window.box.destroy()
+                self.assertIn("already running", window.box.log_text.get("1.0", "end"))
+                window.box.close()
                 with unittest.mock.patch.object(window.root, "focus_displayof", lambda: window.root):
                     window.tick()
-                self.assertFalse(window.box.winfo_exists())         # (closed by its reader: it stays closed)
+                self.assertTrue(window.box.closed)                  # (closed by its reader: it stays closed)
             window.close()
 
     def test_a_mistake_that_happens_again_and_again_is_said_once(self):
