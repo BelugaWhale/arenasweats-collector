@@ -4310,7 +4310,8 @@ class DesktopDancer:
 
     @property
     def window(self):
-        return self.sheet and self.sheet.window
+        sheet = self.sheet                  # (once: other threads ask, too)
+        return sheet and sheet.window
 
     def load(self, file):
         """In a thread of its own: read a champion's file."""
@@ -4339,10 +4340,11 @@ class DesktopDancer:
 
     def rest(self, seconds=None):
         """Wait this long (None: without an end), or until there is something new (tell). Every wait of this thread is
-        here: when a thread that has a window neither waits for input nor takes its messages for 5 seconds, Windows takes
-        the window for one that does not respond, and puts a copy of it there, which is black or white wherever the
-        window is clear. So it waits for input, and takes out everything that comes, at once. A timer of its own ends
-        the wait to the millisecond (the time limits of Windows' waits are coarser than a frame)."""
+        here, and is a wait for input that takes out everything that comes. For Windows, a window does not respond when
+        its thread neither waits for input nor looks for messages for 5 seconds, and it can then cover the window with a
+        copy, which is black or white where the window is clear. That happened to this one when its thread slept between
+        its frames, though it looked for messages at each of them (why is not known). A timer of its own ends the wait
+        to the millisecond: the time limits of Windows' waits are coarser than a frame."""
         until, handles, flags = None, (wintypes.HANDLE * 2)(self.news, self.pace), 4
         if seconds is not None:
             until = time.perf_counter() + seconds
@@ -6107,15 +6109,15 @@ class Window(Body):
     def guide_dancer(self):
         """Have the dancer do what it should do now, and keep what was done with it. (None without a Collector: a second
         copy that says the collector already runs must not bring another one.)"""
-        if not self.dancer_on:
-            if self.dancer:                     # its window, its frames and its thread go (without waiting for that)
-                self.keep_dancer()
-                self.dancer.close(0)
-                self.dancer = self.guided = None
-            return
         scene, found = STATES[self.state][1] if self.told or self.opts.demo else None, self.dancer_file
         wanted = found + (scene,) if scene and found else (None,)
         try:
+            if not self.dancer_on:
+                self.keep_dancer()
+                dancer, self.dancer, self.guided = self.dancer, None, None
+                if dancer:
+                    dancer.close(0)             # its window, its frames and its thread go (nothing waits for that)
+                return
             if wanted != self.guided and (self.dancer or wanted[0]):
                 self.guided = wanted
                 if not self.dancer:
