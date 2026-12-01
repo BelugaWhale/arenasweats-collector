@@ -2246,7 +2246,7 @@ class DancerFailures(CollectorCase):
                 raise RuntimeError("can't start new thread")
 
         class HalfBroken:
-            place = None
+            place = good = None
 
             def __init__(self, *args):
                 pass
@@ -2273,7 +2273,7 @@ class DancerFailures(CollectorCase):
                 made.run()
                 window.made = made
                 window.close()
-            lines = [line for line in logged.output if "no dancer" in line]
+            lines = [line for line in logged.output if "dancer: " in line]
             self.assertEqual((made.stats["uploaded"], len(lines)), (20, 1), lines)
             self.assertIn(why, lines[0])
             self.assertIn(why, window.text)

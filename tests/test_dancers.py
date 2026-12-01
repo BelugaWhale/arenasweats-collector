@@ -264,20 +264,28 @@ class OnTheDesktop(Folder):
             done.set()
             thread.join(5)
 
-    def post(self, dancer, kind, buttons, x, y):
-        def post():                             # (as the dancer's own thread counts: Windows converts it otherwise)
+    def in_real_pixels(self, work):
+        """What `work` gives back in a thread that counts as the dancer's own does (Windows converts places otherwise)."""
+        results = []
+
+        def run():
             if hasattr(self.user, "SetThreadDpiAwarenessContext"):
-                self.user.SetThreadDpiAwarenessContext(ctypes.c_void_p(-1))
-            self.user.PostMessageW(dancer.window, kind, buttons, (y & 0xFFFF) << 16 | (x & 0xFFFF))
-        thread = threading.Thread(target=post)
+                self.user.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+            results.append(work())
+        thread = threading.Thread(target=run)
         thread.start()
         thread.join()
+        return results[0]
+
+    def post(self, dancer, kind, buttons, x, y):
+        self.in_real_pixels(lambda: self.user.PostMessageW(dancer.window, kind, buttons, (y & 0xFFFF) << 16 | (x & 0xFFFF)))
 
     def grab(self, dancer, dx, dy):
         """Take hold of the champion, and move the mouse by (dx, dy)."""
-        x, y, before = dancer.size[0] // 2, dancer.size[1] - 60, dancer.where
+        (wide, high), before = dancer.sheet.size, dancer.where
+        x, y = wide // 2, high - 60
         self.post(dancer, 0x201, 1, x, y)
-        self.until(lambda: dancer.grip == (x, y))
+        self.until(lambda: dancer.grip == (0, -60))
         self.post(dancer, 0x200, 1, x + dx, y + dy)
         self.until(lambda: dancer.where == (before[0] + dx, before[1] + dy))
 
@@ -290,8 +298,8 @@ class OnTheDesktop(Folder):
         places = [None, (corner[0], corner[1]), (200, 300), (corner[0], 300)]
         for place in places:
             dancer.place = place
-            box = argparse.Namespace(width=dancer.size[0], height=dancer.size[1])
-            self.until(lambda: dancer.window and dancer.where == dancer.corner(box))
+            expected = self.in_real_pixels(lambda: dancer.spot(dancer.sheet.dancer)[0])
+            self.until(lambda: dancer.window and dancer.where == expected)
             with self.fullscreen():
                 self.until(lambda: not dancer.window)
                 drawn = dancer.drawn_frames
@@ -310,7 +318,8 @@ class OnTheDesktop(Folder):
         self.post(dancer, 0x202, 0, 0, 0)
         self.until(lambda: dancer.place)
         place = dancer.place
-        self.assertEqual(place, (corner[0] - 120 + dancer.size[0] // 2, corner[1] - 90 + dancer.size[1]))
+        (wide, high) = dancer.sheet.size
+        self.assertEqual(place, (corner[0] - 120 + wide // 2, corner[1] - 90 + high))
 
         @contextlib.contextmanager
         def told(name, value):
@@ -325,29 +334,168 @@ class OnTheDesktop(Folder):
                 self.until(lambda: not dancer.window)
                 self.assertEqual((dancer.grip, dancer.dragged, dancer.place), (None, None, place))
             self.until(lambda: dancer.window and dancer.where)
-            self.assertEqual(dancer.where, (place[0] - dancer.size[0] // 2, place[1] - dancer.size[1]))
+            self.assertEqual(dancer.where, (place[0] - wide // 2, place[1] - high))
         self.assertEqual(self.said, [])
 
     def test_a_bad_place_is_the_corner_and_it_can_never_be_dragged_out_of_reach(self):
         # Why: a dancer that stands where nobody sees it, such as on a monitor that is gone, could never be moved back.
         dancer = self.dancer(place=(50000, 50000))
         self.until(lambda: dancer.window and dancer.where)
-        corner, screens = dancer.where, (self.user.GetSystemMetrics(80))
+        corner, screens, zoom = dancer.where, self.user.GetSystemMetrics(80), dancer.sheet.zoom
+        (wide, high), beside, above = dancer.sheet.size, 200 * zoom // 4, 300 * zoom // 4
         dancer.place = (-50000, 300)
         time.sleep(0.2)
         self.assertEqual(dancer.where, corner)
         dancer.place = (3, 3)                               # (on the screen, but hardly)
-        self.until(lambda: dancer.where == (200 - dancer.size[0] // 2, 300 - dancer.size[1]))
+        self.until(lambda: dancer.where == (beside - wide // 2, above - high))
         self.grab(dancer, 60, 60)
-        x, y = dancer.grip
+        x, y = dancer.grip[0] + wide // 2, dancer.grip[1] + high
         for _ in range(30):                                 # up and to the left, as far as the mouse goes
             self.post(dancer, 0x200, 1, max(x - 30, 1 - dancer.where[0]), max(y - 30, 1 - dancer.where[1]))
             time.sleep(0.01)
         self.post(dancer, 0x1F, 0, 0, 0)                    # (WM_CANCELMODE, as when another window needs the mouse)
         self.until(lambda: not dancer.grip)
         if screens == 1:
-            self.assertEqual(dancer.place, (200, 300))
+            self.assertEqual(dancer.place, (beside, above))
         self.assertTrue(dancer.window)
+
+    def second(self, size):
+        """Another champion, also solid all over."""
+        box = {"width": size[0], "height": size[1]}
+        champion = self.publish("Other", size=size, **box)[-1]
+        return os.path.join(self.folder, "Other.dancer"), collector.Champion(*(champion[name] for name in
+                                                                               collector.Champion._fields))
+
+    def test_another_champion_comes_without_an_empty_moment_and_one_that_fails_changes_nothing(self):
+        # Why: the one that dances must go on until the next one is ready. A download or file that fails must never
+        # leave people without a dancer, or with an empty or unfinished window.
+        started, finish, read, made = threading.Event(), threading.Event(), collector.read_dancer, []
+
+        class Watched(self.Hidden):
+            def open(self, *given):
+                sheet = super().open(*given)
+                made.append((sheet.window, bool(test.user.IsWindowVisible(collector.wintypes.HANDLE(sheet.window)))))
+                return sheet
+        test, other = self, self.second((300, 240))
+
+        def slow(path, champion):
+            if champion.id == "Other":
+                started.set()
+                finish.wait(5)
+            return read(path, champion)
+        dancer = self.dancer(Watched)
+        self.until(lambda: dancer.window and dancer.where)
+        (wide, high), first, where = dancer.sheet.size, dancer.window, dancer.where
+        place = (where[0] + wide // 2, where[1] + high)
+        dancer.place = place
+        with unittest.mock.patch.object(collector, "read_dancer", slow):
+            dancer.change(*other)
+            self.assertTrue(started.wait(5))
+            drawn = dancer.drawn_frames
+            self.until(lambda: dancer.drawn_frames > drawn + 5)             # (it dances on while the next one is read)
+            self.assertEqual((dancer.window, dancer.good), (first, (self.path, self.champion)))
+            finish.set()
+            self.until(lambda: dancer.good == other and dancer.window != first)
+            self.until(lambda: not dancer.leaving)
+        self.assertEqual([visible for _, visible in made], [False, False])      # (each only shown with a frame in it)
+        self.assertEqual(len(made), 2)
+        self.assertFalse(self.user.IsWindow(collector.wintypes.HANDLE(first)))
+        (wide, high), where = dancer.sheet.size, dancer.where
+        self.assertEqual((where[0] + wide // 2, where[1] + high), place)        # (it stands where the other one stood)
+        window = dancer.window
+        for path in (os.path.join(self.folder, "nowhere.dancer"), __file__):    # (not there, and not a dancer)
+            del self.said[:]
+            dancer.change(path, other[1])
+            self.until(lambda: self.said)
+            drawn = dancer.drawn_frames
+            self.until(lambda: dancer.drawn_frames > drawn + 5)
+            dancer.show(path, other[1], "death")                                # (nor when the scene changes after it)
+            time.sleep(0.5)
+            self.assertEqual((dancer.window, dancer.good, len(self.said)), (window, other, 1))
+        dancer.show(None)                       # (after a pause it is back, too)
+        self.until(lambda: not dancer.window)
+        dancer.show(path, other[1])
+        self.until(lambda: dancer.window)
+        self.assertEqual(dancer.good, other)
+
+    def test_a_right_click_on_it_is_one_change_and_never_gets_in_the_way_of_a_game(self):
+        # Why: the click must end here, or the menu of what is behind opens; and one that is half done must not keep
+        # the dancer over a game.
+        clicks = []
+        dancer = self.dancer(clicked=lambda: clicks.append(1))
+        self.until(lambda: dancer.window and dancer.where)
+        wide, high = dancer.sheet.size
+
+        def button(kind, buttons, x=wide // 2, y=high // 2):
+            self.post(dancer, kind, buttons, x, y)
+        for kind, buttons in ((0x201, 1), (0x202, 0), (0x207, 16), (0x208, 0), (0x20A, 0)):     # left, middle, the wheel
+            button(kind, buttons)
+        button(0x205, 0)                                                        # a right one that did not begin here
+        time.sleep(0.3)
+        self.assertEqual((clicks, dancer.place), ([], None))
+        for end, expected in (((wide // 2 + 2, high // 2), 1), ((wide // 2 + 40, high // 2), 2), ((-30, high // 2), 2),
+                              ((wide // 2, high + 30), 2)):                     # on it, on it, beside it, below it
+            button(0x204, 2)
+            self.until(lambda: dancer.held)
+            button(0x205, 0, *end)
+            self.until(lambda: not dancer.held)
+            self.assertEqual(len(clicks), expected, end)
+        for hide in ("allowed", "game"):
+            button(0x204, 2)
+            self.until(lambda: dancer.held)
+            before = getattr(self, hide)
+            setattr(self, hide, hide == "game")
+            self.until(lambda: not dancer.window)
+            self.assertEqual((dancer.held, len(clicks)), (None, 2))
+            setattr(self, hide, before)
+            self.until(lambda: dancer.window and dancer.where)
+        button(0x201, 1)                                        # (the left button holds it: the right one does nothing)
+        self.until(lambda: dancer.grip)
+        button(0x204, 3)
+        button(0x205, 1)
+        button(0x202, 0)
+        self.until(lambda: not dancer.grip)
+        self.assertEqual((len(clicks), dancer.place, self.said), (2, None, []))
+
+    def test_every_pixel_it_hands_to_windows_is_right_at_every_scaling(self):
+        # Why: Windows shows a pixel with more colour than alpha, or a clear one with colour, as a light or dark box or
+        # fringe around the champion.
+        colours = bytearray(1024)
+        for number in range(1, 256):
+            alpha = (number * 37) % 256
+            colours[4 * number:4 * number + 4] = bytes((alpha, alpha * number // 255, alpha // 3, alpha))
+        wide, high = 97, 61                     # (nothing here divides by 4)
+        pixels = bytes((x * y * 7 + x) % 256 for y in range(high) for x in range(wide))
+        frame = [5, 3, wide, high, 0]
+        dancer = collector.Dancer(110, 70, {"dance": collector.Scene(30, 0, [frame])}, bytes(colours), bytearray(pixels))
+        real, seen = self.Hidden, {}
+
+        class Painted(real):
+            def prepare(self):
+                super().prepare()
+                for zoom in (4, 5, 6, 7, 8, 9, 12):
+                    size = ((110 + 3) // 4 * zoom, (70 + 3) // 4 * zoom)
+                    sheet = self.open(dancer, (50, 50), size, zoom)
+                    self.paint(sheet, frame)
+                    self.paint(sheet, frame)            # (the second one over the first: nothing of that is left)
+                    seen[zoom] = size, bytes(sheet.canvas)
+                    self.shut(sheet)
+        made = self.dancer(Painted, show=False)
+        self.until(lambda: len(seen) == 7 or self.said)
+        made.close()
+        self.assertEqual(self.said, [])
+        for zoom, ((across, down), data) in seen.items():
+            blue, green, red, alpha = (data[channel::4] for channel in range(4))
+            self.assertTrue(all(max(colour) <= clear for *colour, clear in zip(blue, green, red, alpha)), zoom)
+            edge = (5 * zoom // 4 - zoom, 3 * zoom // 4 - zoom, (5 + wide) * zoom // 4 + zoom, (3 + high) * zoom // 4 + zoom)
+            outside = [4 * (y * across + x) for y in range(down) for x in range(across)
+                       if not (edge[0] <= x < edge[2] and edge[1] <= y < edge[3])]
+            self.assertTrue(outside and all(data[at:at + 4] == b"\0\0\0\0" for at in outside), zoom)
+            self.assertGreater(max(alpha), 200, zoom)
+        (across, _), data = seen[4]             # (at 100% each pixel is the file's own)
+        for x, y in ((0, 0), (50, 30), (96, 60)):
+            at, colour = 4 * ((3 + y) * across + 5 + x), pixels[y * wide + x]
+            self.assertEqual(data[at:at + 4], bytes(colours[4 * colour:4 * colour + 4]))
 
     def test_whatever_fails_it_says_so_once_and_is_not_there(self):
         # Why: it runs on every kind of PC; an error in it must end in one line in the log, not in the collector.
@@ -357,7 +505,7 @@ class OnTheDesktop(Folder):
                 raise AttributeError("function 'MonitorFromPoint' not found")       # an old Windows
 
         class NoWindow(self.Hidden):
-            def open(self, dancer):
+            def open(self, *given):
                 raise OSError("no window can be made")
 
         class NoMouse(self.Hidden):

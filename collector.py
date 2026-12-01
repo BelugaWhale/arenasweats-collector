@@ -4156,43 +4156,111 @@ def read_place(value):
     return tuple(value) if good else None
 
 
+def typed(library, *functions):
+    """A library of Windows', with what these functions give and take: (name, what it gives, *what it takes)."""
+    for name, result, *takes in functions:
+        function = getattr(library, name)
+        function.restype, function.argtypes = result, takes
+    return library
+
+
+class Enlarger:
+    """Windows' own imaging (WIC), which enlarges a picture smoothly: a frame takes it 0.2 to 0.4 ms. For one thread."""
+    # IWICImagingFactory's class and interface, and the pixels: blue, green, red, alpha, already multiplied by alpha.
+    KIND, FACTORY, PIXELS = (struct.pack("<IHH", *start) + bytes.fromhex(end) for start, end in (
+        ((0xCACAF262, 0x9370, 0x4615), "a13b9f5539da4c0a"), ((0xEC5EC8A9, 0xC395, 0x4314), "9c7754d7a935ff70"),
+        ((0x6FDDC324, 0x4E03, 0x4BFE), "b1853d77768dc910")))
+
+    def __init__(self):
+        def method(number, name, *takes):           # by its number in its interface (wincodec.h); raises OSError
+            return ctypes.WINFUNCTYPE(ctypes.HRESULT, *takes)(number, name)
+        size, anything = wintypes.UINT, ctypes.c_void_p
+        self.from_memory = method(20, "CreateBitmapFromMemory", size, size, anything, size, size, anything, anything)
+        self.new_scaler = method(11, "CreateBitmapScaler", anything)
+        self.initialize = method(8, "Initialize", anything, size, size, ctypes.c_int)
+        self.copy = method(7, "CopyPixels", anything, size, size, anything)
+        self.release = ctypes.WINFUNCTYPE(wintypes.ULONG)(2, "Release")
+        self.ole, self.factory = ctypes.OleDLL("ole32"), ctypes.c_void_p()
+        self.ole.CoInitializeEx(None, 0)
+        self.ole.CoCreateInstance(self.KIND, None, 1, self.FACTORY, ctypes.byref(self.factory))
+
+    def enlarge(self, source, wide, high, zoom, target, across, room):
+        """Enlarge `wide` x `high` pixels at `source` by `zoom` quarters, to the address `target`, where a row takes
+        `across` bytes and `room` bytes are left."""
+        bitmap, scaler = ctypes.c_void_p(), ctypes.c_void_p()
+        try:
+            self.from_memory(self.factory, wide, high, self.PIXELS, 4 * wide, 4 * wide * high, source, ctypes.byref(bitmap))
+            self.new_scaler(self.factory, ctypes.byref(scaler))
+            self.initialize(scaler, bitmap, wide * zoom // 4, high * zoom // 4, 1)          # (1: linear)
+            self.copy(scaler, None, across, room, target)
+        finally:
+            for made in (scaler, bitmap):
+                if made:
+                    self.release(made)
+
+    def close(self):
+        if self.factory:
+            self.release(self.factory)
+        self.ole.CoUninitialize()
+
+
+class Sheet:
+    """One window of the dancer's, and the picture in it, for one champion at one size. Neither ever changes its size."""
+    window = bitmap = None
+
+    def __init__(self, dancer, size, zoom):
+        self.dancer, self.size, self.zoom = dancer, size, zoom
+        self.tables = [dancer.colours[channel::4] for channel in range(4)]
+        self.room = bytearray(4 * max(frame[2] * frame[3] for scene in dancer.scenes.values() for frame in scene.frames))
+        self.source = (ctypes.c_ubyte * (4 * (size[0] * 4 // zoom) * (size[1] * 4 // zoom)))() if zoom != 4 else None
+
+
 class DesktopDancer:
     """The champion in the bottom right corner of the main screen, just above the taskbar, or where it was dragged to.
     A window of its own, with smooth edges (each pixel has its own transparency: UpdateLayeredWindow), that never takes
     the focus, and that is neither in the taskbar nor in Alt+Tab. Clicks on its empty parts go to what is behind it.
-    The champion itself can be dragged, with nothing but the mouse messages Windows sends to this window. It is above
-    ordinary windows, but never above a game or another fullscreen program: while one is shown (in_the_way), the
+    The champion itself can be dragged, and a right-click on it asks for the next one (`clicked`), with nothing but the
+    mouse messages Windows sends to this window. It is above ordinary windows, but never above a game or another fullscreen program: while one is shown (in_the_way), the
     game's program runs (`game`), or `allowed` says no, there is no window at all, and nothing is drawn.
 
-    Use it from any thread: show(path, champion, "dance" or "death"), show(None) for no dancer (its frames are then
-    freed), and close(). It works in a thread of its own, so that it stays smooth while the collector or its window is
-    busy. When something fails, it says so (`say`), once, and is not there. A file that cannot be used is tried again
-    at the next show().
-    `allowed` (asked for every frame) and `game` (every GAME_SECONDS while it is shown) are called in that thread.
-    `place` is where its bottom centre, where it stands, was dropped last (None: never, it is in the corner): the same
-    for every champion. It only changes as the champion is dropped. All places are in this thread's own pixels, as if
-    every screen's scaling were 100% (see prepare)."""
+    Use it from any thread: show(path, champion, "dance" or "death"), change(path, champion) for another champion in the
+    same scene, show(None) for no dancer (its frames are then freed), and close(). It works in a thread of its own, so
+    that it stays smooth while the collector or its window is busy. A champion's file is read in yet another one: the
+    champion that is there dances on until the next one is ready, and stays when that one cannot be used (until the next
+    show() or change()). When something fails, it says so (`say`), once, and is not there.
+    `allowed` (asked for every frame), `game` (every GAME_SECONDS while it is shown) and `clicked` are called in its
+    thread. `place` is where its bottom centre, where it stands, was dropped last (None: never, it is in the corner): the
+    same for every champion. It only changes as the champion is dropped. `good` is the (path, champion) that was ready
+    last. All places and sizes are in real pixels, on every screen: its own size at 100% scaling, and enlarged to a
+    screen's scaling (`zoom`: in quarters, 6 at 150%)."""
     LOOK_SECONDS = 0.25         # how often it looks for fullscreen programs (and at once when another window comes in front)
     HIDDEN_SECONDS = 1.0        # ... and while it is hidden
     GAME_SECONDS = 2.0
     DRAG_SECONDS = 0.005        # how often it looks for the mouse's messages while it is dragged (otherwise: every frame)
     AGAIN_SECONDS = 60          # after something failed
-    BESIDE, ABOVE = 200, 300    # this much on either side of its place, and above it, stays on one screen, above the
-                                # taskbar: nearly all of each champion while it dances. So the middle of its window is on
-                                # that screen too. Between two screens with different scaling there is a gap in this
-                                # thread's pixels, and Windows puts a window whose middle is in it somewhere else (seen
-                                # with 150% and 100%).
+    REDRAW_SECONDS = 1.0        # it draws this often also when nothing moves: should Windows ever lose its picture (a
+                                # graphics driver that restarts), it is back by then
+    BESIDE, ABOVE = 200, 300    # this much (at 100% scaling) on either side of its place, and above it, stays on one
+                                # screen, above the taskbar: nearly all of each champion while it dances
+    NEAR = 4                    # a mouse that moves less than this between a button's down and up has not moved
     # What Windows says about the user: not there, busy or a fullscreen program, a fullscreen game, presenting, a
     # fullscreen app (1, 2, 3, 4, 7). Left out: 5 (nothing special) and 6 (quiet hours).
     AWAY = (1, 2, 3, 4, 7)
     # Windows' own windows that can be as large as the screen: the desktop, the Start menu and its like, Alt+Tab.
     SHELL = ("Progman", "WorkerW", "#32769", "Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow")
 
-    def __init__(self, say, allowed=lambda: True, game=lambda: False, place=None):
-        self.say, self.allowed, self.game, self.place = say, allowed, game, place
-        self.wanted, self.closing = None, False
-        self.window = self.dc = self.bitmap = self.said = self.kind = None
-        self.grip = self.dragged = None     # while it is dragged: where the mouse holds it, and its place by now
+    def __init__(self, say, allowed=lambda: True, game=lambda: False, place=None, clicked=lambda: None):
+        self.say, self.allowed, self.game, self.place, self.clicked = say, allowed, game, place, clicked
+        self.wanted, self.closing, self.asking = None, False, threading.Lock()
+        self.good, self.bad = None, set()   # the (path, champion) that was ready last, and those that cannot be used
+        self.loading = self.loaded = None   # the one being read, and then (it, its frames or None)
+        self.sheet = self.leaving = None    # its window, and the one before until the next frame (Sheet)
+        self.where = self.frame = None      # what is drawn: the window's corner, the frame,
+        self.drawn_at = 0.0                 # ... and when
+        self.stale = False                  # the screens have changed: it needs a new window
+        self.enlarger = self.said = self.kind = None
+        self.grip = self.dragged = None     # while it is dragged: the mouse's place from its own, and its place by now
+        self.held = None                    # where the right button went down on it
         self.looking = False                # it looks at what is behind it (in_the_way)
         self.game_on, self.game_looked = False, float("-inf")
         self.drawn_frames = 0               # (how many it has drawn, for tests)
@@ -4201,13 +4269,29 @@ class DesktopDancer:
         self.thread.start()
 
     def show(self, path, champion=None, scene="dance"):
-        self.wanted = (path, champion, scene) if path else None
+        with self.asking:
+            self.wanted, self.bad = (path, champion, scene) if path else None, set()
+        self.wake.set()
+
+    def change(self, path, champion):
+        with self.asking:
+            if self.wanted:
+                self.wanted, self.bad = (path, champion, self.wanted[2]), set()
         self.wake.set()
 
     def close(self):
         self.closing = True
         self.wake.set()
         self.thread.join(2)
+
+    @property
+    def window(self):
+        return self.sheet and self.sheet.window
+
+    def load(self, file):
+        """In a thread of its own: read a champion's file."""
+        self.loaded = file, self.attempt(read_dancer, *file)
+        self.wake.set()
 
     # -- everything below happens in the dancer's own thread -----------------------------------------------------
     def run(self):
@@ -4220,25 +4304,38 @@ class DesktopDancer:
             self.attempt(self.hide)
             if self.kind:
                 self.attempt(self.user.UnregisterClassW, self.kind, self.program)
+            if self.enlarger:
+                self.attempt(self.enlarger.close)
 
     def dance(self):
-        shown = dancer = front = None
+        dancer = have = shown = front = None        # the frames in memory, whose they are (path, champion), (that, the scene)
         began = looked = 0.0
         while True:
             self.wake.clear()
             if self.closing:
                 return
-            wanted = self.wanted
-            if wanted != shown:
-                if not (wanted and shown and wanted[:2] == shown[:2] and dancer):
-                    self.hide()
-                    dancer = None       # (so that two champions are never in memory at once)
-                    dancer = wanted and self.attempt(read_dancer, *wanted[:2])
-                shown, began = wanted, time.perf_counter()
-            if not dancer:
-                shown = None
+            wanted, loaded = self.wanted, self.loaded
+            if loaded:
+                self.loading = self.loaded = None
+                if not loaded[1]:
+                    self.bad.add(loaded[0])
+            file = wanted and next((one for one in (wanted[:2], self.good) if one and one not in self.bad), None)
+            if loaded and loaded[1] and loaded[0] == file:
+                dancer, have, self.good = loaded[1], file, file
+            loaded = None                   # (no frames are kept but the champion's that is shown)
+            if not file:
+                self.hide()
+                dancer = have = None
                 self.wake.wait()
                 continue
+            if file != have and not self.loading:
+                self.loading = file
+                threading.Thread(target=self.load, args=(file,), name="dancer file", daemon=True).start()
+            if not dancer:
+                self.wake.wait()
+                continue
+            if (have, wanted[2]) != shown:
+                shown, began = (have, wanted[2]), time.perf_counter()
             now, foreground, allowed = time.perf_counter(), self.user.GetForegroundWindow(), self.allowed()
             if not (self.window and allowed and foreground == front and now - looked < self.LOOK_SECONDS):
                 front, looked = foreground, now
@@ -4247,7 +4344,7 @@ class DesktopDancer:
                     self.hide()
                     self.wake.wait(self.AGAIN_SECONDS if away is None else self.HIDDEN_SECONDS)
                     continue
-            scene = dancer.scenes[shown[2]]
+            scene = dancer.scenes[wanted[2]]
             if not self.window:
                 began = now
             turn = int((now - began) * scene.fps)       # (by the clock: when the PC is busy it leaves frames out)
@@ -4275,7 +4372,8 @@ class DesktopDancer:
 
     def prepare(self):
         self.user, self.gdi = ctypes.WinDLL("user32", use_last_error=True), ctypes.WinDLL("gdi32", use_last_error=True)
-        self.shell, kernel = ctypes.WinDLL("shell32"), ctypes.WinDLL("kernel32")
+        self.shell, self.dwm, kernel = ctypes.WinDLL("shell32"), ctypes.WinDLL("dwmapi"), ctypes.WinDLL("kernel32")
+        self.core = ctypes.WinDLL("shcore")
         handle, number, text, anything = wintypes.HANDLE, ctypes.c_int, wintypes.LPCWSTR, ctypes.c_void_p
         wide, long = ctypes.c_size_t, ctypes.c_ssize_t      # WPARAM, LPARAM
         for library, name, result, *takes in (
@@ -4287,7 +4385,8 @@ class DesktopDancer:
                 (self.user, "MonitorFromWindow", handle, handle, wintypes.DWORD),
                 (self.user, "MonitorFromPoint", handle, wintypes.POINT, wintypes.DWORD),
                 (self.user, "GetMonitorInfoW", wintypes.BOOL, handle, anything),
-                (self.user, "SystemParametersInfoW", wintypes.BOOL, wintypes.UINT, wintypes.UINT, anything, wintypes.UINT),
+                (self.core, "GetDpiForMonitor", ctypes.c_long, handle, number, anything, anything),
+                (self.dwm, "DwmSetWindowAttribute", ctypes.c_long, handle, wintypes.DWORD, anything, wintypes.DWORD),
                 (self.user, "LoadCursorW", handle, handle, anything),
                 (self.user, "RegisterClassW", wintypes.ATOM, anything),
                 (self.user, "UnregisterClassW", wintypes.BOOL, text, handle),
@@ -4306,15 +4405,13 @@ class DesktopDancer:
                 (self.gdi, "SelectObject", handle, handle, handle), (self.gdi, "DeleteObject", wintypes.BOOL, handle),
                 (self.gdi, "DeleteDC", wintypes.BOOL, handle), (kernel, "GetModuleHandleW", handle, text),
                 (self.shell, "SHQueryUserNotificationState", ctypes.c_long, anything)):
-            function = getattr(library, name)
-            function.restype, function.argtypes = result, takes
-        # In this thread, 100% scaling counts as the size of everything, and Windows enlarges the window to the screen's
-        # own scaling (125%, 150%) as it shows it: that costs nothing here. It gives the mouse's and the screens' places
-        # in the same way. (Windows 10 from 2016 on; before, the champion is smaller at such a scaling.)
+            typed(library, (name, result, *takes))
+        # Everything in this thread is in real pixels, on every screen, and Windows never enlarges its window itself (it
+        # would have to make that again, at another size, whenever it comes to another scaling). Windows 10 from 2016 on;
+        # before, only on the main screen.
         if hasattr(self.user, "SetThreadDpiAwarenessContext"):
-            set_context = self.user.SetThreadDpiAwarenessContext
-            set_context.restype, set_context.argtypes = handle, (handle,)
-            set_context(ctypes.c_void_p(-1))        # DPI_AWARENESS_CONTEXT_UNAWARE
+            set_context = typed(self.user, ("SetThreadDpiAwarenessContext", handle, handle)).SetThreadDpiAwarenessContext
+            set_context(ctypes.c_void_p(-4)) or set_context(ctypes.c_void_p(-3))        # PER_MONITOR_AWARE_V2, or the first
         procedure = ctypes.WINFUNCTYPE(long, handle, wintypes.UINT, wide, long)
 
         class WindowClass(ctypes.Structure):        # WNDCLASSW
@@ -4329,36 +4426,35 @@ class DesktopDancer:
             raise ctypes.WinError(ctypes.get_last_error())
         self.kind = kind.name
 
-    def corner(self, dancer):
-        """The box's top left corner: with its bottom centre where it is being dragged or was dropped; or at the bottom
-        right of the main screen, without its taskbar (its work area), also when the place where it was dropped is on
-        no screen now."""
-        place = self.dragged
-        if not place and self.place:
-            x, y = self.place
-            place = self.on_screen(self.user.MonitorFromPoint(wintypes.POINT(x, y - 1), 0), x, y)
+    def spot(self, dancer):
+        """(the window's top left corner, its size, its zoom): with its bottom centre where it is being dragged or was
+        dropped; or at the bottom right of the main screen, above its taskbar (in its work area), also when the place
+        where it was dropped is on no screen now."""
+        place, zoom, area = self.dragged or self.place, 4, None
         if place:
-            return place[0] - dancer.width // 2, place[1] - dancer.height
-        area = wintypes.RECT()
-        if not self.user.SystemParametersInfoW(0x30, 0, ctypes.byref(area), 0):         # SPI_GETWORKAREA
-            raise ctypes.WinError(ctypes.get_last_error())
-        return area.right - dancer.width, area.bottom - dancer.height
+            monitor = self.user.MonitorFromPoint(wintypes.POINT(place[0], place[1] - 1), 0)
+            zoom, area = self.screen(monitor) if monitor else (4, (0, 0, 0, 0))
+            place = self.on_screen(zoom, area, *place)
+        if not place:
+            zoom, area = self.screen(self.user.MonitorFromPoint(wintypes.POINT(0, 0), 1))       # (1: the main screen)
+        wide, high = ((side + 3) // 4 * zoom for side in (dancer.width, dancer.height))
+        left, bottom = (place[0] - wide // 2, place[1]) if place else (area[2] - wide, area[3])
+        return (left, bottom - high), (wide, high), zoom
 
-    def on_screen(self, monitor, x, y):
-        """A place, moved so that BESIDE and ABOVE are in this screen's work area. None without a screen, or when it is
-        too small."""
-        _, _, (left, top, right, bottom) = self.screen(monitor) if monitor else (None, None, (0, 0, 0, 0))
-        if right - left < 2 * self.BESIDE or bottom - top < self.ABOVE:
+    def on_screen(self, zoom, area, x, y):
+        """A place, moved so that BESIDE and ABOVE are in this screen's work area. None when that is too small."""
+        (left, top, right, bottom), beside, above = area, self.BESIDE * zoom // 4, self.ABOVE * zoom // 4
+        if right - left < 2 * beside or bottom - top < above:
             return None
-        return min(max(x, left + self.BESIDE), right - self.BESIDE), min(max(y, top + self.ABOVE), bottom)
+        return min(max(x, left + beside), right - beside), min(max(y, top + above), bottom)
 
     def screen(self, monitor):
-        """(a screen's left and top, its width and height, its work area)."""
-        info = (wintypes.LONG * 10)(40)             # MONITORINFO: its size, the screen, its work area, flags
-        if not self.user.GetMonitorInfoW(monitor, info):
-            return (0, 0), (1, 1), (0, 0, 0, 0)     # (it has just been unplugged)
-        left, top, right, bottom = info[1:5]
-        return (left, top), (right - left, bottom - top), tuple(info[5:9])
+        """(the champion's zoom on a screen, the screen's work area)."""
+        dpi, info = (wintypes.UINT * 2)(96, 96), (wintypes.LONG * 10)(40)
+        if not self.user.GetMonitorInfoW(monitor, info):        # MONITORINFO: its size, the screen, its work area, flags
+            return 4, (0, 0, 0, 0)                              # (it has just been unplugged)
+        self.core.GetDpiForMonitor(monitor, 0, dpi, ctypes.byref(dpi, 4))
+        return max(4, int(dpi[0] / 24 + 0.5)), tuple(info[5:9])
 
     def in_the_way(self, dancer, front):
         """Whether a game or another fullscreen program is shown. Windows says so; or the window in front, or one of
@@ -4367,15 +4463,15 @@ class DesktopDancer:
         state = ctypes.c_int()
         if self.shell.SHQueryUserNotificationState(ctypes.byref(state)) == 0 and state.value in self.AWAY:
             return True
-        left, top = self.corner(dancer)
-        right, bottom = left + dancer.width - 1, top + dancer.height - 1
+        (left, top), (wide, high), _ = self.spot(dancer)
+        right, bottom = left + wide - 1, top + high - 1
         self.looking = True             # (its own window lets these through to what is behind it: see message)
         try:
             behind = {self.user.WindowFromPoint(wintypes.POINT(x, y))
                       for x in (left, (left + right) // 2, right) for y in (top, (top + bottom) // 2, bottom)}
         finally:
             self.looking = False
-        if self.window and self.window in behind:       # (never seen; without this, a game behind it would be missed)
+        if behind & {sheet.window for sheet in (self.sheet, self.leaving) if sheet}:        # (never seen; without this, a game behind it would be missed)
             raise OSError("Windows does not say what is behind the dancer")
         if any(self.covers_screen(window) for window in behind | {front} if window):
             return True
@@ -4395,52 +4491,93 @@ class DesktopDancer:
             return False            # (it has just been closed)
         return mine.left <= screen[1] and mine.top <= screen[2] and mine.right >= screen[3] and mine.bottom >= screen[4]
 
-    def open(self, dancer):
-        width, height = self.size = dancer.width, dancer.height
-        self.dc, bits = self.gdi.CreateCompatibleDC(None), ctypes.c_void_p()
-        header = struct.pack("<IiiHHIIiiII", 40, width, -height, 1, 32, 0, 0, 0, 0, 0, 0)       # 32 bits, top row first
-        self.bitmap = self.gdi.CreateDIBSection(self.dc, header, 0, ctypes.byref(bits), None, 0)
-        if not self.bitmap:
-            raise ctypes.WinError(ctypes.get_last_error())
-        self.old_bitmap = self.gdi.SelectObject(self.dc, self.bitmap)
-        self.canvas = memoryview((ctypes.c_ubyte * (width * height * 4)).from_address(bits.value)).cast("B")
-        self.address = bits.value
-        self.tables = [dancer.colours[channel::4] for channel in range(4)]
-        self.room = bytearray(4 * max(frame[2] * frame[3] for scene in dancer.scenes.values() for frame in scene.frames))
-        self.frame, self.where = None, None
-        # WS_POPUP: no border. The rest: LAYERED (its own transparency: where that is complete, clicks go to what is
-        # behind), NOACTIVATE (never the focus), TOOLWINDOW (not in the taskbar or Alt+Tab), TOPMOST.
-        self.window = self.user.CreateWindowExW(0x80000 | 0x8000000 | 0x80 | 0x8, self.kind, "ArenaSweats dancer",
-                                                0x80000000, 0, 0, width, height, None, None, self.program, None)
-        if not self.window:
-            raise ctypes.WinError(ctypes.get_last_error())
+    def open(self, dancer, where, size, zoom):
+        """A window that is not shown yet, where it belongs, and its picture."""
+        sheet, (wide, high), bits = Sheet(dancer, size, zoom), size, ctypes.c_void_p()
+        sheet.dc = self.gdi.CreateCompatibleDC(None)
+        header = struct.pack("<IiiHHIIiiII", 40, wide, -high, 1, 32, 0, 0, 0, 0, 0, 0)          # 32 bits, top row first
+        sheet.bitmap = self.gdi.CreateDIBSection(sheet.dc, header, 0, ctypes.byref(bits), None, 0)
+        if sheet.bitmap:
+            sheet.before, sheet.address = self.gdi.SelectObject(sheet.dc, sheet.bitmap), bits.value
+            sheet.canvas = memoryview((ctypes.c_ubyte * (4 * wide * high)).from_address(bits.value)).cast("B")
+            # WS_POPUP: no border. The rest: LAYERED (its own transparency: where that is complete, clicks go to what is
+            # behind), NOACTIVATE (never the focus), TOOLWINDOW (not in the taskbar or Alt+Tab), TOPMOST.
+            sheet.window = self.user.CreateWindowExW(
+                0x80000 | 0x8000000 | 0x80 | 0x8, self.kind, "ArenaSweats dancer", 0x80000000, *where, *size, None, None,
+                self.program, None)
+        if not sheet.window:
+            error = ctypes.WinError(ctypes.get_last_error())
+            self.shut(sheet)
+            raise error
+        # Windows never fades it in or out, and draws no frame, shadow, round corners (Windows 11) or edge (Windows 11).
+        for what, value in ((3, 1), (2, 1), (33, 1), (34, 0xFFFFFFFE)):
+            self.dwm.DwmSetWindowAttribute(sheet.window, what, ctypes.byref(wintypes.DWORD(value)), 4)
+        return sheet
+
+    def shut(self, sheet):
+        """Close a window and free its picture."""
+        if sheet.window:
+            self.user.DestroyWindow(sheet.window)
+        if sheet.bitmap:
+            sheet.canvas.release()
+            self.gdi.SelectObject(sheet.dc, sheet.before)
+            self.gdi.DeleteObject(sheet.bitmap)
+        self.gdi.DeleteDC(sheet.dc)
+
+    def paint(self, sheet, frame):
+        """Draw a frame into a window's picture."""
+        (x, y, wide, high, start), (across, down), zoom = frame, sheet.size, sheet.zoom
+        size, index = wide * high, sheet.dancer.pixels[start:start + wide * high]
+        for channel, table in enumerate(sheet.tables):
+            sheet.room[channel:4 * size:4] = index.translate(table)
+        ctypes.memset(sheet.address, 0, len(sheet.canvas))
+        left = top = 0
+        target, row = sheet.canvas, 4 * across
+        if zoom != 4:
+            # Only the part with the frame is enlarged: from and to whole groups of 4 pixels, so that it is enlarged the
+            # same way wherever it is, and with a clear pixel around it, so that its edges are smooth.
+            left, top = max(x - 1, 0) // 4 * 4, max(y - 1, 0) // 4 * 4
+            right, bottom = min((x + wide + 4) // 4 * 4, 4 * across // zoom), min((y + high + 4) // 4 * 4, 4 * down // zoom)
+            target, row = memoryview(sheet.source).cast("B"), 4 * (right - left)
+            ctypes.memset(sheet.source, 0, row * (bottom - top))
+        rows, to = memoryview(sheet.room), (y - top) * row + 4 * (x - left)
+        for at in range(0, 4 * size, 4 * wide):
+            target[to:to + 4 * wide] = rows[at:at + 4 * wide]
+            to += row
+        if zoom != 4:
+            self.enlarger = self.enlarger or Enlarger()
+            at = 4 * (top * zoom // 4 * across + left * zoom // 4)
+            self.enlarger.enlarge(sheet.source, right - left, bottom - top, zoom, sheet.address + at, 4 * across,
+                                  len(sheet.canvas) - at)
 
     def draw(self, dancer, frame):
-        """Put a frame into the window (which is opened when there is none). Returns True."""
-        new = not self.window
+        """Put a frame into the window. Another champion, another zoom or changed screens get a new window: it is made
+        where it belongs, and is only shown with a whole frame in it. The one before goes with the next frame. So there
+        is always one, and Windows never has to show one that is empty or unfinished, that changes its size, or that
+        comes to another scaling. Returns True."""
+        if self.leaving:
+            leaving, self.leaving = self.leaving, None
+            self.shut(leaving)
+        (where, size, zoom), now = self.spot(dancer), time.perf_counter()
+        new = not self.sheet or self.sheet.dancer is not dancer or self.sheet.zoom != zoom or self.stale
         if new:
-            self.open(dancer)
-        where = self.corner(dancer)
-        if frame is not self.frame or where != self.where:
-            x, y, width, height, start = frame
-            size, across = width * height, 4 * dancer.width
-            index = dancer.pixels[start:start + size]
-            for channel, table in enumerate(self.tables):
-                self.room[channel:4 * size:4] = index.translate(table)
-            ctypes.memset(self.address, 0, len(self.canvas))
-            rows, to = memoryview(self.room), y * across + 4 * x
-            for at in range(0, 4 * size, 4 * width):
-                self.canvas[to:to + 4 * width] = rows[at:at + 4 * width]
-                to += across
+            self.leaving, self.sheet = self.sheet, self.open(dancer, where, size, zoom)
+            self.stale, self.frame = False, None
+        sheet = self.sheet
+        if frame is not self.frame or where != self.where or now - self.drawn_at >= self.REDRAW_SECONDS:
+            self.paint(sheet, frame)
             if not self.user.UpdateLayeredWindow(
-                    self.window, None, ctypes.byref(wintypes.POINT(*where)),
-                    ctypes.byref(wintypes.SIZE(dancer.width, dancer.height)), self.dc, ctypes.byref(wintypes.POINT(0, 0)), 0,
-                    b"\0\0\xff\1", 2):          # (over what is behind, by each pixel's alpha; ULW_ALPHA)
-                raise ctypes.WinError(ctypes.get_last_error())
-            self.frame, self.where = frame, where
+                    sheet.window, None, ctypes.byref(wintypes.POINT(*where)), ctypes.byref(wintypes.SIZE(*size)), sheet.dc,
+                    ctypes.byref(wintypes.POINT(0, 0)), 0, b"\0\0\xff\1", 2):      # (over what is behind, by each
+                raise ctypes.WinError(ctypes.get_last_error())                      # pixel's alpha; ULW_ALPHA)
+            self.frame, self.where, self.drawn_at = frame, where, now
             self.drawn_frames += 1
         if new:
-            self.user.ShowWindow(self.window, 4)            # SW_SHOWNOACTIVATE
+            self.user.ShowWindow(sheet.window, 4)           # SW_SHOWNOACTIVATE
+            if self.grip or self.held:                      # (a button is down on it: go on with the new window)
+                if self.grip:
+                    self.grip = tuple(part * zoom // self.leaving.zoom for part in self.grip)
+                self.user.SetCapture(sheet.window)
         message = wintypes.MSG()
         while self.user.PeekMessageW(ctypes.byref(message), None, 0, 0, 1):     # (Windows expects this of every window)
             self.user.DispatchMessageW(ctypes.byref(message))
@@ -4453,49 +4590,58 @@ class DesktopDancer:
                 return -1                           # HTTRANSPARENT: Windows goes on to the window behind
             if kind == 0x21:                        # WM_MOUSEACTIVATE
                 return 3                            # MA_NOACTIVATE: a click does not give it the focus
-            if kind in (0x200, 0x201, 0x202, 0x215):
-                self.mouse(kind, wide, *struct.unpack("hh", struct.pack("I", long & 0xFFFFFFFF)))
+            if kind == 0x7E:                        # WM_DISPLAYCHANGE
+                self.stale = True
+            if 0x200 <= kind <= 0x20E or kind == 0x215:     # anything the mouse does (so also no menu: none of it goes
+                if window == self.window:                   # on to Windows), or WM_CAPTURECHANGED
+                    self.mouse(kind, wide, *struct.unpack("hh", struct.pack("I", long & 0xFFFFFFFF)))
                 return 0
         except Exception as error:
             self.failed(error)
         return self.user.DefWindowProcW(window, kind, wide, long)
 
     def mouse(self, kind, buttons, x, y):
-        """One of the mouse's messages, with its place in the window."""
-        if kind == 0x201:                                       # WM_LBUTTONDOWN: the left button holds it here
-            self.grip = (x, y)
-            self.user.SetCapture(self.window)                   # (from now on its moves come here, wherever it goes)
-        elif self.grip and kind == 0x200 and buttons & 1:       # WM_MOUSEMOVE, with the left button down
-            if self.dragged or (x, y) != self.grip:             # (Windows sends one after a click, too, without a move)
-                self.follow(x, y)
-        elif self.grip:     # WM_LBUTTONUP, a move without the button (it was let go unseen), or WM_CAPTURECHANGED: another
-            self.let_go(True)                                   # window has taken the mouse
+        """One of the mouse's messages, with its place in the window. The left button drags it. The right one, when it
+        goes down and up on the champion, asks for the next one. From a button's down to its up, all of them come here,
+        wherever the mouse is: so what is behind never gets only the end of a click, which could open its menu."""
+        wide, high = self.sheet.size
+        at, grip = (self.where[0] + x, self.where[1] + y), (x - wide // 2, y - high)
+        if kind == 0x201 and not self.grip:                 # WM_LBUTTONDOWN
+            self.grip, self.held = grip, None
+            self.user.SetCapture(self.window)
+        elif kind == 0x204 and not self.grip:               # WM_RBUTTONDOWN
+            self.held = at
+            self.user.SetCapture(self.window)
+        elif self.grip:
+            if kind == 0x200 and buttons & 1:               # WM_MOUSEMOVE, with the left button down
+                if self.dragged or self.apart(grip, self.grip):     # (Windows sends one after a click, too)
+                    self.follow(*at)
+            elif kind in (0x200, 0x202, 0x215):     # WM_LBUTTONUP, a move without the button (it was let go unseen), or
+                self.let_go(True)                   # WM_CAPTURECHANGED: another window has taken the mouse
+        elif self.held:
+            if kind in (0x205, 0x215) or (kind == 0x200 and not buttons & 2):       # (WM_RBUTTONUP, or the same two)
+                held, self.held = self.held, None
+                self.user.ReleaseCapture()
+                # (it may have danced away from under a mouse that has not moved)
+                if kind == 0x205 and (not self.apart(at, held) or (
+                        0 <= x < wide and 0 <= y < high and self.sheet.canvas[4 * (y * wide + x) + 3])):
+                    self.clicked()
+
+    def apart(self, one, two):
+        return max(abs(one[0] - two[0]), abs(one[1] - two[1])) >= self.NEAR
 
     def follow(self, x, y):
-        """The mouse, which holds it, is at (x, y) in the window now: go along, on the screen where the mouse is."""
-        left, top = self.where[0] + x, self.where[1] + y
-        monitor = self.user.MonitorFromPoint(wintypes.POINT(left, top), 0)
-        if not monitor and hasattr(self.user, "SetThreadDpiAwarenessContext"):
-            # It is on no screen in this thread's pixels (see BESIDE): find the mouse in real ones.
-            mine, before = wintypes.RECT(), self.user.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
-            try:
-                self.user.GetWindowRect(self.window, ctypes.byref(mine))
-                left = mine.left + x * (mine.right - mine.left) // self.size[0]
-                top = mine.top + y * (mine.bottom - mine.top) // self.size[1]
-                monitor = self.user.MonitorFromPoint(wintypes.POINT(left, top), 2)          # (the nearest one)
-                real, real_size, _ = self.screen(monitor)
-            finally:
-                self.user.SetThreadDpiAwarenessContext(before)
-            corner, size, _ = self.screen(monitor)
-            left = corner[0] + (left - real[0]) * size[0] // real_size[0]
-            top = corner[1] + (top - real[1]) * size[1] // real_size[1]
-        place = self.on_screen(monitor, left - self.grip[0] + self.size[0] // 2, top - self.grip[1] + self.size[1])
+        """The mouse, which holds it, is at (x, y) now: go along, on the screen where the mouse is."""
+        sheet, (zoom, area) = self.sheet, self.screen(self.user.MonitorFromPoint(wintypes.POINT(x, y), 2))  # (2: the nearest)
+        place = self.on_screen(zoom, area, *(here - part * zoom // sheet.zoom for here, part in zip((x, y), self.grip)))
         if place and place != self.dragged:
-            self.dragged, where = place, (place[0] - self.size[0] // 2, place[1] - self.size[1])
-            if not self.user.UpdateLayeredWindow(self.window, None, ctypes.byref(wintypes.POINT(*where)), None, None, None,
-                                                 0, None, 0):
-                raise ctypes.WinError(ctypes.get_last_error())
-            self.where = where
+            self.dragged = place
+            if zoom == sheet.zoom:              # (otherwise the next frame has a new window, of the right size)
+                where = place[0] - sheet.size[0] // 2, place[1] - sheet.size[1]
+                if not self.user.UpdateLayeredWindow(sheet.window, None, ctypes.byref(wintypes.POINT(*where)), None, None,
+                                                     None, 0, None, 0):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                self.where = where
 
     def let_go(self, dropped):
         """The drag ends, and it stays where it was dropped. (When it has to hide instead, it comes back at its place
@@ -4506,18 +4652,15 @@ class DesktopDancer:
             self.place = dragged
 
     def hide(self):
-        """Close the window and free its picture."""
+        """Close its window, and the one before if that is still there."""
         if self.grip:
             self.let_go(False)
-        if self.window:
-            self.user.DestroyWindow(self.window)
-        if self.bitmap:
-            self.canvas.release()
-            self.gdi.SelectObject(self.dc, self.old_bitmap)
-            self.gdi.DeleteObject(self.bitmap)
-        if self.dc:
-            self.gdi.DeleteDC(self.dc)
-        self.window = self.bitmap = self.dc = None
+        elif self.held:
+            self.held = None
+            self.user.ReleaseCapture()
+        sheets, self.sheet, self.leaving = (self.sheet, self.leaving), None, None
+        for sheet in filter(None, sheets):
+            self.shut(sheet)
 
 
 # ---- the window's letters and pictures ----------------------------------------------------------------------------
@@ -5013,14 +5156,6 @@ def screen_scale(root):
     return root.winfo_fpixels("1i") / 96
 
 
-def typed(library, *functions):
-    """A library of Windows', with what these functions give and take: (name, what it gives, *what it takes)."""
-    for name, result, *takes in functions:
-        function = getattr(library, name)
-        function.restype, function.argtypes = result, takes
-    return library
-
-
 @functools.lru_cache(None)
 def window_calls():
     """(user32, gdi32) with what the window uses of them."""
@@ -5316,6 +5451,8 @@ class Window(Body):
         self.champions, self.dancer_file, self.dancer, self.guided = [], None, None, None
         self.dancer_on = config.get("dancer_on") is not False
         self.choice, self.place = config.get("dancer"), read_place(config.get("dancer_at"))
+        self.chosen = False                 # `choice` is a new one, which is kept once it is ready
+        self.fetches, self.fetching = 0, threading.Lock()       # how often one was asked for; they go one at a time
         self.dancers_dir = opts.dancers_dir or config.get("dancers_dir")
         # What is shown.
         self.rates, self.level, self.state, self.working = Rates(), 0, "starting", False
@@ -5840,28 +5977,42 @@ class Window(Body):
                 self.box.stay()
 
     # -- the dancer --------------------------------------------------------------------------------------------------
+    def next_champion(self):
+        """The champion was right-clicked: go on to the next one, and after the last one to the first. The one that is
+        there stays until the next one is ready. Called from the dancer's thread."""
+        if len(self.champions) > 1:
+            self.choice = self.champions[(self.champions.index(self.champion()) + 1) % len(self.champions)].id
+            self.chosen = True
+            self.fetch_dancer()
+
     def fetch_dancer(self):
-        """Find the dancers on offer and get the chosen one's file, in a thread of its own."""
+        """Find the dancers on offer and get the chosen one's file, in a thread of its own. When it is asked again
+        meanwhile, it then only goes on with what was chosen last."""
         if os.name != "nt":
             return                              # (the dancer is for Windows only)
         kept = os.path.join(data_folder(self.opts), "dancers")
         base = self.address if not self.opts.demo and secure(self.address) else None
+        self.fetches += 1
 
-        def fetch():
-            try:
-                self.champions = self.champions or dancers_on_offer(self.dancers_dir, base, kept)
-                champion = self.champion()
-                path = dancer_path(champion, self.dancers_dir, base, kept)
-                if champion == self.champion():     # (no other one was chosen meanwhile)
-                    self.dancer_file = path, champion
-            except Exception as error:          # (nothing that goes wrong with the dancer may touch anything else)
-                self.no_dancer("%s: %s" % (type(error).__name__, error))
+        def fetch(number=self.fetches):
+            with self.fetching:
+                try:
+                    if number == self.fetches:
+                        self.champions = self.champions or dancers_on_offer(self.dancers_dir, base, kept)
+                        champion = self.champion()
+                        path = dancer_path(champion, self.dancers_dir, base, kept)
+                        if number == self.fetches:
+                            self.dancer_file = path, champion
+                            if self.dancer:
+                                self.dancer.change(path, champion)
+                except Exception as error:      # (nothing that goes wrong with the dancer may touch anything else)
+                    self.dancer_failed("%s: %s" % (type(error).__name__, error))
         threading.Thread(target=fetch, daemon=True).start()
 
-    def no_dancer(self, why):
-        """Say why there is no dancer, in the log and the details. Called from any thread."""
-        log.warning("no dancer: %s", why)
-        self.hear(time.strftime("%H:%M:%S ") + both("No dancer (%s)." % why, "无法显示小人（%s）。" % why) + "\n")
+    def dancer_failed(self, why):
+        """Say what went wrong with the dancer, in the log and the details. Called from any thread."""
+        log.warning("dancer: %s", why)
+        self.hear(time.strftime("%H:%M:%S ") + both("Dancer problem (%s)." % why, "小人出错（%s）。" % why) + "\n")
 
     def dancer_allowed(self):
         """Whether you are not playing, as far as the collector knows; the dancer asks this for every frame, in its own
@@ -5873,26 +6024,33 @@ class Window(Body):
         return time.perf_counter() - facts["idle_at"] < CLEAR_SECONDS
 
     def guide_dancer(self):
-        """Have the dancer do what it should do now, and keep its place when it was dropped somewhere else. (None
-        without a Collector: a second copy that says the collector already runs must not bring another one.)"""
+        """Have the dancer do what it should do now, and keep what was done with it. (None without a Collector: a second
+        copy that says the collector already runs must not bring another one.)"""
         scene, found = STATES[self.state][1] if self.told or self.opts.demo else None, self.dancer_file
-        wanted = found + (scene,) if self.dancer_on and scene and found and found[1] == self.champion() else (None,)
+        wanted = found + (scene,) if self.dancer_on and scene and found else (None,)
         try:
             if wanted != self.guided and (self.dancer or wanted[0]):
                 self.guided = wanted
                 if not self.dancer:
-                    self.dancer = DesktopDancer(self.no_dancer, self.dancer_allowed,
-                                                (lambda: False) if self.opts.demo else game_running, self.place)
+                    self.dancer = DesktopDancer(self.dancer_failed, self.dancer_allowed,
+                                                (lambda: False) if self.opts.demo else game_running, self.place,
+                                                self.next_champion)
                 self.dancer.show(*wanted)
         except Exception as error:              # (such as no thread for it: it may not touch anything else)
-            self.no_dancer("%s: %s" % (type(error).__name__, error))
-        self.keep_place()
+            self.dancer_failed("%s: %s" % (type(error).__name__, error))
+        self.keep_dancer()
 
-    def keep_place(self):
-        place = self.dancer.place if self.dancer else self.place
+    def keep_dancer(self):
+        """Keep its place when it was dropped somewhere else, and another champion once it has been ready."""
+        if not self.dancer:
+            return
+        place, good = self.dancer.place, self.dancer.good
         if place != self.place:
             self.place = place
             save_config(careful=True, dancer_at=place and list(place))
+        if self.chosen and good and good[1].id == self.choice:
+            self.chosen = False
+            save_config(careful=True, dancer=self.choice)
 
     # -- running -----------------------------------------------------------------------------------------------------
     def close(self):
@@ -5903,7 +6061,7 @@ class Window(Body):
         self.root.withdraw()
         if self.dancer:
             self.dancer.close()
-            self.keep_place()
+            self.keep_dancer()
         if self.made is not None and self.code is None:
             telling = threading.Thread(target=self.made.closing, args=(2,), daemon=True)
             telling.start()
