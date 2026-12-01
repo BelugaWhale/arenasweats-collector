@@ -1910,9 +1910,9 @@ class OutOfReach(WorkStub):
 class NoTk(collector.Window):
     """The window without its Tk part."""
 
-    def __init__(self, **given):
-        with unittest.mock.patch.object(collector, "load_config", lambda folder: {}):
-            super().__init__(argparse.Namespace(**dict({"lang": "en", "server": None, "dancers_dir": None, "demo": None,
+    def __init__(self, config=(), **given):
+        with unittest.mock.patch.object(collector, "load_config", lambda folder: dict(config)):
+            super().__init__(argparse.Namespace(**dict({"lang": "en", "server": None, "dancers_dir": None, "dancer": None, "demo": None,
                                                         "data_dir": None, "minutes": None, "handed_over": False}, **given)))
 
     def build(self):
@@ -2258,7 +2258,7 @@ class DancerFailures(CollectorCase):
                 pass
         champion = collector.Champion("Teemo", "Teemo", "提莫", "Teemo.dancer", 5, "0" * 64)
         for kind, why in ((Broken, "can't start new thread"), (HalfBroken, "no window for it")):
-            window = NoTk()
+            window = NoTk({"dancer_on": True})
             window.champions, window.dancer_file = [champion], ("nowhere", champion)
             server = WorkStub([{"games": sorted(self.fake.arena_ids())[:20]}], self.clock.now)
             made = self.collector(minutes=10, server=server)
@@ -2285,7 +2285,7 @@ class DancerFailures(CollectorCase):
         for given, why in (({"server": "http://127.0.0.1:9"}, "NoAnswer"), ({"server": "ftp://x"}, "none are kept"),
                            ({"dancers_dir": os.path.join(self.tmp.name, "nowhere")}, "FileNotFoundError"),
                            ({"dancers_dir": 5}, "TypeError")):
-            window = NoTk(data_dir=self.data_dir, **given)
+            window = NoTk({"dancer_on": True}, data_dir=self.data_dir, **given)
             with unittest.mock.patch.object(collector, "os", unittest.mock.Mock(wraps=os, name="nt")) as windows, \
                     self.assertLogs(collector.log, "WARNING") as logged:
                 windows.name, windows.path = "nt", os.path
@@ -2323,7 +2323,7 @@ class DancerFailures(CollectorCase):
                 unittest.mock.patch.object(collector, "save_config", lambda **values: saved.append(values)), \
                 self.assertLogs(collector.log, "WARNING") as logged:
             windows.name, windows.path = "nt", os.path
-            window = Clicked(dancers_dir="nowhere", data_dir=self.data_dir)
+            window = Clicked({"dancer_on": True}, dancers_dir="nowhere", data_dir=self.data_dir)
             settle()
             window.dancer = argparse.Namespace(place=None, good=("A", champions[0]),
                                                change=lambda path, champion: changed.append(champion.id))
@@ -2357,6 +2357,121 @@ class DancerFailures(CollectorCase):
             self.assertEqual((fetched, len(logged.output)), ([], 1))
 
 
+class DancerChoice(CollectorCase):
+    """The dancer is off until somebody switches it on, and what they chose then counts."""
+
+    def window(self, config, **given):
+        asked, saved, test = [], [], self
+
+        class Off(NoTk):
+            fetch_dancer = collector.Window.fetch_dancer
+        for name, value in (("dancers_on_offer", lambda *where: asked.append("manifest") or test.champions),
+                            ("dancer_path", lambda champion, *where: asked.append(champion.id) or champion.id),
+                            ("save_config", lambda **values: saved.append(values))):
+            self.addCleanup(setattr, collector, name, getattr(collector, name))
+            setattr(collector, name, value)
+        windows = unittest.mock.patch.object(collector, "os", unittest.mock.Mock(wraps=os, name="nt"))
+        mocked = windows.start()
+        self.addCleanup(windows.stop)
+        mocked.name, mocked.path = "nt", os.path
+        return Off(config, data_dir=self.data_dir, **given), asked, saved
+
+    def settle(self):
+        for thread in threading.enumerate():
+            if thread not in self.before and thread.name.startswith("Thread-"):
+                thread.join(5)
+
+    def setUp(self):
+        super().setUp()
+        self.before = set(threading.enumerate())
+        self.champions = [collector.Champion(name, name, name, name + ".dancer", 5, "0" * 64) for name in "AB"]
+
+    def test_for_somebody_new_nothing_about_the_dancer_is_fetched_or_started(self):
+        # Why: helpers who don't want it must not download anything for it, or have anything of it running.
+        with unittest.mock.patch.object(collector, "DesktopDancer", self.fail):
+            window, asked, saved = self.window({})
+            self.assertFalse(window.dancer_on)
+            made = self.collector(minutes=0)
+            window.attach(made)
+            for state in ("collecting", "no_league", "paused", "failed"):
+                window.state = state
+                window.guide_dancer()
+                window.next_champion()
+            self.settle()
+        self.assertEqual((asked, saved, window.dancer, window.dancer_file), ([], [], None, None))
+
+    def test_what_was_chosen_before_still_counts(self):
+        # Why: an update must not switch the dancer off for those who have it, or on for those who switched it off.
+        for config, on in (({"dancer_on": True}, True), ({"dancer_on": False}, False), ({"dancer": "B"}, True),
+                           ({"dancer_at": [2000, 1400]}, True), ({"dancer": "B", "dancer_on": False}, False), ({}, False),
+                           ({"lang": "zh", "key": "x"}, False), ({"dancer_on": "yes"}, False), ({"dancer": None}, False)):
+            window, asked, _ = self.window(config)
+            self.settle()
+            self.assertEqual((window.dancer_on, asked), (on, ["manifest", config.get("dancer") or "A"] if on else []), config)
+        window, asked, saved = self.window({"dancer": "B", "dancer_at": [1, 2]}, dancer="new", demo="collecting")
+        self.assertEqual((window.dancer_on, window.choice, window.place), (False, None, None))      # (as for somebody new)
+        window.keep(dancer_on=True)
+        self.assertEqual(saved, [])                             # (... and what they choose there is not kept)
+        self.assertTrue(self.window({"dancer_on": False}, dancer="on", demo="collecting")[0].dancer_on)
+        with contextlib.redirect_stderr(io.StringIO()) as said, self.assertRaises(SystemExit):
+            collector.main(["--dancer", "on"])
+        self.assertIn("only for --demo", said.getvalue())
+
+    def test_it_is_kept_either_way_and_switched_off_everything_of_it_ends(self):
+        # Why: off must mean that nothing of it runs or is in memory; and on must stay on after the next start.
+        ended, shown = [], []
+
+        class Dancer:
+            place, good = (7, 8), None
+
+            def __init__(self, *args):
+                shown.append("made")
+
+            def show(self, *args):
+                shown.append(args)
+
+            def close(self, wait=2):
+                ended.append(wait)
+        window, _, saved = self.window({})
+        window.refresh, window.told = lambda: None, {"connected": False}
+        window.state = "no_league"
+        with unittest.mock.patch.object(collector, "DesktopDancer", Dancer):
+            window.toggle_dancer()
+            self.settle()
+            window.guide_dancer()
+            self.assertEqual(shown, ["made", ("A", self.champions[0], "death")])
+            window.toggle_dancer()
+        self.assertEqual((ended, window.dancer, window.guided), ([0], None, None))
+        self.assertEqual(saved, [{"careful": True, "dancer_on": True}, {"careful": True, "dancer_at": [7, 8]},
+                                 {"careful": True, "dancer_on": False}])
+        self.assertEqual(saved.count({"careful": True, "dancer_on": True}), 1)
+
+
+class Stuck(unittest.TestCase):
+    def test_a_stuck_thread_is_one_line_in_the_log_and_never_more_than_five(self):
+        # Why: it is the only trace of a freeze on a helper's PC; but it must not fill the log, or take a PC that was
+        # asleep for one.
+        window, clock, rounds = NoTk(), [1000.0], []
+        self.assertEqual(collector.STUCK_SECONDS, 3)
+        window.dancer = argparse.Namespace(thread=threading.current_thread(), window=None, round=0.0)
+        window.ticked = 1000.0
+
+        def sleep(seconds):
+            rounds.append(clock[0])
+            clock[0] += 60 if len(rounds) == 3 else 1           # (the 3rd time: the PC slept)
+            if len(rounds) <= 4 or len(rounds) % 10 < 5:        # (it comes round, then not for 5 seconds, again and again)
+                window.ticked = clock[0]
+            window.closed = len(rounds) > 200
+        with unittest.mock.patch.object(collector.time, "monotonic", lambda: clock[0]), \
+                self.assertLogs(collector.log, "WARNING") as logged:
+            collector.Window.watch(window, threading.get_ident(), sleep)
+        self.assertEqual(len(logged.output), 5, logged.output)
+        self.assertLess(len(rounds), 100)                       # (then it ends)
+        self.assertIn("the window's thread has not come round for 3 s. It is at", logged.output[0])
+        self.assertIn("test_a_stuck_thread_is_one_line_in_the_log", logged.output[0])
+        self.assertFalse([line for line in logged.output if "\n" in line or "dancer's" in line])   # (it has no window)
+
+
 def tk_or_skip():
     """Skip the test where no window can be opened (no desktop, or a Python without tkinter)."""
     try:
@@ -2382,7 +2497,7 @@ class WindowShown(CollectorCase):
 
     def window(self, **given):
         made = collector.Window(argparse.Namespace(**dict(
-            {"lang": "en", "server": None, "dancers_dir": None, "demo": None, "data_dir": self.data_dir, "minutes": None,
+            {"lang": "en", "server": None, "dancers_dir": None, "dancer": None, "demo": None, "data_dir": self.data_dir, "minutes": None,
              "handed_over": False}, **given)))
         self.addCleanup(made.close)
         return made

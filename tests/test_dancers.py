@@ -195,6 +195,36 @@ class Download(Folder):
                 collector.read_dancer(path, champion)
 
 
+class Rest(unittest.TestCase):
+    """How the dancer's thread waits (DesktopDancer.rest), with a Windows that is made up."""
+
+    def rest(self, answers, seconds):
+        """The flags it waits with each time, when Windows answers like this: (what woke it, the messages to take out)."""
+        dancer, flags, left = object.__new__(collector.DesktopDancer), [], list(answers)
+
+        def wait(count, handles, limit, wake, flag):
+            self.assertEqual((count, limit, wake), (1 if seconds is None else 2, 0xFFFFFFFF, 0x1CFF))
+            flags.append(flag)
+            return left[0][0]
+        dancer.news, dancer.pace, dancer.round = 5, 6, None
+        dancer.kernel = argparse.Namespace(SetWaitableTimer=lambda *given: True)
+        dancer.user = argparse.Namespace(MsgWaitForMultipleObjectsEx=wait)
+        dancer.take_messages = lambda: left.pop(0)[1]
+        dancer.rest(seconds)
+        self.assertEqual(left, [])
+        self.assertIsNotNone(dancer.round)
+        return flags
+
+    def test_input_that_cannot_be_taken_out_is_not_asked_for_again_without_end(self):
+        # Why: Windows may say that there is input and then keep it to itself; asked in the same way again and again, the
+        # dancer would use a whole processor core for nothing.
+        self.assertEqual(self.rest([(2, 0), (1, 0)], 60), [4, 0])
+        self.assertEqual(self.rest([(2, 3), (2, 0), (2, 1), (0, 0)], 60), [4, 4, 0, 4])
+        self.assertEqual(self.rest([(1, 0), (0, 2)], None), [4, 0])     # (without an end only news ends it: 0)
+        self.assertEqual(self.rest([(1, 0)], 0.5), [4])                 # (its time is up)
+        self.assertEqual(self.rest([(2, 5)], 0), [4])                   # (also when messages keep coming)
+
+
 @unittest.skipUnless(os.name == "nt", "the dancer is for Windows")
 class OnTheDesktop(Folder):
     """The real dancer, on a desktop of its own that is never shown, so that nothing of it is seen. The mouse is only
@@ -456,6 +486,87 @@ class OnTheDesktop(Folder):
         button(0x202, 0)
         self.until(lambda: not dancer.grip)
         self.assertEqual((len(clicks), dancer.place, self.said), (2, None, []))
+
+    def test_windows_never_takes_it_for_a_window_that_does_not_respond(self):
+        # Why: Windows then shows "not responding" and a copy of the window, which is a black or white box.
+        self.user.IsHungAppWindow.argtypes = (collector.wintypes.HANDLE,)
+        self.user.SendMessageTimeoutW.argtypes = (collector.wintypes.HANDLE, ctypes.c_uint, ctypes.c_size_t,
+                                                  ctypes.c_ssize_t, ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p)
+        finish, read, other, seen = threading.Event(), collector.read_dancer, self.second((300, 240)), []
+
+        def slow(path, champion):
+            if champion.id == "Other":
+                finish.wait(20)
+            return read(path, champion)
+
+        def look(seconds):                      # (and nothing is sent to it meanwhile: that alone would keep it from it)
+            end = time.monotonic() + seconds
+            while time.monotonic() < end:
+                window = dancer.window
+                if window:
+                    seen.append(bool(self.user.IsHungAppWindow(window)))
+                time.sleep(0.1)
+        dancer = self.dancer()
+        self.until(lambda: dancer.window and dancer.where)
+        look(7)
+        with unittest.mock.patch.object(collector, "read_dancer", slow):
+            dancer.change(*other)               # (while another champion is being read)
+            look(7)
+            longest, done = 0.0, ctypes.c_size_t()
+            for _ in range(20):                 # ... it also answers at once
+                began = time.perf_counter()
+                self.assertTrue(self.user.SendMessageTimeoutW(dancer.window, 0, 0, 0, 0, 3000, ctypes.byref(done)))
+                longest = max(longest, time.perf_counter() - began)
+                time.sleep(0.05)
+            finish.set()
+            self.until(lambda: dancer.good == other)
+        for _ in range(6):                      # (and while windows are swapped)
+            self.post(dancer, 0x7E, 32, 1920, 1080)
+            look(1)
+        self.assertGreater(len(seen), 150)
+        self.assertFalse(any(seen))
+        self.assertLess(longest, 1)
+        self.assertEqual(self.said, [])
+
+    def test_no_wake_up_is_lost_and_its_waits_end_in_time(self):
+        # Why: a lost one leaves a dancer on the screen that was switched off, or over a game, or none that was asked for;
+        # and waits that end late make it dance unevenly.
+        dancer = self.dancer()
+        self.until(lambda: dancer.window and dancer.where)
+        for number in range(60):
+            dancer.show(None)
+            if number % 3 == 0:                 # (at once again, or only after it has noticed)
+                self.until(lambda: not dancer.window)
+            dancer.show(self.path, self.champion, "dance" if number % 2 else "death")
+            if number % 2 == 0:
+                self.until(lambda: dancer.window and dancer.sheet)
+        self.until(lambda: dancer.window and dancer.sheet)
+        dancer.show(None)
+        self.until(lambda: not dancer.window, 1)
+        dancer.close()
+        self.assertEqual((dancer.thread.is_alive(), self.said, dancer.news), (False, [], None))
+        dancer.show(self.path, self.champion)               # (after its end, nothing happens, and nothing fails)
+        took = []
+
+        class Resting(self.Hidden):
+            def dance(self):
+                for seconds in (0.005, 0.02, 0.033, 0.05):
+                    began = time.perf_counter()
+                    self.rest(seconds)
+                    took.append(time.perf_counter() - began - seconds)
+                self.tell()                                 # (news from before it rests, however often: it ends at once)
+                self.tell()
+                began = time.perf_counter()
+                self.rest(5)
+                took.append(time.perf_counter() - began)
+                began = time.perf_counter()
+                self.rest(0.2)                              # (and that news was only for one rest)
+                took.append(0.2 - (time.perf_counter() - began))
+        made = self.dancer(Resting, show=False)
+        made.thread.join(10)
+        self.assertEqual((len(took), self.said), (6, []))
+        self.assertTrue(all(-0.002 < late < 0.015 for late in took[:4]), took)
+        self.assertTrue(took[4] < 0.1 and took[5] < 0.002, took)
 
     def test_every_pixel_it_hands_to_windows_is_right_at_every_scaling(self):
         # Why: Windows shows a pixel with more colour than alpha, or a clear one with colour, as a light or dark box or

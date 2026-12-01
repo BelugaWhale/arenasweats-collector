@@ -3693,8 +3693,8 @@ def remove_old_program():
 
 def read_config(folder):
     """config.json beside the program may hold: server, key, league_dir, admin (true: the person chose to have it start
-    as administrator, see ask_admin), and the window's choices: lang ("en" or "zh"), dancer (a champion's id), dancer_on
-    (false: no dancer), dancer_at (where it was dragged to, see DesktopDancer) and dancers_dir (see --dancers-dir).
+    as administrator, see ask_admin), and the window's choices: lang ("en" or "zh"), dancer_on (see wants_dancer),
+    dancer (a champion's id), dancer_at (where it was dragged to, see DesktopDancer) and dancers_dir (see --dancers-dir).
     Raises OSError or ValueError when it is there and cannot be used."""
     try:
         with open(os.path.join(folder, "config.json"), "r", encoding="utf-8-sig") as handle:
@@ -3879,6 +3879,7 @@ ME_LOOK_SECONDS = 2     # ... and how often it looks whether it is time
 FAILING_AFTER = 3       # match-history requests failed in a row before it says that the client does not reply
 WARM_SECONDS = 600      # with nothing collected yet, it says "warming up" for this much of collecting at most
 CLEAR_SECONDS = 30      # the dancer goes when the client has not said for this long that you are not playing
+STUCK_SECONDS = 3       # the window's or the dancer's thread that does not come round for this long is stuck (Window.watch)
 CHART_MINUTES = 60      # minutes in the chart, with its moving end
 LEVELS = (0, 100, 1000, 5000)   # matches collected in this run from which each of FACES is shown
 FACES = ("smile", "fire", "cool", "stars")
@@ -3923,12 +3924,13 @@ WORDS = {
     "en": {"title": "ArenaSweats collector", "collected": "COLLECTED", "in": "MATCHES IN", "all": "ALL TIME",
            "best": "BEST DAY", "rate": "/MIN", "dancer": "DANCER", "switch": "中文",
            "yes": "YES", "no": "NO", "details": "DETAILS",
-           "hint": "Right-click the dancer to change it. Drag to move it.",
+           "hint": "Right-click the dancer to change it. Drag to move it.", "click": ("RIGHT-CLICK", "TO CHANGE"),
            "about": "Reads Arena match history from your own League client, read-only, and shares it with ArenaSweats.\n"
                     "Open source, MIT licence: "},
     "zh": {"title": "ArenaSweats 采集器", "collected": "采集场数", "in": "用时", "all": "总计", "best": "单日最高",
            "rate": "场/分", "dancer": "小人", "switch": "EN", "yes": "是", "no": "否",
            "details": "详情", "hint": "右键点击小人可以更换，拖动可以移动。",
+           "click": ("右键点击切换",),
            "about": "从你自己的英雄联盟客户端读取斗魂竞技场的对局记录（只读不改），并分享给 ArenaSweats。\n"
                     "开源，MIT 许可证："}}
 RIOT_NOTICE = (
@@ -4150,6 +4152,13 @@ def read_dancer(path, champion):
     return Dancer(width, height, scenes, colours, pixels)
 
 
+def wants_dancer(config):
+    """Whether the dancer was switched on, from config.json: it is off until somebody does that. Where neither on nor off
+    was kept, a champion or a place was: only somebody who had it on could choose one."""
+    on = config.get("dancer_on")
+    return on if isinstance(on, bool) else bool(config.get("dancer") or config.get("dancer_at"))
+
+
 def read_place(value):
     """Where the dancer was dragged to, (x, y), as it is kept in config.json. None: nowhere, or it cannot be right."""
     good = isinstance(value, list) and len(value) == 2 and all(is_whole(part, -10 ** 5, 10 ** 5) for part in value)
@@ -4236,7 +4245,6 @@ class DesktopDancer:
     LOOK_SECONDS = 0.25         # how often it looks for fullscreen programs (and at once when another window comes in front)
     HIDDEN_SECONDS = 1.0        # ... and while it is hidden
     GAME_SECONDS = 2.0
-    DRAG_SECONDS = 0.005        # how often it looks for the mouse's messages while it is dragged (otherwise: every frame)
     AGAIN_SECONDS = 60          # after something failed
     REDRAW_SECONDS = 1.0        # it draws this often also when nothing moves: should Windows ever lose its picture (a
                                 # graphics driver that restarts), it is back by then
@@ -4251,6 +4259,17 @@ class DesktopDancer:
 
     def __init__(self, say, allowed=lambda: True, game=lambda: False, place=None, clicked=lambda: None):
         self.say, self.allowed, self.game, self.place, self.clicked = say, allowed, game, place, clicked
+        handle, yes, anything, text = wintypes.HANDLE, wintypes.BOOL, ctypes.c_void_p, wintypes.LPCWSTR
+        self.kernel = typed(
+            ctypes.WinDLL("kernel32", use_last_error=True), ("CreateEventW", handle, anything, yes, yes, text),
+            ("SetEvent", yes, handle), ("CloseHandle", yes, handle), ("GetModuleHandleW", handle, text),
+            ("CreateWaitableTimerExW", handle, anything, text, wintypes.DWORD, wintypes.DWORD),
+            ("SetWaitableTimer", yes, handle, anything, wintypes.LONG, anything, anything, yes))
+        self.news = self.kernel.CreateEventW(None, False, False, None)      # there is something new for its thread (tell)
+        if not self.news:
+            raise ctypes.WinError(ctypes.get_last_error())
+        self.pace = self.beat = None        # two timers: until when it rests, and one that only sends it a message
+        self.round = time.monotonic()       # when its thread last came round (see Window.watch)
         self.wanted, self.closing, self.asking = None, False, threading.Lock()
         self.good, self.bad = None, set()   # the (path, champion) that was ready last, and those that cannot be used
         self.loading = self.loaded = None   # the one being read, and then (it, its frames or None)
@@ -4264,25 +4283,30 @@ class DesktopDancer:
         self.looking = False                # it looks at what is behind it (in_the_way)
         self.game_on, self.game_looked = False, float("-inf")
         self.drawn_frames = 0               # (how many it has drawn, for tests)
-        self.wake = threading.Event()
         self.thread = threading.Thread(target=self.run, name="dancer", daemon=True)
         self.thread.start()
 
     def show(self, path, champion=None, scene="dance"):
         with self.asking:
             self.wanted, self.bad = (path, champion, scene) if path else None, set()
-        self.wake.set()
+        self.tell()
 
     def change(self, path, champion):
         with self.asking:
             if self.wanted:
                 self.wanted, self.bad = (path, champion, self.wanted[2]), set()
-        self.wake.set()
+        self.tell()
 
-    def close(self):
+    def close(self, wait=2):
         self.closing = True
-        self.wake.set()
-        self.thread.join(2)
+        self.tell()
+        self.thread.join(wait)
+
+    def tell(self):
+        """Wake its thread: there is something new for it. When it does not rest now, its next rest ends at once."""
+        with self.asking:
+            if self.news:
+                self.kernel.SetEvent(self.news)
 
     @property
     def window(self):
@@ -4291,7 +4315,7 @@ class DesktopDancer:
     def load(self, file):
         """In a thread of its own: read a champion's file."""
         self.loaded = file, self.attempt(read_dancer, *file)
-        self.wake.set()
+        self.tell()
 
     # -- everything below happens in the dancer's own thread -----------------------------------------------------
     def run(self):
@@ -4306,14 +4330,51 @@ class DesktopDancer:
                 self.attempt(self.user.UnregisterClassW, self.kind, self.program)
             if self.enlarger:
                 self.attempt(self.enlarger.close)
+            if self.beat:
+                self.user.KillTimer(None, self.beat)
+            with self.asking:
+                for handle in filter(None, (self.news, self.pace)):
+                    self.kernel.CloseHandle(handle)
+                self.news = self.pace = None
+
+    def rest(self, seconds=None):
+        """Wait this long (None: without an end), or until there is something new (tell). Every wait of this thread is
+        here: when a thread that has a window neither waits for input nor takes its messages for 5 seconds, Windows takes
+        the window for one that does not respond, and puts a copy of it there, which is black or white wherever the
+        window is clear. So it waits for input, and takes out everything that comes, at once. A timer of its own ends
+        the wait to the millisecond (the time limits of Windows' waits are coarser than a frame)."""
+        until, handles, flags = None, (wintypes.HANDLE * 2)(self.news, self.pace), 4
+        if seconds is not None:
+            until = time.perf_counter() + seconds
+            if not self.kernel.SetWaitableTimer(self.pace, ctypes.byref(ctypes.c_longlong(-max(1, int(seconds * 1e7)))),
+                                                0, None, None, False):          # (in 100 ns; below 0: from now on)
+                raise ctypes.WinError(ctypes.get_last_error())
+        count = 1 if until is None else 2
+        while True:
+            self.round = time.monotonic()
+            # No time limit; any input (QS_ALLINPUT), also what was there before (4: MWMO_INPUTAVAILABLE).
+            woke = self.user.MsgWaitForMultipleObjectsEx(count, handles, 0xFFFFFFFF, 0x1CFF, flags)
+            if woke == 0xFFFFFFFF:
+                raise ctypes.WinError(ctypes.get_last_error())
+            taken = self.take_messages()
+            if woke < count or (until is not None and time.perf_counter() >= until):
+                return
+            flags = 4 if taken else 0       # (Windows can say that there is input, but keep it to itself. Asked in the
+                                            # same way, it would say so again at once, and without end.)
+
+    def take_messages(self):
+        """Take out and handle every message for this thread's windows. Returns how many there were."""
+        message, taken = wintypes.MSG(), 0
+        while self.user.PeekMessageW(ctypes.byref(message), None, 0, 0, 1):         # PM_REMOVE
+            self.user.DispatchMessageW(ctypes.byref(message))
+            taken += 1
+        return taken
 
     def dance(self):
         dancer = have = shown = front = None        # the frames in memory, whose they are (path, champion), (that, the scene)
         began = looked = 0.0
-        while True:
-            self.wake.clear()
-            if self.closing:
-                return
+        while not self.closing:
+            self.round = time.monotonic()
             wanted, loaded = self.wanted, self.loaded
             if loaded:
                 self.loading = self.loaded = None
@@ -4326,13 +4387,13 @@ class DesktopDancer:
             if not file:
                 self.hide()
                 dancer = have = None
-                self.wake.wait()
+                self.rest()
                 continue
             if file != have and not self.loading:
                 self.loading = file
                 threading.Thread(target=self.load, args=(file,), name="dancer file", daemon=True).start()
             if not dancer:
-                self.wake.wait()
+                self.rest()
                 continue
             if (have, wanted[2]) != shown:
                 shown, began = (have, wanted[2]), time.perf_counter()
@@ -4342,7 +4403,7 @@ class DesktopDancer:
                 away = not allowed or self.attempt(self.in_the_way, dancer, front)
                 if away is not False:
                     self.hide()
-                    self.wake.wait(self.AGAIN_SECONDS if away is None else self.HIDDEN_SECONDS)
+                    self.rest(self.AGAIN_SECONDS if away is None else self.HIDDEN_SECONDS)
                     continue
             scene = dancer.scenes[wanted[2]]
             if not self.window:
@@ -4351,10 +4412,9 @@ class DesktopDancer:
             at = min(turn % (len(scene.frames) + round(scene.hold * scene.fps)), len(scene.frames) - 1)
             if self.attempt(self.draw, dancer, scene.frames[at]) is None:
                 self.hide()
-                self.wake.wait(self.AGAIN_SECONDS)
+                self.rest(self.AGAIN_SECONDS)
                 continue
-            time.sleep(min(max(began + (turn + 1) / scene.fps - time.perf_counter(), 0.001),
-                           self.DRAG_SECONDS if self.grip else 0.1))
+            self.rest(min(max(began + (turn + 1) / scene.fps - time.perf_counter(), 0.001), 0.1))
 
     def attempt(self, work, *given):
         """What `work` gives back, or None (and it is said) when it fails."""
@@ -4372,7 +4432,7 @@ class DesktopDancer:
 
     def prepare(self):
         self.user, self.gdi = ctypes.WinDLL("user32", use_last_error=True), ctypes.WinDLL("gdi32", use_last_error=True)
-        self.shell, self.dwm, kernel = ctypes.WinDLL("shell32"), ctypes.WinDLL("dwmapi"), ctypes.WinDLL("kernel32")
+        self.shell, self.dwm = ctypes.WinDLL("shell32"), ctypes.WinDLL("dwmapi")
         self.core = ctypes.WinDLL("shcore")
         handle, number, text, anything = wintypes.HANDLE, ctypes.c_int, wintypes.LPCWSTR, ctypes.c_void_p
         wide, long = ctypes.c_size_t, ctypes.c_ssize_t      # WPARAM, LPARAM
@@ -4400,10 +4460,14 @@ class DesktopDancer:
                 (self.user, "DestroyWindow", wintypes.BOOL, handle),
                 (self.user, "PeekMessageW", wintypes.BOOL, anything, handle, wintypes.UINT, wintypes.UINT, wintypes.UINT),
                 (self.user, "DispatchMessageW", long, anything),
+                (self.user, "MsgWaitForMultipleObjectsEx", wintypes.DWORD, wintypes.DWORD, anything, wintypes.DWORD,
+                 wintypes.DWORD, wintypes.DWORD),
+                (self.user, "SetTimer", wide, handle, wide, wintypes.UINT, anything),
+                (self.user, "KillTimer", wintypes.BOOL, handle, wide),
                 (self.gdi, "CreateCompatibleDC", handle, handle),
                 (self.gdi, "CreateDIBSection", handle, handle, anything, wintypes.UINT, anything, handle, wintypes.DWORD),
                 (self.gdi, "SelectObject", handle, handle, handle), (self.gdi, "DeleteObject", wintypes.BOOL, handle),
-                (self.gdi, "DeleteDC", wintypes.BOOL, handle), (kernel, "GetModuleHandleW", handle, text),
+                (self.gdi, "DeleteDC", wintypes.BOOL, handle),
                 (self.shell, "SHQueryUserNotificationState", ctypes.c_long, anything)):
             typed(library, (name, result, *takes))
         # Everything in this thread is in real pixels, on every screen, and Windows never enlarges its window itself (it
@@ -4419,12 +4483,19 @@ class DesktopDancer:
                         ("icon", handle), ("cursor", handle), ("back", handle), ("menu", text), ("name", text)]
 
         self.procedure = procedure(self.message)    # (Windows calls it as long as there is a window: it is kept with self)
-        self.program = kernel.GetModuleHandleW(None)
+        self.program = self.kernel.GetModuleHandleW(None)
         kind = WindowClass(0, self.procedure, (0, 0), self.program, None, self.user.LoadCursorW(None, 32646),
                            None, None, "ArenaSweatsDancer%d" % threading.get_ident())       # (32646: IDC_SIZEALL)
         if not self.user.RegisterClassW(ctypes.byref(kind)):
             raise ctypes.WinError(ctypes.get_last_error())
         self.kind = kind.name
+        # 2: CREATE_WAITABLE_TIMER_HIGH_RESOLUTION (Windows 10 from 2018 on), else an ordinary one. Any access.
+        self.pace = (self.kernel.CreateWaitableTimerExW(None, None, 2, 0x1F0003) or
+                     self.kernel.CreateWaitableTimerExW(None, None, 0, 0x1F0003))
+        # A message a second for this thread, whichever window it has: so it always takes one out in time (see rest).
+        self.beat = self.user.SetTimer(None, 0, 1000, None)
+        if not (self.pace and self.beat):
+            raise ctypes.WinError(ctypes.get_last_error())
 
     def spot(self, dancer):
         """(the window's top left corner, its size, its zoom): with its bottom centre where it is being dragged or was
@@ -4578,9 +4649,6 @@ class DesktopDancer:
                 if self.grip:
                     self.grip = tuple(part * zoom // self.leaving.zoom for part in self.grip)
                 self.user.SetCapture(sheet.window)
-        message = wintypes.MSG()
-        while self.user.PeekMessageW(ctypes.byref(message), None, 0, 0, 1):     # (Windows expects this of every window)
-            self.user.DispatchMessageW(ctypes.byref(message))
         return True
 
     def message(self, window, kind, wide, long):
@@ -5449,8 +5517,10 @@ class Window(Body):
         self.code = None                    # start() has ended, with this exit code
         # The dancer. `champions`: those on offer, once known. `dancer_file`: (the path, the Champion) when it is there.
         self.champions, self.dancer_file, self.dancer, self.guided = [], None, None, None
-        self.dancer_on = config.get("dancer_on") is not False
-        self.choice, self.place = config.get("dancer"), read_place(config.get("dancer_at"))
+        self.new = opts.dancer == "new"     # (the demo for somebody new: no choice about the dancer is read or kept)
+        chosen = {} if self.new else config
+        self.dancer_on = opts.dancer == "on" or wants_dancer(chosen)
+        self.choice, self.place = chosen.get("dancer"), read_place(chosen.get("dancer_at"))
         self.chosen = False                 # `choice` is a new one, which is kept once it is ready
         self.fetches, self.fetching = 0, threading.Lock()       # how often one was asked for; they go one at a time
         self.dancers_dir = opts.dancers_dir or config.get("dancers_dir")
@@ -5469,8 +5539,11 @@ class Window(Body):
     def build(self):
         """Open the window."""
         import tkinter
-        if os.name == "nt":                 # draw at the screen's own scaling, not enlarged (and blurred) by Windows
-            try:
+        if os.name == "nt":
+            # When a window does not respond for 5 seconds, Windows puts a copy of it there ("not responding"), with
+            # which it can be moved or closed. Over the dancer, that was a black or white box. So never for this program.
+            ctypes.WinDLL("user32").DisableProcessWindowsGhosting()
+            try:                            # draw at the screen's own scaling, not enlarged (and blurred) by Windows
                 ctypes.OleDLL("shcore").SetProcessDpiAwareness(1)
             except OSError:
                 pass                        # (Windows was already told)
@@ -5743,6 +5816,9 @@ class Window(Body):
                           (72, 10, 12))
         wide = int(self.words(part, words["dancer"], x + 23, y + 5, WHITE, False, (60, 12, 14)))
         self.hots["dancer"] = (x, y, 24 + wide, 19, self.toggle_dancer)
+        for row, text in enumerate(words["click"]):         # how to change it: faint while it is off
+            self.words(part, text, x + 23 + wide + 5, y + (1 + 9 * row if english else 5),
+                       (255, 214, 132) if self.dancer_on else (164, 88, 78))
         right, size = 190, text_mask(words["switch"]).w + (6 if english else 8)     # (size: the language key's width)
         down = self.key(part, "details", right - 13, y, 13, 17, self.open_details)
         self.words(part, "?", right - 13 + 4, y + 5 + down, WHITE)
@@ -5848,7 +5924,7 @@ class Window(Body):
 
     def toggle_dancer(self):
         self.dancer_on = not self.dancer_on
-        save_config(careful=True, dancer_on=None if self.dancer_on else False)
+        self.keep(dancer_on=self.dancer_on)
         if self.dancer_on:
             self.fetch_dancer()
         self.guide_dancer()
@@ -5977,10 +6053,15 @@ class Window(Body):
                 self.box.stay()
 
     # -- the dancer --------------------------------------------------------------------------------------------------
+    def keep(self, **choices):
+        """Keep choices about the dancer."""
+        if not self.new:
+            save_config(careful=True, **choices)
+
     def next_champion(self):
         """The champion was right-clicked: go on to the next one, and after the last one to the first. The one that is
         there stays until the next one is ready. Called from the dancer's thread."""
-        if len(self.champions) > 1:
+        if self.dancer_on and len(self.champions) > 1:
             self.choice = self.champions[(self.champions.index(self.champion()) + 1) % len(self.champions)].id
             self.chosen = True
             self.fetch_dancer()
@@ -5997,14 +6078,14 @@ class Window(Body):
         def fetch(number=self.fetches):
             with self.fetching:
                 try:
-                    if number == self.fetches:
+                    if number == self.fetches and self.dancer_on:
                         self.champions = self.champions or dancers_on_offer(self.dancers_dir, base, kept)
                         champion = self.champion()
                         path = dancer_path(champion, self.dancers_dir, base, kept)
                         if number == self.fetches:
-                            self.dancer_file = path, champion
-                            if self.dancer:
-                                self.dancer.change(path, champion)
+                            self.dancer_file, dancer = (path, champion), self.dancer
+                            if dancer:          # (it can be switched off at any moment)
+                                dancer.change(path, champion)
                 except Exception as error:      # (nothing that goes wrong with the dancer may touch anything else)
                     self.dancer_failed("%s: %s" % (type(error).__name__, error))
         threading.Thread(target=fetch, daemon=True).start()
@@ -6026,8 +6107,14 @@ class Window(Body):
     def guide_dancer(self):
         """Have the dancer do what it should do now, and keep what was done with it. (None without a Collector: a second
         copy that says the collector already runs must not bring another one.)"""
+        if not self.dancer_on:
+            if self.dancer:                     # its window, its frames and its thread go (without waiting for that)
+                self.keep_dancer()
+                self.dancer.close(0)
+                self.dancer = self.guided = None
+            return
         scene, found = STATES[self.state][1] if self.told or self.opts.demo else None, self.dancer_file
-        wanted = found + (scene,) if self.dancer_on and scene and found else (None,)
+        wanted = found + (scene,) if scene and found else (None,)
         try:
             if wanted != self.guided and (self.dancer or wanted[0]):
                 self.guided = wanted
@@ -6047,10 +6134,10 @@ class Window(Body):
         place, good = self.dancer.place, self.dancer.good
         if place != self.place:
             self.place = place
-            save_config(careful=True, dancer_at=place and list(place))
+            self.keep(dancer_at=place and list(place))
         if self.chosen and good and good[1].id == self.choice:
             self.chosen = False
-            save_config(careful=True, dancer=self.choice)
+            self.keep(dancer=self.choice)
 
     # -- running -----------------------------------------------------------------------------------------------------
     def close(self):
@@ -6082,8 +6169,31 @@ class Window(Body):
             log.error("error in the window: %s", text)
             self.hear(text)
 
+    def watch(self, thread, sleep=time.sleep):
+        """In a thread of its own, which nothing waits for: when the window's thread (its number is `thread`) or the
+        dancer's, while that has a window, is stuck, say in the log where it is. One line for each time, and 5 at most."""
+        said, stuck, looked = 0, set(), time.monotonic()
+        while not self.closed and said < 5:
+            sleep(1)
+            before, looked, dancer = looked, time.monotonic(), self.dancer
+            if looked - before > 2:
+                continue                    # (this thread was held up, too: the PC slept, or had no time for any of them)
+            for name, number, came in (("window", thread, self.ticked),
+                                       ("dancer", dancer and dancer.thread.ident, dancer and dancer.window and dancer.round)):
+                if not came or looked - came < STUCK_SECONDS:
+                    stuck.discard(name)
+                elif name not in stuck:
+                    stuck.add(name)
+                    said += 1
+                    frame = sys._current_frames().get(number)
+                    places = ["%s:%d" % (one.f_code.co_name, line) for one, line in traceback.walk_stack(frame)] if frame else []
+                    frame = None            # (it would keep everything that thread works with)
+                    log.warning("the %s's thread has not come round for %.0f s. It is at %s", name, looked - came,
+                                " < ".join(places[:10]))
+
     def run(self):
         """Show the window until it is closed. Returns the exit code."""
+        threading.Thread(target=self.watch, args=(threading.get_ident(),), daemon=True).start()
         self.root.title(WORDS[self.lang]["title"])
         if self.opts.demo:
             self.demo_start()
@@ -6192,7 +6302,12 @@ def main(argv=None):
     parser.add_argument("--demo", nargs="?", const="all", choices=("all", "sped_up") + DEMO_STATES, metavar="STATE",
                         help="only show the window and the dancer, with made-up numbers: no League client, no ArenaSweats. "
                              "STATE: all (one after the other), sped_up, or one of: %s" % ", ".join(DEMO_STATES))
+    parser.add_argument("--dancer", choices=("on", "new"),
+                        help="only with --demo. on: start with the dancer on. new: as for somebody new, without the "
+                             "choices that are kept about it (and keep none)")
     opts = parser.parse_args(argv)
+    if opts.dancer and not opts.demo:
+        parser.error("--dancer is only for --demo")
     opts.argv = list(sys.argv[1:] if argv is None else argv)       # to start again with (start_elevated)
     opts.handed_over = False        # set when this copy started another one (as administrator, or the update)
     packaged = getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS") and os.name == "nt"
