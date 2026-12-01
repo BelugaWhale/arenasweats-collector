@@ -307,6 +307,12 @@ class OnTheDesktop(Folder):
         thread.join()
         return results[0]
 
+    def corner_on_screen(self, dancer):
+        """Where its window really is, as Windows says."""
+        place = collector.wintypes.RECT()
+        self.in_real_pixels(lambda: self.user.GetWindowRect(dancer.window, ctypes.byref(place)))
+        return place.left, place.top
+
     def post(self, dancer, kind, buttons, x, y):
         self.in_real_pixels(lambda: self.user.PostMessageW(dancer.window, kind, buttons, (y & 0xFFFF) << 16 | (x & 0xFFFF)))
 
@@ -363,8 +369,11 @@ class OnTheDesktop(Folder):
             with hide():
                 self.until(lambda: not dancer.window)
                 self.assertEqual((dancer.grip, dancer.dragged, dancer.place), (None, None, place))
-            self.until(lambda: dancer.window and dancer.where)
-            self.assertEqual(dancer.where, (place[0] - wide // 2, place[1] - high))
+            # (back where it was dropped, from the moment its window exists: it is made there, and never anywhere else)
+            self.until(lambda: dancer.window)
+            self.assertEqual(self.corner_on_screen(dancer), (place[0] - wide // 2, place[1] - high))
+            self.until(lambda: dancer.where == (place[0] - wide // 2, place[1] - high))
+            self.assertEqual(self.corner_on_screen(dancer), dancer.where)
         self.assertEqual(self.said, [])
 
     def test_a_bad_place_is_the_corner_and_it_can_never_be_dragged_out_of_reach(self):
