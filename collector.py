@@ -5151,6 +5151,8 @@ class Body:
 
     def stay(self):
         """Come back when it is not wholly on a screen: one was unplugged, or has become smaller."""
+        if self.root.state() == "zoomed":       # (another program has maximised it: Tk could then not move it any more)
+            return self.root.state("normal")
         x, y, at = self.root.winfo_rootx(), self.root.winfo_rooty(), self.middle()
         if not self.held and self.inside(x, y, at) != (x, y):
             self.put(x, y, at)
@@ -5213,8 +5215,8 @@ class Body:
         if motion and not event.state & 0x100:          # (the left button is up: it was let go unseen)
             self.held = None
         if self.held:
-            if motion:
-                at = event.x_root, event.y_root
+            if motion:                      # (not the event's own place on the screen: between two screens with
+                at = self.root.winfo_pointerxy()        # different scaling, that can be on neither of them)
                 self.put(at[0] - self.held[0], at[1] - self.held[1], at)
             return
         over = self.under(event) if motion else None
