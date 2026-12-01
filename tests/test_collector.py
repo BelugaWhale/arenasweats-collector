@@ -2297,6 +2297,66 @@ class DancerFailures(CollectorCase):
             self.assertIn(why, logged.output[0])
 
 
+    def test_a_champion_that_cannot_be_fetched_changes_nothing_and_quick_clicks_fetch_only_the_last(self):
+        # Why: a broken download must leave the champion that is there, and the choice that is kept; and clicking on must
+        # neither stay stuck at it nor download one champion after the other.
+        champions = [collector.Champion(name, name, name, name + ".dancer", 5, "0" * 64) for name in "ABCD"]
+        fetched, saved, changed, ready = [], [], [], threading.Event()
+        ready.set()
+
+        def path(champion, *where):
+            fetched.append(champion.id)
+            ready.wait(5)
+            if champion.id == "B":
+                raise ValueError("B.dancer is not the file its manifest names")
+            return champion.id
+
+        class Clicked(NoTk):
+            fetch_dancer = collector.Window.fetch_dancer
+
+        def settle(before=frozenset(threading.enumerate())):
+            for thread in set(threading.enumerate()) - before:
+                thread.join(10)
+        with unittest.mock.patch.object(collector, "os", unittest.mock.Mock(wraps=os, name="nt")) as windows, \
+                unittest.mock.patch.object(collector, "dancer_path", path), \
+                unittest.mock.patch.object(collector, "dancers_on_offer", lambda *where: champions), \
+                unittest.mock.patch.object(collector, "save_config", lambda **values: saved.append(values)), \
+                self.assertLogs(collector.log, "WARNING") as logged:
+            windows.name, windows.path = "nt", os.path
+            window = Clicked(dancers_dir="nowhere", data_dir=self.data_dir)
+            settle()
+            window.dancer = argparse.Namespace(place=None, good=("A", champions[0]),
+                                               change=lambda path, champion: changed.append(champion.id))
+            window.next_champion()                                      # B, which fails
+            settle()
+            window.keep_dancer()
+            self.assertEqual((fetched, changed, window.dancer_file, saved), (["A", "B"], [], ("A", champions[0]), []))
+            self.assertEqual(len(logged.output), 1)
+            window.next_champion()                                      # C
+            settle()
+            window.keep_dancer()
+            self.assertEqual((changed, saved), (["C"], []))             # (it is only kept once it is ready)
+            window.dancer.good = ("C", champions[2])
+            window.keep_dancer()
+            window.keep_dancer()
+            self.assertEqual(saved, [{"careful": True, "dancer": "C"}])
+            del fetched[:]
+            ready.clear()
+            window.next_champion()                                      # D, which takes its time, and then A, B and C
+            while not fetched:
+                time.sleep(0.01)
+            for _ in range(3):
+                window.next_champion()
+            ready.set()
+            settle()
+            self.assertEqual((fetched, changed), (["D", "C"], ["C", "C"]))
+            del fetched[:]
+            window.champions = champions[:1]
+            window.next_champion()                                      # (there is only one)
+            settle()
+            self.assertEqual((fetched, len(logged.output)), ([], 1))
+
+
 def tk_or_skip():
     """Skip the test where no window can be opened (no desktop, or a Python without tkinter)."""
     try:
@@ -2446,6 +2506,61 @@ class WindowShown(CollectorCase):
         window.close()
         self.assertEqual((told, window.closed), ([2], True))
 
+    def key(self, made, event, name, x=None, y=None):
+        """A press or release of the mouse on one of its keys (or at this place, in pixels)."""
+        left, top, wide, high, _ = made.hots[name]
+        made.canvas.event_generate(event, x=int((left + wide / 2) * made.unit) if x is None else x,
+                                   y=int((top + high / 2) * made.unit) if y is None else y)
+
+    def test_its_x_closes_it_and_answers_no_question(self):
+        # Why: the X is the only one there is now. It must end the collector as cleanly as a title bar's did, and never
+        # count as an answer, such as a yes to running as administrator.
+        window, told = self.window(), []
+        window.made = argparse.Namespace(closing=told.append, notify=lambda: None)
+        question = window.question = ("admin", time.monotonic() + 30, queue.Queue())
+        self.pump(window, lambda: "yes" in window.hots)
+        self.key(window, "<ButtonPress-1>", "close")
+        self.key(window, "<ButtonRelease-1>", "close", x=window.base.w // 2, y=3 * window.unit)     # (let go beside it)
+        self.key(window, "<ButtonPress-1>", "yes")
+        self.key(window, "<ButtonRelease-1>", "close")                                              # (and the other way)
+        self.assertEqual((window.closed, window.question, told), (False, question, []))
+        self.key(window, "<ButtonPress-1>", "minimise")
+        self.key(window, "<ButtonRelease-1>", "minimise")
+        self.pump(window, lambda: not window.visible)
+        self.assertEqual((window.root.state(), window.closed, window.question), ("iconic", False, question))
+        window.root.deiconify()
+        self.pump(window, lambda: window.visible)
+        with self.assertNoLogs(collector.log, "ERROR"):
+            self.key(window, "<ButtonPress-1>", "close")
+            self.key(window, "<ButtonRelease-1>", "close")
+        self.assertEqual((window.closed, told, question[2].empty()), (True, [2], True))
+
+    def test_the_window_and_its_details_can_never_be_lost(self):
+        # Why: without a title bar, only its keys minimise and close it, and only its body moves it: off the screen, or
+        # on one that is unplugged, nobody could ever get it back.
+        made = self.window(demo="no_league")
+        self.pump(made, lambda: made.visible)
+        made.open_details()
+        self.pump(made, lambda: made.box.root.winfo_ismapped())
+
+        def is_inside(body):
+            x, y = body.root.winfo_rootx(), body.root.winfo_rooty()
+            return body.inside(x, y, body.middle()) == (x, y)
+        for body in (made, made.box):
+            self.assertTrue(is_inside(body))
+            for x, y in ((-9000, -9000), (30000, 200), (200, 30000)):
+                body.root.geometry("+%d+%d" % (x, y))           # (as when its screen is gone)
+                self.pump(made, lambda: not is_inside(body))
+                self.pump(made, lambda: is_inside(body))        # (it comes back by itself)
+            body.canvas.event_generate("<ButtonPress-1>", x=body.base.w // 2, y=3 * body.unit)
+            for x, y in ((-9000, 50), (30000, 30000), (60, -9000)):
+                with unittest.mock.patch.object(body.root, "winfo_pointerxy", lambda: (x, y)):
+                    body.canvas.event_generate("<Motion>", x=5, y=5, state=0x100)
+                made.root.update()
+                self.assertTrue(is_inside(body), (x, y))
+            body.canvas.event_generate("<ButtonRelease-1>", x=5, y=5)
+            self.assertIsNone(body.held)
+
     def test_a_whole_test_run_in_the_window(self):
         # Why: this is the program as people use it, from its start to the file a test run leaves.
         seen, tick = {}, collector.Window.tick
@@ -2475,8 +2590,10 @@ class WindowShown(CollectorCase):
                 window.demo_show(state)
                 window.tick()
                 self.assertEqual(window.state, "asking" if state.startswith("ask_") else state)
-                _, _, line = window.status()
-                self.assertLessEqual(collector.text_mask(line).w if line else 0, 130, line)     # (it fits: design B's room)
+                _, words, line = window.status()
+                bold = lang == "en" and collector.text_mask(words, True).w <= window.ROOM
+                self.assertLessEqual(collector.text_mask(words, bold).w, 85, words)             # (they fit beside the keys)
+                self.assertLessEqual(collector.text_mask(line).w if line else 0, 130, line)     # (and below them)
             window.close()
         self.assertEqual(self.fake.requests, [])
 
