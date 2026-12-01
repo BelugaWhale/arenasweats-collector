@@ -3921,12 +3921,12 @@ QUESTIONS = {
                    "zh": ("开快速模式？", "快 %s 倍。测试版：" % FAST_SPEEDUP, "只用于不重要的账号。")})}
 WORDS = {
     "en": {"title": "ArenaSweats collector", "collected": "COLLECTED", "in": "MATCHES IN", "all": "ALL TIME",
-           "best": "BEST DAY", "rate": "/MIN", "dancer": "DANCER", "none": "NONE YET", "switch": "中文",
+           "best": "BEST DAY", "rate": "/MIN", "dancer": "DANCER", "switch": "中文",
            "yes": "YES", "no": "NO",
            "about": "Reads Arena match history from your own League client, read-only, and shares it with ArenaSweats.\n"
                     "Open source, MIT licence: "},
     "zh": {"title": "ArenaSweats 采集器", "collected": "采集场数", "in": "用时", "all": "总计", "best": "单日最高",
-           "rate": "场/分", "dancer": "小人", "none": "暂无", "switch": "EN", "yes": "是", "no": "否",
+           "rate": "场/分", "dancer": "小人", "switch": "EN", "yes": "是", "no": "否",
            "about": "从你自己的英雄联盟客户端读取斗魂竞技场的对局记录（只读不改），并分享给 ArenaSweats。\n"
                     "开源，MIT 许可证："}}
 RIOT_NOTICE = (
@@ -4525,10 +4525,8 @@ BLACK, GOLD, RED, WHITE = (0, 0, 0), (215, 168, 78), (166, 75, 68), (240, 240, 2
 GLASS, DARK = (206, 170, 98), (30, 14, 12)      # the LCD, and what it shows,
 SHADOW, UNLIT = (160, 126, 64), (192, 156, 86)  # ... its shadow on the glass, and shapes that are not lit
 SHELL = [(0, (186, 66, 58)), (0.16, (160, 52, 47)), (0.55, (128, 38, 36)), (1, (84, 22, 24))]
-MENU_BACK, EDGE = (24, 10, 10), (120, 48, 44)   # (EDGE: the window's thin edge, Windows 11)
+EDGE = (120, 48, 44)            # (EDGE: the window's thin edge, Windows 11)
 LCD = (18, 58, 168, 140)                        # the LCD's place, width and height, in units
-DROP = ("...o...", "...o...", "..ooo..", "..owo..", ".owwoo.", ".owooo.", "oowoood", "ooooood", ".ooood.", "..ddd..")
-WET = {"o": ((250, 240, 236), 0.72), "w": (WHITE, 1), "d": ((40, 6, 12), 0.55)}
 
 
 def read_letters(text):
@@ -5043,7 +5041,7 @@ class WindowOutput(io.TextIOBase):
 
 class Window:
     """The collector's window, which is the program for most people: a red pocket toy with a gold LCD, in English or
-    Simplified Chinese. It sweats while it collects: the faster, the more.
+    Simplified Chinese.
     Tk runs in the main thread, and the collector (start) in a thread of its own. That one leaves what it does (`told`),
     what it prints (`text`) and its questions (`question`) here, and the window looks at them every TICK_MS. So the
     collector never waits for the window, also when it is hidden or hangs, except for the answer to a start-up question,
@@ -5079,9 +5077,9 @@ class Window:
         self.mistake = None                 # the last one in its own code (window_failed)
         self.drawn, self.hots = {}, {}      # what each part was drawn from; the places that can be clicked
         self.over = self.pressed = None     # the one under the mouse, and the one being pressed
-        self.menu = self.box = None         # the open champion menu, the open details
+        self.box = None                     # the open details
         self.loops, self.waiting = [], {}
-        self.shut, self.drops, self.dice = False, [], random.Random(5)
+        self.shut = False                   # (the smile's eyes)
         self.ticked = time.monotonic()
         self.build()
         if self.dancer_on:
@@ -5123,13 +5121,11 @@ class Window:
             self.canvas.bind(event, action)
         for key, answer in (("<Return>", None), ("<KP_Enter>", None), ("y", "y"), ("n", "n")):
             root.bind(key, lambda event, answer=answer: self.answer(answer))
-        root.bind("<Escape>", lambda event: self.close_menu())
         root.bind("<Map>", lambda event: event.widget is root and self.shown(True))
         root.bind("<Unmap>", lambda event: event.widget is root and self.shown(False))
         self.refresh()
         self.every(150 if self.opts.demo == "sped_up" else TICK_MS, self.tick, always=True)
         self.every(1000, self.pulse)
-        self.every(170, self.sweat)
         self.every(6500, self.blink)
         if os.name == "nt":
             # When another program, such as one that shares the screen, asks the window to draw itself just as Tk looks
@@ -5301,7 +5297,7 @@ class Window:
                            ("totals", (self.me, lang, working)),
                            ("chart", (tuple(rates.minutes), self.live, lang, working)),
                            ("head", (tuple(rates.minutes), self.live, lang, working, beat if working else 0)),
-                           ("controls", (lang, self.dancer_on, self.name(), self.over, self.pressed, bool(self.menu)))):
+                           ("controls", (lang, self.dancer_on, self.over, self.pressed))):
             if (name == "question" and not asking) or (name in ("main", "totals", "chart", "head") and asking):
                 continue
             if self.drawn.get(name) != seen:
@@ -5417,17 +5413,7 @@ class Window:
                           (72, 10, 12))
         wide = int(self.words(part, words["dancer"], x + 23, y + 5, WHITE, False, (60, 12, 14)))
         self.hots["dancer"] = (x, y, 24 + wide, 19, self.toggle_dancer)
-        left, right = x + 24 + wide + 4, 190
-        size = text_mask(words["switch"]).w + (6 if english else 8)         # (the language key's width)
-        name = self.name()
-        while text_mask(name).w + 16 > right - 17 - size - 2 - left:        # (a name too long for its key is cut off)
-            name = name[:-1]
-        wide = text_mask(name).w + 16
-        down = self.key(part, "menu", left, y, wide, 17, self.open_menu, self.dancer_on)
-        ink = (255, 226, 160) if self.dancer_on else (120, 100, 96)
-        self.words(part, name, left + 4, y + 5 + down, ink)
-        for row in range(3):                # its arrow
-            part.rect((left + wide - 9 + row) * unit, (y + 7 + down + row) * unit, (5 - 2 * row) * unit, unit, ink)
+        right, size = 190, text_mask(words["switch"]).w + (6 if english else 8)     # (size: the language key's width)
         down = self.key(part, "details", right - 13, y, 13, 17, self.open_details)
         self.words(part, "?", right - 13 + 4, y + 5 + down, WHITE)
         down = self.key(part, "language", right - 17 - size, y, size, 17, self.switch_language)
@@ -5510,40 +5496,12 @@ class Window:
         if left:
             self.root.after(220, self.flash, left - 1)
 
-    def sweat(self):
-        """Drops of sweat run down the shell beside the LCD: the faster it collects, the more. None when it doesn't."""
-        if not self.drops and not self.working:
-            return                  # (nothing to draw or to work out while nothing is collected)
-        pace = self.live or 0
-        wanted = (pace > 0) + (pace >= 10) + (pace >= 25) + (pace >= 60)
-        if len(self.drops) < wanted and self.dice.random() < 0.25:
-            lane = self.dice.choice([lane for lane in (4, 193) if sum(drop[0] == lane for drop in self.drops) < 2])
-            if all(drop[0] != lane or drop[1] > 110 for drop in self.drops):
-                self.drops.append([lane, 46, 0])
-        unit = self.unit
-        for drop in list(self.drops):
-            x, before, wait = drop
-            if wait:
-                drop[2] -= 1
-                continue
-            drop[1] += self.dice.choice((1, 1, 2))
-            drop[2] = self.dice.choice((4, 9, 14)) if self.dice.random() < 0.08 else 0
-            part, top = self.part(x, before, 7, 10 + drop[1] - before), drop[1]
-            if top > 214:
-                self.drops.remove(drop)
-            else:
-                for row, line in enumerate(DROP):
-                    for place, mark in enumerate(line):
-                        if mark in WET:
-                            part.tint((x + place) * unit, (top + row) * unit, unit, unit, *WET[mark])
-            self.show(part)
-
     # -- what the user does ----------------------------------------------------------------------------------------
     def under(self, event):
-        """The name of what can be clicked under the mouse. While the menu is open, only what is in it."""
+        """The name of what can be clicked under the mouse."""
         x, y = event.x / self.unit, event.y / self.unit
         return next((name for name, (left, top, wide, high, _) in self.hots.items()
-                     if (not self.menu or name.startswith("pick")) and 0 <= x - left < wide and 0 <= y - top < high), None)
+                     if 0 <= x - left < wide and 0 <= y - top < high), None)
 
     def moved(self, event):
         over = None if str(event.type) == "Leave" else self.under(event)
@@ -5551,8 +5509,6 @@ class Window:
             self.over = over
             self.canvas.configure(cursor="hand2" if over else "")
             self.refresh()
-            if self.menu:
-                self.draw_menu()
 
     def press(self, event):
         self.pressed = self.under(event)
@@ -5561,9 +5517,7 @@ class Window:
     def release(self, event):
         pressed, self.pressed = self.pressed, None
         over = self.under(event)
-        if self.menu and not (over or "").startswith("pick"):
-            self.close_menu()
-        elif pressed and pressed == over:
+        if pressed and pressed == over:
             self.hots[pressed][4]()
         self.refresh()
 
@@ -5580,10 +5534,6 @@ class Window:
         """The chosen Champion (the first one when it is not on offer); None while none are known."""
         return next((one for one in self.champions if one.id == self.choice), (self.champions or [None])[0])
 
-    def name(self):
-        champion = self.champion()
-        return (champion.name_zh if self.lang == "zh" else champion.name_en.upper()) if champion else WORDS[self.lang]["none"]
-
     def toggle_dancer(self):
         self.dancer_on = not self.dancer_on
         save_config(careful=True, dancer_on=None if self.dancer_on else False)
@@ -5591,49 +5541,6 @@ class Window:
             self.fetch_dancer()
         self.guide_dancer()
         self.refresh()
-
-    def open_menu(self):
-        """The champions, in a list above their key."""
-        if not self.dancer_on or not self.champions:
-            return
-        x, y, wide, _, _ = self.hots["menu"]
-        names = [one.name_zh if self.lang == "zh" else one.name_en.upper() for one in self.champions]
-        row = 15
-        wide, high = max([wide] + [text_mask(name).w + 12 for name in names]), row * len(names) + 6
-        self.menu = (x, y - high - 1, wide, high, row, names)
-        for number, champion in enumerate(self.champions):
-            self.hots["pick%d" % number] = (x, self.menu[1] + 3 + number * row, wide, row,
-                                            lambda champion=champion: self.choose(champion))
-        self.menu_photo = self.tkinter.PhotoImage(master=self.root, width=wide * self.unit, height=high * self.unit)
-        self.menu_item = self.canvas.create_image(x * self.unit, self.menu[1] * self.unit, anchor="nw", image=self.menu_photo)
-        self.draw_menu()
-
-    def draw_menu(self):
-        _, _, wide, high, row, names = self.menu
-        unit, chosen = self.unit, self.champions.index(self.champion())
-        menu = Picture(wide * unit, high * unit, GOLD)
-        menu.rect(unit, unit, (wide - 2) * unit, (high - 2) * unit, MENU_BACK)
-        for number, name in enumerate(names):
-            top, over = 3 + number * row, self.over == "pick%d" % number
-            if over:
-                menu.rect(2 * unit, top * unit, (wide - 4) * unit, row * unit, RED)
-            self.words(menu, name, 6, top + 4, GOLD if number == chosen and not over else WHITE)
-        self.menu_photo.configure(data=menu.ppm(), format="ppm")
-
-    def close_menu(self):
-        if self.menu:
-            self.canvas.delete(self.menu_item)
-            self.menu = None
-            for name in [name for name in self.hots if name.startswith("pick")]:
-                del self.hots[name]
-            self.refresh()
-
-    def choose(self, champion):
-        self.close_menu()
-        self.choice = champion.id
-        save_config(careful=True, dancer=champion.id)
-        self.fetch_dancer()
-        self.guide_dancer()
 
     def open_details(self):
         """What the program printed (the collector's own lines), and About with Riot's notice, in one small window."""

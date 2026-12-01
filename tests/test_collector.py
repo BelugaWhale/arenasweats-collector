@@ -2295,7 +2295,6 @@ class DancerFailures(CollectorCase):
                     thread.join(20)
             self.assertEqual((len(logged.output), window.dancer_file, window.champion()), (1, None, None), given)
             self.assertIn(why, logged.output[0])
-            self.assertEqual(window.name(), "NONE YET")
 
 
 def tk_or_skip():
