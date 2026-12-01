@@ -466,8 +466,9 @@ class OnTheDesktop(Folder):
             colours[4 * number:4 * number + 4] = bytes((alpha, alpha * number // 255, alpha // 3, alpha))
         wide, high = 97, 61                     # (nothing here divides by 4)
         pixels = bytes((x * y * 7 + x) % 256 for y in range(high) for x in range(wide))
-        frame = [5, 3, wide, high, 0]
-        dancer = collector.Dancer(110, 70, {"dance": collector.Scene(30, 0, [frame])}, bytes(colours), bytearray(pixels))
+        frame, whole = [5, 3, wide, high, 0], [0, 0, 110, 70, len(pixels)]
+        dancer = collector.Dancer(110, 70, {"dance": collector.Scene(30, 0, [frame, whole])}, bytes(colours),
+                                  bytearray(pixels + b"\x20" * (110 * 70)))
         real, seen = self.Hidden, {}
 
         class Painted(real):
@@ -476,8 +477,8 @@ class OnTheDesktop(Folder):
                 for zoom in (4, 5, 6, 7, 8, 9, 12):
                     size = ((110 + 3) // 4 * zoom, (70 + 3) // 4 * zoom)
                     sheet = self.open(dancer, (50, 50), size, zoom)
-                    self.paint(sheet, frame)
-                    self.paint(sheet, frame)            # (the second one over the first: nothing of that is left)
+                    self.paint(sheet, whole)
+                    self.paint(sheet, frame)            # (over a frame that fills its box: nothing of that may be left)
                     seen[zoom] = size, bytes(sheet.canvas)
                     self.shut(sheet)
         made = self.dancer(Painted, show=False)
