@@ -2709,6 +2709,9 @@ class WindowShown(CollectorCase):
                 bold = lang == "en" and collector.text_mask(words, True).w <= window.ROOM
                 self.assertLessEqual(collector.text_mask(words, bold).w, 85, words)             # (they fit beside the keys)
                 self.assertLessEqual(collector.text_mask(line).w if line else 0, 130, line)     # (and below them)
+            (x, _, wide, _, _), language = window.hots["dancer"], window.hots["language"]
+            for text in collector.WORDS[lang]["click"]:         # (between the dancer's box and the language key)
+                self.assertLess(x + wide + 4 + collector.text_mask(text).w, language[0] - 1, text)
             window.close()
         self.assertEqual(self.fake.requests, [])
 
