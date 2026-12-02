@@ -3880,7 +3880,12 @@ FAILING_AFTER = 3       # match-history requests failed in a row before it says 
 WARM_SECONDS = 600      # with nothing collected yet, it says "warming up" for this much of collecting at most
 CLEAR_SECONDS = 30      # the dancer goes when the client has not said for this long that you are not playing
 STUCK_SECONDS = 3       # the window's or the dancer's thread that does not come round for this long is stuck (Window.watch)
-CHART_MINUTES = 60      # minutes in the chart, with its moving end
+CHART_MINUTES = 360     # minutes in the chart: the last 6 hours, also from before a restart (Rates.load)
+CHART_COLUMN = 3        # minutes in each of its columns, which are a unit wide: 120 of them
+KEPT_MINUTES = CHART_MINUTES + 60   # (an hour more is kept: the oldest points need the minutes before them)
+AVERAGE_MINUTES = 15    # what the chart and its number show: the average of the last ones in which it collected
+SCALES = (10, 20, 50, 100, 200, 500, 1000, 2000, 5000)     # the chart's heights, in matches a minute
+KEEP_CHART_SECONDS = 300    # how often (at most) the chart's minutes are kept in the data folder, and as it closes
 LEVELS = (0, 100, 1000, 5000)   # matches collected in this run from which each of FACES is shown
 FACES = ("smile", "fire", "cool", "stars")
 
@@ -4004,15 +4009,19 @@ def read_me(data):
 
 
 class Rates:
-    """The run's length and its matches a minute, for the window, worked out from the number of matches so far. Each
-    whole minute fixes one point of the chart: its matches, or None (a gap) when it collected for less than half of it.
-    The chart's moving end is the last 60 seconds (last_minute)."""
+    """The run's length and matches, and the chart: each whole minute's matches, or None (a gap) when it collected for
+    less than half of it, for the last CHART_MINUTES, also from before a restart (load). A helper's matches come in
+    bursts, so the chart and the number beside it show the average of the last AVERAGE_MINUTES in which it collected
+    (gaps are left out: after a game it goes on from before it)."""
 
     def __init__(self):
-        self.minutes = deque(maxlen=CHART_MINUTES - 1)
+        self.minutes = deque(maxlen=KEPT_MINUTES)
+        self.whole = 0                  # whole minutes that were ever in it (each column stays where it is till it goes)
+        self.ended = None               # when the last whole minute ended (time.time())
         self.matches = self.seconds = self.collected_for = 0    # (seconds: pauses included)
         self.part = self.part_on = self.part_matches = 0        # the minute that is not whole yet: how much of it has
-        self.recent = deque()                                   # passed, how much of that it collected, its matches
+                                                                # passed, how much of that it collected, its matches
+        self.top, self.low_since = SCALES[0], None              # the chart's height, and since when the line stays low
 
     def step(self, passed, matches, collecting):
         """`passed` seconds have gone by. There are `matches` now, and it is collecting or not."""
@@ -4029,14 +4038,102 @@ class Rates:
                 self.collected_for += part
             if self.part >= 60:
                 self.minutes.append(self.part_matches if self.part_on >= 30 else None)
+                self.whole, self.ended = self.whole + 1, time.time()
                 self.part = self.part_on = self.part_matches = 0
-        if new:
-            self.recent.append((self.seconds, new))
-        while self.recent and self.recent[0][0] <= self.seconds - 60:
-            self.recent.popleft()
 
-    def last_minute(self):
-        return sum(matches for _, matches in self.recent)
+    def averages(self):
+        """Each whole minute's point: the average of the last AVERAGE_MINUTES in which it collected (None: a gap)."""
+        last, total, points = deque(), 0, []
+        for count in self.minutes:
+            if count is not None:
+                last.append(count)
+                total += count
+                if len(last) > AVERAGE_MINUTES:
+                    total -= last.popleft()
+            points.append(None if count is None else total / len(last))
+        return points
+
+    def now(self):
+        """The same average now: the minute that is not whole yet counts for as much of it as it collected. None until
+        that is a minute."""
+        counts = [count for count in self.minutes if count is not None][-(AVERAGE_MINUTES - 1):]
+        weight = len(counts) + self.part_on / 60
+        return (sum(counts) + self.part_matches) / weight if weight >= 1 else None
+
+    def columns(self, live):
+        """The chart's columns, oldest first: each its last minute's point that is not a gap (None: only gaps). The last
+        one is the minute now: `live` (None: it does not collect now). So a column shows what the number beside the
+        chart said as its minutes ended, and stays as it is from then on."""
+        count, points = CHART_MINUTES // CHART_COLUMN, self.averages()
+        first = self.whole - len(points) - (self.whole // CHART_COLUMN - count + 1) * CHART_COLUMN  # (its column's minute)
+        columns = [None] * count
+        for number, point in enumerate(points):
+            column = (first + number) // CHART_COLUMN
+            if point is not None and 0 <= column < count:
+                columns[column] = point
+        if live is not None:
+            columns[-1] = live
+        return columns
+
+    def scale(self, most):
+        """The chart's height for a line that goes up to `most`: up a step at once when the line would go over it, and
+        down only once the line has stayed under half of it for 30 minutes."""
+        if most > self.top or (self.low_since is not None and self.seconds - self.low_since >= 1800):
+            self.top, self.low_since = next((step for step in SCALES if step >= most), SCALES[-1]), None
+        elif most >= self.top / 2:
+            self.low_since = None
+        elif self.low_since is None:
+            self.low_since = self.seconds
+        return self.top
+
+    def save(self, path):
+        """Keep the chart's minutes. Raises OSError."""
+        write_file(path, json.dumps({"version": 1, "ended": self.ended, "minutes": list(self.minutes)}).encode())
+
+    def load(self, path):
+        """The minutes that save kept, with the time since then as a gap. None when there are none, or they cannot be
+        right (also when the clock was put back)."""
+        try:
+            with open(path, "rb") as handle:
+                data = json.loads(handle.read(64 * 1024))
+            minutes, since = data["minutes"], (time.time() - data["ended"]) / 60
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        if data.get("version") != 1 or not isinstance(minutes, list) or len(minutes) > KEPT_MINUTES or not all(
+                count is None or is_whole(count, 0, 100000) for count in minutes) or not 0 <= since < CHART_MINUTES:
+            return
+        self.minutes.extend(minutes + [None] * int(since))
+        self.whole, self.ended = len(self.minutes), time.time()
+
+
+class DemoMinutes:
+    """Made-up matches a minute for the demo, shaped like those of a helper who collected for 3 days: about 20 in the
+    middle, mostly 10 to 50 for 5 minutes, rarely over 140, the hour's average mostly 13 to 27 (now and then a quiet
+    or a fast hour), and now and then a game of 20 to 40 minutes, in which it does not collect."""
+
+    def __init__(self, dice):
+        self.dice, self.minute, self.hour, self.drift = dice, 0, 20.0, 0.0
+        self.special = self.burst = 1
+        self.game, self.next_game = 0, dice.randint(40, 150)
+
+    def next(self, games=True):
+        """A minute's matches, or None (a game)."""
+        dice = self.dice
+        if self.minute % 60 == 0:
+            self.hour = min(25.0, max(14.0, self.hour * math.exp(dice.gauss(0, 0.15))))
+            rare = dice.random()
+            self.special = 0.03 if rare < 0.015 else 2.4 if rare > 0.985 else 1
+        if self.minute % 5 == 0:                # (each 5 minutes follow on from those before, with a burst now and then)
+            self.drift = 0.65 * self.drift + dice.gauss(0, 0.3)
+            self.burst = 2.9 if dice.random() < 0.14 else 1
+        self.minute += 1
+        if games and self.minute >= self.next_game:
+            self.game, self.next_game = dice.randint(20, 40), self.minute + dice.randint(60, 150)
+        if self.game:
+            self.game -= 1
+            return None
+        rate = min(140.0, self.hour * self.special * self.burst * math.exp(self.drift))
+        return max(0, round(dice.gauss(rate, rate ** 0.5)))
 
 
 # ---- the dancer -------------------------------------------------------------------------------------------------
@@ -4046,8 +4143,15 @@ class Rates:
 # Only the chosen champion's file is downloaded, and kept in the data folder. It is checked against its size and
 # SHA-256 whenever it is read. None of them is in this program or its repository.
 DANCERS = "/dancers/"
-MAX_DANCER_BYTES = 8 * 1024 * 1024
-MAX_DANCER_PIXELS = 40 * 1024 * 1024    # of all a champion's frames together (a byte each)
+MAX_DANCER_BYTES = 16 * 1024 * 1024
+MAX_DANCER_PIXELS = 64 * 1024 * 1024    # of all a champion's frames together (a byte each)
+MAX_DANCERS = 5000                      # entries in the manifest (champions, and their skins as entries of their own)
+MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+MANIFEST_SECONDS = 24 * 3600            # ArenaSweats is asked for the manifest at most once a day
+DANCERS_AHEAD = 2                       # the next ones in the bag, downloaded ahead (see Window.fetch_ahead)
+DOWNLOAD_SECONDS = 10                   # downloads of dancers: one at a time, at least this long apart, and at most
+DOWNLOADS_A_DAY = 30                    # ... this many in a day (but the first), however often it is right-clicked
+FETCH_SECONDS = 10                      # how often the dancers' own thread looks whether there is something to do
 Champion = namedtuple("Champion", "id name_en name_zh file bytes sha256")       # one in the manifest
 Dancer = namedtuple("Dancer", "width height scenes colours pixels")             # what is in its file: see read_dancer
 Scene = namedtuple("Scene", "fps hold frames")      # hold: seconds the last frame stays; frames: (x, y, width, height, start)
@@ -4056,7 +4160,7 @@ Scene = namedtuple("Scene", "fps hold frames")      # hold: seconds the last fra
 def read_manifest(data):
     """[Champion] from a dancers' manifest, checked. Raises ValueError when it is not one."""
     champions = [Champion(*(as_dict(item).get(name) for name in Champion._fields))
-                 for item in as_list(as_dict(data).get("champions"))[:200]]
+                 for item in as_list(as_dict(data).get("champions"))[:MAX_DANCERS]]
     if as_dict(data).get("version") != 2 or not champions or not all(
             all(isinstance(text, str) for text in (one.id, one.name_en, one.name_zh, one.file, one.sha256))
             and re.fullmatch(r"[A-Za-z0-9_]{1,40}", one.id) and re.fullmatch(r"[A-Za-z0-9_]{1,64}\.dancer", one.file)
@@ -4067,18 +4171,34 @@ def read_manifest(data):
     return champions
 
 
+def gunzip(data, limit):
+    """What gzip packed into `data`, of at most `limit` bytes. Raises ValueError (zlib.error is one)."""
+    unpacker = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    out = unpacker.decompress(data, limit + 1)
+    if len(out) > limit or not unpacker.eof:
+        raise ValueError("the packed manifest is too large or cut off")
+    return out
+
+
 def dancers_on_offer(folder, base, kept):
-    """[Champion]: from `folder` (--dancers-dir) when given, else from ArenaSweats at `base`. ArenaSweats' manifest is
-    kept in the folder `kept`, for when there is no `base` (the demo) or no answer. Raises OSError or ValueError."""
+    """[Champion]: from `folder` (--dancers-dir) when given, else from ArenaSweats at `base`, at most once a day. The
+    manifest is kept in the folder `kept`, and the last good one is used without `base` (the demo), within the day,
+    and when ArenaSweats does not answer well. It is the one way to the manifest. Raises OSError or ValueError."""
     path = os.path.join(folder or kept, "manifest.json")
-    if not folder and (base or not os.path.isfile(path)):
+    fresh = os.path.isfile(path) and 0 <= time.time() - os.path.getmtime(path) < MANIFEST_SECONDS
+    if not folder and not fresh:
         try:
             if not base:
                 raise ValueError("none are kept on this computer")
-            status, body, _ = request_url(base + DANCERS + "manifest.json", timeout=15,
-                                          headers={"User-Agent": "arenasweats-collector/" + VERSION})
+            status, body, headers = request_url(
+                base + DANCERS + "manifest.json", timeout=30, limit=MAX_MANIFEST_BYTES + 1,
+                headers={"User-Agent": "arenasweats-collector/" + VERSION, "Accept-Encoding": "gzip"})
             if status != 200:
                 raise ValueError("ArenaSweats answered with status %d" % status)
+            if (headers.get("Content-Encoding") or "").lower() == "gzip":
+                body = gunzip(body, MAX_MANIFEST_BYTES)
+            if len(body) > MAX_MANIFEST_BYTES:
+                raise ValueError("the manifest is too large")
             champions = read_manifest(parse_json(body))
         except (OSError, ValueError):
             if not os.path.isfile(path):
@@ -4130,7 +4250,7 @@ def read_dancer(path, champion):
     with lzma.open(io.BytesIO(packed)) as source:
         data = json.loads(source.readline(1 << 20))
         width, height, scenes, total = data["width"], data["height"], {}, 0
-        if not (data["version"] == 1 and 16 <= width <= 1024 and 16 <= height <= 1024):
+        if not (data["version"] == 1 and 16 <= width <= 2048 and 16 <= height <= 2048):
             raise ValueError("%s is not a dancer this version can show" % champion.file)
         for name in ("dance", "death"):
             scene = data["scenes"][name]
@@ -4157,6 +4277,35 @@ def wants_dancer(config):
     was kept, a champion or a place was: only somebody who had it on could choose one."""
     on = config.get("dancer_on")
     return on if isinstance(on, bool) else bool(config.get("dancer") or config.get("dancer_at"))
+
+
+def bag_next(names, place, count, skip=()):
+    """The next `count` of `names` in the bag after `place`, with their places: [(name, place)]. The bag goes through
+    every name before any comes again, in an order of its own each round. A place is (the round's seed, the name's key
+    in it): a name's key is a hash of the seed and the name, so a name that is gone is left out, and a new one joins in
+    where its key is. So only a place is kept (config.json: dancer_bag), however many there are."""
+    seed, after, found = place[0], place[1], []
+    for _ in range(3):                  # (this round and the next are enough; a third when it has only names to skip)
+        for key, name in bag_order(seed, tuple(names)):
+            if key > after and name not in skip and len(found) < count and name not in [one for one, _ in found]:
+                found.append((name, (seed, key)))
+        if len(found) >= count:
+            break
+        seed, after = hashlib.sha256(seed.encode()).hexdigest()[:16], ""        # (the next round, in another order)
+    return found
+
+
+@functools.lru_cache(4)
+def bag_order(seed, names):
+    """A round of the bag: [(key, name)] in order. (Worked out once for a round, as there may be thousands.)"""
+    return sorted((hashlib.sha256((seed + "/" + name).encode()).hexdigest(), name) for name in names)
+
+
+def read_bag(value):
+    """The bag's place as config.json keeps it, or the start of a new bag."""
+    good = isinstance(value, list) and len(value) == 2 and all(isinstance(part, str) for part in value) and \
+        re.fullmatch(r"[0-9a-f]{16}", value[0]) and re.fullmatch(r"(|[0-9a-f]{64})", value[1])
+    return tuple(value) if good else ("%016x" % random.getrandbits(64), "")
 
 
 def read_place(value):
@@ -4246,6 +4395,7 @@ class DesktopDancer:
     HIDDEN_SECONDS = 1.0        # ... and while it is hidden
     GAME_SECONDS = 2.0
     AGAIN_SECONDS = 60          # after something failed
+    DEAD_SECONDS = 6            # how long it lies dead before it dies again (whatever its file says)
     REDRAW_SECONDS = 1.0        # it draws this often also when nothing moves: should Windows ever lose its picture (a
                                 # graphics driver that restarts), it is back by then
     BESIDE, ABOVE = 200, 300    # this much (at 100% scaling) on either side of its place, and above it, stays on one
@@ -4280,6 +4430,7 @@ class DesktopDancer:
         self.enlarger = self.said = self.kind = None
         self.grip = self.dragged = None     # while it is dragged: the mouse's place from its own, and its place by now
         self.held = None                    # where the right button went down on it
+        self.asked_to_close = False         # Windows asked its window to close (WM_CLOSE): the whole program closes
         self.looking = False                # it looks at what is behind it (in_the_way)
         self.game_on, self.game_looked = False, float("-inf")
         self.drawn_frames = 0               # (how many it has drawn, for tests)
@@ -4411,12 +4562,15 @@ class DesktopDancer:
             if not self.window:
                 began = now
             turn = int((now - began) * scene.fps)       # (by the clock: when the PC is busy it leaves frames out)
-            at = min(turn % (len(scene.frames) + round(scene.hold * scene.fps)), len(scene.frames) - 1)
+            length = len(scene.frames) + round((self.DEAD_SECONDS if wanted[2] == "death" else scene.hold) * scene.fps)
+            at = min(turn % length, len(scene.frames) - 1)
             if self.attempt(self.draw, dancer, scene.frames[at]) is None:
                 self.hide()
                 self.rest(self.AGAIN_SECONDS)
                 continue
-            self.rest(min(max(began + (turn + 1) / scene.fps - time.perf_counter(), 0.001), 0.1))
+            # Until the next frame; while it lies still, until it moves again. It still looks round every LOOK_SECONDS.
+            following = turn + 1 if turn % length < len(scene.frames) - 1 else turn - turn % length + length
+            self.rest(min(max(began + following / scene.fps - time.perf_counter(), 0.001), self.LOOK_SECONDS))
 
     def attempt(self, work, *given):
         """What `work` gives back, or None (and it is said) when it fails."""
@@ -4662,6 +4816,9 @@ class DesktopDancer:
                 return 3                            # MA_NOACTIVATE: a click does not give it the focus
             if kind == 0x7E:                        # WM_DISPLAYCHANGE
                 self.stale = True
+            if kind == 0x10:                        # WM_CLOSE, such as from taskkill: the window says so (Window.tick)
+                self.asked_to_close = True
+                return 0
             if 0x200 <= kind <= 0x20E or kind == 0x215:     # anything the mouse does (so also no menu: none of it goes
                 if window == self.window:                   # on to Windows), or WM_CAPTURECHANGED
                     self.mouse(kind, wide, *struct.unpack("hh", struct.pack("I", long & 0xFFFFFFFF)))
@@ -5074,16 +5231,6 @@ def run_time(seconds, lang):
     if days < 1:
         return ("%d小时%d分" if lang == "zh" else "%dH %dM") % (hours, minutes % 60)
     return ("%d天%d小时" if lang == "zh" else "%dD %dH") % (days, hours % 24)
-
-
-def chart_top(values):
-    """The chart's height in matches a minute: the first round number that its highest point fits under, at least 10."""
-    most, power = max([10] + [value for value in values if value is not None]), 1
-    while True:
-        for step in (10, 15, 20, 30, 40, 60, 80):
-            if step * power >= most:
-                return step * power
-        power *= 10
 
 
 def mix(one, two, share):
@@ -5522,12 +5669,23 @@ class Window(Body):
         self.new = opts.dancer == "new"     # (the demo for somebody new: no choice about the dancer is read or kept)
         chosen = {} if self.new else config
         self.dancer_on = opts.dancer == "on" or wants_dancer(chosen)
-        self.choice, self.place = chosen.get("dancer"), read_place(chosen.get("dancer_at"))
-        self.chosen = False                 # `choice` is a new one, which is kept once it is ready
-        self.fetches, self.fetching = 0, threading.Lock()       # how often one was asked for; they go one at a time
+        self.choice, self.place = chosen.get("dancer"), read_place(chosen.get("dancer_at"))     # (the one shown last)
+        self.bag = read_bag(chosen.get("dancer_bag"))   # where the bag is: the place of the one shown last
+        self.dancer_wanted = None           # (the Champion asked for now, its place in the bag)
+        self.before = None                  # the one shown before the one shown last (its file is kept, too)
+        self.fetching, self.fetch_lock, self.fetch_now = None, threading.Lock(), threading.Event()
+        self.ready, self.unusable = set(), set()    # ids whose files are there and checked; ids that cannot be used
+        downloads = chosen.get("dancer_downloads")  # when the last ones were downloaded (time.time())
+        self.downloads = [at for at in downloads if isinstance(at, (int, float))][-DOWNLOADS_A_DAY:] \
+            if isinstance(downloads, list) else []
+        self.dancer_said = None
         self.dancers_dir = opts.dancers_dir or config.get("dancers_dir")
         # What is shown.
         self.rates, self.level, self.state, self.working = Rates(), 0, "starting", False
+        self.chart_file = None if opts.demo else os.path.join(data_folder(opts), "chart.json")
+        if self.chart_file:
+            self.rates.load(self.chart_file)
+        self.chart_kept, self.chart_saved = self.rates.whole, time.monotonic()
         self.asked, self.beat, self.visible = None, 0, False
         self.mistake = None                 # the last one in its own code (window_failed)
         self.box = None                     # the details, once they have been opened (Details)
@@ -5693,7 +5851,8 @@ class Window(Body):
         self.asked, self.state = question, self.current()
         working = self.working = STATES[self.state][1] == "dance"
         status = self.status()
-        self.live = rates.last_minute() if working else None
+        self.live = rates.now() if working else None
+        shown = None if self.live is None else round(self.live)         # (what the number shows)
         level = max(number for number, start in enumerate(LEVELS) if rates.matches >= start)
         if level != self.level:
             self.level = level
@@ -5705,8 +5864,8 @@ class Window(Body):
                            ("question", (lang, asking)),
                            ("main", (rates.matches, run_time(rates.seconds, lang), lang, working)),
                            ("totals", (self.me, lang, working)),
-                           ("chart", (tuple(rates.minutes), self.live, lang, working)),
-                           ("head", (tuple(rates.minutes), self.live, lang, working, beat if working else 0)),
+                           ("chart", (rates.whole, shown, lang, working)),
+                           ("head", (rates.whole, shown, lang, working, beat if working else 0)),
                            ("corner", (self.over, self.pressed)),
                            ("controls", (lang, self.dancer_on, self.over, self.pressed))):
             if (name == "question" and not asking) or (name in ("main", "totals", "chart", "head") and asking):
@@ -5775,28 +5934,29 @@ class Window(Body):
         self.show(part)
 
     def draw_chart(self):
+        """The last 6 hours, a column (a unit) for every 3 minutes, and the average now beside it."""
         unit, part = self.unit, self.part(LCD[0] + 2, LCD[1] + 95, LCD[2] - 3, 44)
         left, bottom, highest = LCD[0] + 5, LCD[1] + 134, LCD[1] + 98
-        values = list(self.rates.minutes) + [self.live]
-        top = chart_top(values)
-        places = [None if value is None else bottom - int(value / top * (bottom - highest) + 0.5) for value in values]
+        columns = self.rates.columns(self.live)
+        top = self.rates.scale(max([0] + [value for value in columns if value is not None]))
+        places = [None if value is None else bottom - min(bottom - highest, int(value / top * (bottom - highest) + 0.5))
+                  for value in columns]
         for colour, shift in ((SHADOW, 1), (DARK if self.working else mix(DARK, GLASS, 0.4), 0)):
             for number, (here, after) in enumerate(zip(places, places[1:] + [None])):
-                x = left + 2 * number
+                x = left + number
                 if here is None:
-                    if number % 2 == 0:
-                        part.rect((x + shift) * unit, (bottom + shift) * unit, 2 * unit, 2 * unit, colour)
+                    if number % 3 == 0:         # (a gap: dots on the ground)
+                        part.rect((x + shift) * unit, (bottom + shift) * unit, unit, unit, colour)
                 elif after is None:
-                    part.rect((x + shift) * unit, (here + shift) * unit, unit, 2 * unit, colour)
+                    part.rect((x + shift) * unit, (here + shift) * unit, unit, unit, colour)
                 else:
-                    for thick in (0, 1):
-                        part.line(x + shift, here + thick + shift, x + 2 + shift, after + thick + shift, unit, colour)
+                    part.line(x + shift, here + shift, x + 1 + shift, after + shift, unit, colour)
         right = LCD[0] + LCD[2] - 5
-        self.lcd_number(part, None if self.live is None else min(self.live, 999), right, LCD[1] + 102, 8, 17, 3, 2, 3,
-                        commas=False)
+        self.lcd_number(part, None if self.live is None else min(round(self.live), 999), right, LCD[1] + 102, 8, 17, 3,
+                        2, 3, commas=False)
         self.lcd_text(part, WORDS[self.lang]["rate"], right, LCD[1] + 125, right=True)
         self.show(part)
-        self.chart, self.head = part, None if self.live is None else (left + 2 * (len(places) - 1), places[-1])
+        self.chart, self.head = part, None if self.live is None else (left + len(places) - 1, places[-1])
 
     def draw_head(self):
         """The line's moving end, which blinks: a tiny part of the chart."""
@@ -5920,15 +6080,13 @@ class Window(Body):
             self.open_details(middle)
         self.redraw()
 
-    def champion(self):
-        """The chosen Champion (the first one when it is not on offer); None while none are known."""
-        return next((one for one in self.champions if one.id == self.choice), (self.champions or [None])[0])
-
     def toggle_dancer(self):
         self.dancer_on = not self.dancer_on
         self.keep(dancer_on=self.dancer_on)
         if self.dancer_on:
+            self.dancer_wanted = self.dancer_file = None    # (on again: the next one in the bag, once it is there)
             self.fetch_dancer()
+        self.fetch_now.set()                # (off: its thread ends now)
         self.guide_dancer()
         self.refresh()
 
@@ -6042,12 +6200,16 @@ class Window(Body):
             self.rates.step(passed if code is None else 0, facts["matches"], STATES[self.current()][1] == "dance")
         if code is not None and self.opts.handed_over:      # another copy runs now (as administrator, or the update)
             return self.close()
+        if self.dancer and self.dancer.asked_to_close:      # Windows asked the dancer's window to close: as the X does
+            return self.close()
         self.state = self.current()
         self.guide_dancer()
         if code and not self.explained and self.root.focus_displayof():
             self.explained = True               # (only once the window is used: by themselves, the details never come in
             self.open_details()                 # front of anything else, such as a game)
         self.write_details()
+        if self.chart_file and now - self.chart_saved >= KEEP_CHART_SECONDS:
+            self.keep_chart()
         if self.visible:
             self.refresh()
             self.stay()
@@ -6061,39 +6223,137 @@ class Window(Body):
             save_config(careful=True, **choices)
 
     def next_champion(self):
-        """The champion was right-clicked: go on to the next one, and after the last one to the first. The one that is
-        there stays until the next one is ready. Called from the dancer's thread."""
-        if self.dancer_on and len(self.champions) > 1:
-            self.choice = self.champions[(self.champions.index(self.champion()) + 1) % len(self.champions)].id
-            self.chosen = True
-            self.fetch_dancer()
+        """The champion was right-clicked: go on to the next one in the bag, never the one that is there, but only when
+        that one is ready (its file is there and checked: see fetch_ahead). Otherwise nothing happens: however often it
+        is right-clicked, it never gets past the ready ones and never asks for a download. The one that is there stays
+        until the next one dances. Called from the dancer's thread."""
+        champions, dancer = self.champions, self.dancer
+        good = dancer and dancer.good
+        after = self.dancer_wanted[1] if self.dancer_wanted else self.bag
+        following = bag_next([one.id for one in champions], after, 1, ({good[1].id} if good else set()) | self.unusable)
+        if self.dancer_on and following and following[0][0] in self.ready:
+            self.dancer_wanted = next(one for one in champions if one.id == following[0][0]), following[0][1]
+            self.fetch_now.set()
 
     def fetch_dancer(self):
-        """Find the dancers on offer and get the chosen one's file, in a thread of its own. When it is asked again
-        meanwhile, it then only goes on with what was chosen last."""
+        """Have the dancers' own thread look at once (and start it): see fetching."""
         if os.name != "nt":
             return                              # (the dancer is for Windows only)
+        with self.fetch_lock:
+            if not self.fetching:
+                self.fetching = threading.Thread(target=self.fetch_dancers, name="dancers", daemon=True)
+                self.fetching.start()
+        self.fetch_now.set()
+
+    def fetch_dancers(self):
+        """In a thread of its own, while the dancer is on: get the manifest (see dancers_on_offer) and the champion asked
+        for, which comes from the bag (bag_next); and the next ones when it is a good time (fetch_ahead). Of their files,
+        only those of the one shown, the one before and the next ones are kept."""
         kept = os.path.join(data_folder(self.opts), "dancers")
         base = self.address if not self.opts.demo and secure(self.address) else None
-        self.fetches += 1
+        offered_at = float("-inf")
+        while True:
+            with self.fetch_lock:
+                if not self.dancer_on or self.closed:
+                    self.fetching = None
+                    return
+            self.fetch_now.clear()
+            try:
+                if not self.champions or time.monotonic() - offered_at >= MANIFEST_SECONDS:
+                    self.champions, offered_at = dancers_on_offer(self.dancers_dir, base, kept), time.monotonic()
+                champions = {one.id: one for one in self.champions}
+                asked = self.dancer_wanted
+                if asked is None or asked[0].id not in champions or asked[0].id in self.unusable:
+                    # (the start, on again, or the one asked for cannot be used: the next in the bag)
+                    skip = ({self.choice} if len(champions) > 1 else set()) | self.unusable
+                    following = bag_next(list(champions), self.bag, 1, skip)
+                    if not following:
+                        raise ValueError("none of the dancers on offer can be used")
+                    asked = self.dancer_wanted = champions[following[0][0]], following[0][1]
+                if (self.dancer_file or (None, None))[1] != asked[0]:
+                    dancer = self.dancer
+                    path = self.get_dancer(asked[0], kept, base)
+                    if path is None and not (dancer and dancer.good):
+                        asked, path = self.first_dancer(champions, asked, kept, base)
+                    if path and self.dancer_wanted is asked:    # (no other one was asked for meanwhile)
+                        self.dancer_file, dancer = (path, asked[0]), self.dancer
+                        if dancer:              # (it can be switched off at any moment)
+                            dancer.change(path, asked[0])
+                self.fetch_ahead(champions, asked, kept, base)
+            except Exception as error:          # (nothing that goes wrong with the dancer may touch anything else)
+                self.dancer_failed("%s: %s" % (type(error).__name__, error))
+            self.fetch_now.wait(FETCH_SECONDS)
 
-        def fetch(number=self.fetches):
-            with self.fetching:
-                try:
-                    if number == self.fetches and self.dancer_on:
-                        self.champions = self.champions or dancers_on_offer(self.dancers_dir, base, kept)
-                        champion = self.champion()
-                        path = dancer_path(champion, self.dancers_dir, base, kept)
-                        if number == self.fetches:
-                            self.dancer_file, dancer = (path, champion), self.dancer
-                            if dancer:          # (it can be switched off at any moment)
-                                dancer.change(path, champion)
-                except Exception as error:      # (nothing that goes wrong with the dancer may touch anything else)
-                    self.dancer_failed("%s: %s" % (type(error).__name__, error))
-        threading.Thread(target=fetch, daemon=True).start()
+    def first_dancer(self, champions, asked, kept, base):
+        """None dances, and the one asked for is not there and may not be downloaded now: the one shown last, when its
+        file is there. Else the one asked for after all: with nothing to show, a download does not wait for the day's
+        limit (see may_download). Returns what is asked for then, and its path or None."""
+        shown = champions.get(self.choice)
+        path = shown and shown.id not in self.unusable and self.get_dancer(shown, kept, None)
+        if path:
+            self.dancer_wanted = shown, self.bag
+            return self.dancer_wanted, path
+        return asked, self.get_dancer(asked[0], kept, base, first=True)
+
+    def get_dancer(self, champion, kept, base, first=False):
+        """A champion's file, when it is there and checked: then it is ready. When it is not, it is downloaded first if
+        that may be now (see may_download; `first`: there is no dancer yet). One that is not right, or that ArenaSweats
+        answers badly for, is not used again in this run. Returns its path, or None. Raises OSError or ValueError."""
+        try:
+            path = dancer_path(champion, self.dancers_dir, None, kept)      # (only what is there, checked)
+        except (OSError, ValueError):
+            if not (base and self.may_download(first)):
+                return None
+            self.downloads.append(time.time())
+            self.keep(dancer_downloads=self.downloads)
+            try:
+                path = dancer_path(champion, None, base, kept)
+            except ValueError:
+                self.unusable.add(champion.id)
+                raise
+        self.ready.add(champion.id)
+        return path
+
+    def may_download(self, first):
+        """Whether a dancer may be downloaded now: DOWNLOAD_SECONDS after the last one, and not more than
+        DOWNLOADS_A_DAY in a day, unless there is nothing to show (`first`). (They are downloaded in one thread: one
+        at a time.)"""
+        now = time.time()
+        self.downloads = [at for at in self.downloads if 0 <= now - at < 24 * 3600]
+        return (not self.downloads or now - self.downloads[-1] >= DOWNLOAD_SECONDS) and (
+            first or len(self.downloads) < DOWNLOADS_A_DAY)
+
+    def fetch_ahead(self, champions, asked, kept, base):
+        """Once the one asked for dances: get the next ones in the bag ready, in order, so that a right-click changes at
+        once. Downloads only while it collects (so never in a queue or a game), while no upload is on its way and the
+        outbox is not full, and within may_download. Then only the files that are needed are kept: the one shown, the
+        one before it and those ahead (at most four)."""
+        dancer, made = self.dancer, self.made
+        good = dancer and dancer.good
+        if not (good and good[1].id == asked[0].id):
+            return
+        ahead = [champions[name] for name, _ in bag_next(list(champions), asked[1], DANCERS_AHEAD,
+                                                          {asked[0].id} | self.unusable)]
+        busy = made is None or self.code is not None or not self.working or made.sending is not None or made.full
+        for one in ahead:
+            if one.id not in self.ready:
+                self.get_dancer(one, kept, None if busy else base)
+                if one.id not in self.ready:
+                    break                       # (in order: the next one only once this one is ready)
+        if not self.dancers_dir and os.path.isdir(kept):
+            needed = {one.id for one in ahead} | {asked[0].id, self.before}
+            files = {champions[name].file for name in needed if name in champions}
+            for name in os.listdir(kept):
+                if (name.endswith(".dancer") and name not in files) or name.endswith(".part"):     # (.part: cut off)
+                    os.remove(os.path.join(kept, name))
+            self.ready &= needed
 
     def dancer_failed(self, why):
-        """Say what went wrong with the dancer, in the log and the details. Called from any thread."""
+        """Say what went wrong with the dancer, in the log and the details, once (and again when it is something
+        else). Called from any thread."""
+        if why == self.dancer_said:
+            return
+        self.dancer_said = why
         log.warning("dancer: %s", why)
         self.hear(time.strftime("%H:%M:%S ") + both("Dancer problem (%s)." % why, "小人出错（%s）。" % why) + "\n")
 
@@ -6137,9 +6397,21 @@ class Window(Body):
         if place != self.place:
             self.place = place
             self.keep(dancer_at=place and list(place))
-        if self.chosen and good and good[1].id == self.choice:
-            self.chosen = False
-            self.keep(dancer=self.choice)
+        if good and good[1].id != self.choice:  # another one dances now: keep it, and where the bag is
+            asked = self.dancer_wanted
+            self.bag = asked[1] if asked and asked[0].id == good[1].id else self.bag
+            self.before, self.choice = self.choice, good[1].id
+            self.keep(dancer=self.choice, dancer_bag=list(self.bag))
+
+    def keep_chart(self):
+        """Keep the chart's minutes in the data folder, when there is something new."""
+        self.chart_saved = time.monotonic()
+        if self.chart_file and self.rates.whole != self.chart_kept:
+            self.chart_kept = self.rates.whole
+            try:
+                self.rates.save(self.chart_file)
+            except OSError as error:
+                log.warning("could not keep the chart: %s", error)
 
     # -- running -----------------------------------------------------------------------------------------------------
     def close(self):
@@ -6151,6 +6423,7 @@ class Window(Body):
         if self.dancer:
             self.dancer.close()
             self.keep_dancer()
+        self.keep_chart()
         if self.made is not None and self.code is None:
             telling = threading.Thread(target=self.made.closing, args=(2,), daemon=True)
             telling.start()
@@ -6219,26 +6492,31 @@ class Window(Body):
         self.demo_show(DEMO_STATES[number % len(DEMO_STATES)])
 
     def demo_show(self, name):
-        """Show a state, with the numbers of a run that has lasted for a while (or has just begun)."""
+        """Show a state, with the numbers of a run that has lasted for 6 hours (or has just begun)."""
         asks = name[4:] if name.startswith("ask_") else None
         self.question = (asks, time.monotonic() + (ADMIN_SECONDS if asks == "admin" else ANSWER_SECONDS),
                          queue.Queue()) if asks else None
         self.offered, self.me, self.rates, self.state = "9.9.9", (48918, 5230), Rates(), "asking" if asks else name
+        self.demo, self.demo_part, self.demo_carry = DemoMinutes(random.Random()), 0.0, 0.0
         if not (asks or name in ("starting", "updating", "first") or self.opts.demo == "sped_up"):
-            for minute in range(102):
-                gap = minute > 92 and STATES[name][1] != "dance"
-                self.rates.step(60, self.rates.matches + (0 if gap else self.demo_pace()), not gap)
+            for minute in range(CHART_MINUTES):
+                count = self.demo.next() if minute < CHART_MINUTES - 8 or STATES[name][1] == "dance" else None
+                self.rates.step(60, self.rates.matches + (count or 0), count is not None)
+        self.demo_rate = self.demo.next(games=False)
         self.refresh()
-
-    def demo_pace(self):
-        """Matches in a minute: about 13, up and down."""
-        at = self.rates.seconds / 60
-        return max(0, round(random.gauss(12.7 * (1 + 0.28 * math.sin(at / 6.1) + 0.16 * math.sin(at / 2.3)), 2.5)))
 
     def demo_step(self, passed):
         passed *= 120 if self.opts.demo == "sped_up" else 1
         working = STATES[self.state][1] == "dance"
-        new = int(self.demo_pace() * passed / 60 + random.random()) if working and self.state != "first" else 0
+        new, left = 0, passed
+        if working and self.state != "first":
+            while left > 0:                     # (each minute's matches, a part at a time)
+                part = min(left, 60 - self.demo_part)
+                self.demo_carry += self.demo_rate * part / 60
+                self.demo_part, left = self.demo_part + part, left - part
+                if self.demo_part >= 60:
+                    self.demo_part, self.demo_rate = 0.0, self.demo.next(games=False)
+            new, self.demo_carry = int(self.demo_carry), self.demo_carry % 1
         if self.state not in ("starting", "updating", "asking"):
             self.rates.step(passed, self.rates.matches + new, working)
             self.me = (self.me[0] + new, self.me[1])
