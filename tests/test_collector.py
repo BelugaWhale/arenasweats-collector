@@ -863,7 +863,8 @@ class ClientNumbers(CollectorCase):
 
 
 class StopAndStart(unittest.TestCase):
-    """When match lists stop for want of memory and when they start again (collector.MemoryLimit), look by look."""
+    """When match lists would stop for want of memory and when they would start again (collector.MemoryLimit's
+    check_limits, kept but unused since 0.3.13), look by look; and that nothing stops them now (check)."""
 
     def setUp(self):
         self.time = 1000.0
@@ -877,8 +878,20 @@ class StopAndStart(unittest.TestCase):
         self.limit.looked(pc)
         watch = argparse.Namespace(memory=None if league is None else [30, league if client else 0, 500], pc=pc,
                                    running={client} if client else set())
-        reached, again = self.limit.check(watch)
+        reached, again = self.limit.check_limits(watch)
         return not self.limit.stopped, sorted(reached) + ["again"] * again
+
+    def test_since_0_3_13_nothing_stops_lists(self):
+        # Why: admin, 2 Dec 2026: the limits left lone volunteers collecting nothing for hours; a big League is League's
+        # problem, and a League that ends is waited for. A limit that came back by mistake would stop collection again.
+        self.limit.set({"league_memory": 3072, "pc_memory": 8192})        # (whatever ArenaSweats says)
+        for league, left in ((6200, 9000), (20000, 100), (None, None)):
+            self.time += 5
+            pc = None if left is None else (99, 16 << 30, 24 << 30, left << 20)
+            self.limit.looked(pc)
+            watch = argparse.Namespace(memory=None if league is None else [30, league, 500], pc=pc, running={(4141, 5.0)})
+            self.assertEqual(self.limit.check(watch), (set(), False))
+            self.assertEqual(self.limit.stopped, set())
 
     def test_after_leagues_limit_only_another_league_starts_them_again(self):
         # Why: LeagueClient keeps its memory until it ends; lists started again on the same one would go on until the
@@ -2113,9 +2126,10 @@ class WindowFacts(CollectorCase):
         self.quietly(made.run)
         self.assertEqual(self.changes(said), ["offline"])
 
-    def test_it_says_so_while_lists_are_stopped_whatever_else_happens(self):
-        # Why: helpers were promised a clear word when the collector holds back to save their PC's memory, with what
-        # they can do about it.
+    def test_however_little_memory_there_is_it_says_it_collects(self):
+        # Why: admin, 2 Dec 2026: nothing stops for memory any more (a big League is League's problem); a window that
+        # still said RESTART LEAGUE or CLOSE SOME APPS, or a dancer that died for it, would tell helpers to stop for
+        # nothing.
         begin = self.clock.now()
         low = lambda: begin + 300 <= self.clock.now() < begin + 900             # noqa: E731
         collector.pc_memory = lambda: (80, 16 << 30, 24 << 30, (2900 if low() else 9000) << 20)
@@ -2127,10 +2141,11 @@ class WindowFacts(CollectorCase):
         made = self.collector(minutes=25)
         said = self.seen(made)
         self.quietly(made.run)
-        off = [(at, facts) for at, facts in said if facts["lists_off"]]
-        self.assertEqual({collector.situation(facts) for _, facts in off}, {"low_memory", "paused"})
-        self.assertIn("client_failing", {facts["state"] for _, facts in off})
-        self.assertIn("collecting", {collector.situation(facts) for at, facts in said if at > off[-1][0]})
+        low_memory = [facts for at, facts in said if begin + 300 <= at < begin + 900]
+        self.assertEqual({collector.situation(facts) for facts in low_memory}, {"collecting", "paused"})
+        self.assertIn("client_failing", {facts["state"] for facts in low_memory})
+        self.assertNotIn("lists_off", said[0][1])
+        self.assertEqual({one for one in collector.STATES if "memory" in one or "lists" in one}, set())
 
     def test_a_window_that_hangs_holds_nothing_up(self):
         # Why: the collector must go on collecting and sending whatever its window does; one that waited for a window
@@ -2182,26 +2197,20 @@ class WindowFacts(CollectorCase):
         # them up tells a helper the opposite of the truth, or hides what only they can do.
         def facts(**given):
             return dict({"state": "collecting", "detail": "", "note": "", "connected": True, "resuming": False,
-                         "reachable": True, "full": False, "work": True, "failures": 0, "lists_off": (), "fast": False},
+                         "reachable": True, "full": False, "work": True, "failures": 0, "fast": False},
                         **given)
-        away, league, both = {"connected": False}, {"lists_off": ("league_memory",)}, {
-            "lists_off": ("league_memory", "pc_memory")}
+        away = {"connected": False}
         cases = [(facts(), "collecting", "dance"), (facts(fast=True), "fast", "dance"),
                  (facts(work=False), "collecting", "dance"),            # nothing to read now: that is no problem
                  (facts(state="client_failing", failures=1), "collecting", "dance"),          # one failure: not yet
                  (facts(state="client_failing", failures=3), "failing", "death"),
-                 (facts(state="lists_paused", fast=True, **league), "lists_paused", "dance"),
-                 (facts(state="lists_paused", **both), "lists_paused", "dance"),
-                 (facts(state="lists_paused", work=False, **league), "lists_paused", "dance"),     # (not "nothing to read")
-                 (facts(state="lists_paused", work=False, lists_off=("pc_memory",)), "low_memory", "dance"),
-                 (facts(state="lists_paused", lists_off=("pc_memory",)), "low_memory", "dance"),
-                 (facts(state="client_failing", failures=1, **league), "lists_paused", "dance"),
+                 (facts(state="lists_paused"), "collecting", "dance"),  # (only up to 0.3.12: nothing stops lists now)
                  (facts(reachable=False), "collecting", "dance"),       # it still has work,
                  (facts(reachable=False, work=False), "offline", "death"),       # and now it has none
                  (facts(reachable=False, full=True), "offline", "death"),
                  (facts(full=True), "switched_off", None),              # ArenaSweats takes no more matches for now
                  (facts(state="switched_off"), "switched_off", None),
-                 (facts(state="paused", detail="phase_inprogress", reachable=False, work=False, **league), "paused", None),
+                 (facts(state="paused", detail="phase_inprogress", reachable=False, work=False), "paused", None),
                  (facts(state="paused", detail="phase_status_0"), "not_ready", None),
                  (facts(state="paused", detail="phase_status_404"), "not_ready", None),
                  (facts(state="paused", detail="phase_odd"), "paused_back", None),
@@ -2226,7 +2235,7 @@ class WindowFacts(CollectorCase):
         source = inspect.getsource(collector.Collector)                 # every state it sets is in the cases above
         states = set(collector.re.findall(r'(?:set_state|heartbeat|tell|tell_end)\("([a-z_]+)"', source)) | set(
             collector.re.findall(r'return "([a-z_]+)", ', source)) | set(collector.re.findall(r'state = "([a-z_]+)"', source))
-        self.assertTrue({"paused", "collecting", "lists_paused"} <= states, states)
+        self.assertTrue({"paused", "collecting"} <= states, states)
         self.assertEqual(states - {given["state"] for given, _, _ in cases} - {"closed", "error"}, set())
 
         # With nothing collected yet, it warms up, for a while.
@@ -2236,7 +2245,7 @@ class WindowFacts(CollectorCase):
             self.assertEqual(window.current(), shown)
         # What else a helper can do, or should read, is in the line under the words when there is room for it.
         for given, unread, line in ((facts(matches=1), False, ""), (facts(matches=1), True, collector.NEWS["en"]),
-                                    (facts(state="client_failing", failures=3, matches=1, **league), True, "RESTART LEAGUE"),
+                                    (facts(state="client_failing", failures=3, matches=1), True, collector.NEWS["en"]),
                                     (facts(state="waiting_for_client", matches=1, note="admin", **away), True,
                                      "CLOSE, REOPEN, CLICK YES")):
             window.told, window.unread = given, unread

@@ -507,8 +507,8 @@ Trust covers what a match says, not its size or shape:
   stop collecting, this server has to refuse it, not count on the update.
 - Every request records when that install was last seen and what it was doing
   (`X-Collector-State`: starting (signed up, no League client found yet; collectors up to 0.3.7
-  say collecting here), collecting, lists_paused (after 0.3.11: collecting matches but no match lists, for want of
-  memory), paused, waiting_for_client, client_unreachable,
+  say collecting here), collecting, lists_paused (0.3.12 only: collecting matches but no match lists, for want of
+  memory; 0.3.13 and later never stop lists for memory, but still report it), paused, waiting_for_client, client_unreachable,
   client_failing, switched_off, after an unexpected error retrying (until it starts over by itself: after
   0.3.11, at most three times a run, after 2, 10 and 30 minutes), and as it stops error or stopped; with `_fast` added when its
   user turned the beta fast mode on, such as collecting_fast). Collectors after 0.3.7 also say

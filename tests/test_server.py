@@ -3819,190 +3819,43 @@ class ShortOfMemory(SlowAnswers):
         return [when for when, path in self.starts(self.began) if "/products/" in path and after < when < before]
 
 
-class ListsStop(ShortOfMemory):
-    """Match lists stop when the League client or the PC is short of memory (collector.MemoryLimit); matches go on."""
+class NoLimits(ShortOfMemory):
+    """Since 0.3.13 nothing stops match lists for want of memory (admin, 2 Dec 2026): if League gets big, that is League's
+    problem. The memory is still told to ArenaSweats."""
 
-    def check_stop(self, code, number, **reached):
-        """After 5 minutes the limit is reached while one list is on its way and others wait for their turn. By then
-        every match waits to be fetched."""
-        made, stops = self.collector(minutes=90, server=self.server()), []
-
-        def stop():
-            self.want_all()
-            vars(self).update(reached)
-
-        def answered(player, page):
-            waiting = [job.puuid for job in made.todo if isinstance(job, collector.ListRead)]
-            if not stops and self.clock.now() > self.began + 300 and len(waiting) >= 2:
-                stops.extend([self.clock.now() - self.began, player, waiting])
-                self.clock.at(self.clock.now() + 0.1, stop)
-            return page
-        self.fake.list_hook = answered
-        self.output = io.StringIO()
-        with self.assertLogs(collector.log, "INFO") as logs, contextlib.redirect_stdout(self.output):
-            made.run()
-        stopped, on_its_way, waited = stops
-        # No list is asked for from the next look on (at most 5 seconds later), and all the matches still arrive.
-        self.assertGreater(len(self.lists_asked(before=stopped)), 5)
-        self.assertEqual(self.lists_asked(after=stopped + 6), [])
-        self.assertGreater(len([when for when, path in self.starts(self.began) if "/games/" in path
-                                and when > stopped + 6]), 200)
+    def test_lists_go_on_however_big_league_is_and_however_little_the_pc_has_left(self):
+        # Why: up to 0.3.12 a limit stopped lists at 6 GB, and a volunteer alone on a server then collected nothing for
+        # hours; a limit that came back by mistake would do that again without anyone seeing.
+        self.at(300, league=9000, left=900)
+        self.want_all()
+        made = self.run_collector(minutes=60, server=self.server())
+        self.assertGreater(len(self.lists_asked(after=320)), 5)
         self.assertEqual(self.server_ids(), self.fake.arena_ids())
         self.assertEqual((made.stats["failed"], len(self.fetched())), (0, len(set(self.fetched()))))
-        # Lists are not asked for either, and work is asked for as before: not faster, and not stopped when there is none.
-        off = [(when, sent, answer) for when, sent, answer in self.asked if when > stopped + 20 and sent["more"]]
-        self.assertEqual({sent["lists"] for _, sent, _ in off}, {0})
-        self.assertEqual([item for _, _, answer in off for item in answer["players"]], [])
-        self.assertTrue(all(later[0] - sooner[0] >= collector.WORK_SECONDS for sooner, later in zip(off, off[1:])))
-        idle = [when for when, _, answer in off if not answer["games"]]
-        self.assertGreater(len(idle), 20)
-        self.assertTrue(all(55 < later - sooner < 70 for sooner, later in zip(idle, idle[1:])), idle)
-        # The lists it held go back unread: no report says anything of them, and nothing counts them as read or failed.
-        handed = {item["puuid"]: when for when, _, answer in self.asked for item in answer["players"]}
-        reports = [report for _, sent, _ in self.asked for report in sent["reports"]]
-        self.assertFalse([report for report in reports if report["failed"] or not report["listed"]])
-        dropped = set(handed) - {report["puuid"] for report in reports}
-        self.assertIn(on_its_way, {report["puuid"] for report in reports})           # (but for the one on its way)
-        self.assertEqual(dropped, set(waited))
-        self.assertIn("%d match lists are left to other collectors" % len(dropped), "\n".join(logs.output))
-        marks = ",".join("?" * len(dropped))
-        rows = self.db.execute("SELECT puuid, checked_at, fails, due_at, leased_until, back FROM players WHERE puuid IN "
-                               "(%s)" % marks, sorted(dropped)).fetchall()
-        for puuid, checked, fails, due, leased, back in rows:
-            self.assertEqual((checked, fails, back), (0, 0, 0))
-            self.assertLessEqual(due, self.real_start + self.began + handed[puuid])
-            self.assertAlmostEqual(leased, self.real_start + self.began + handed[puuid] + ingest.LEASE_SECONDS, delta=2)
-        bob, got = self.admin("add-key", "bob").split()[-1], set()
-        for _ in range(40):                                               # another install gets every one of them
-            _, answer, _ = self.server(bob).call("POST", "/v1/work", {"platform": "OC1", "reports": [], "block": 200})
-            got |= {item["puuid"] for item in answer["players"]}
-        self.assertLessEqual(dropped, got)
-        # It is told: in its state, in the 5-minute numbers, and by pcs and newcomers.
-        told = self.db.execute("SELECT state, detail FROM contributor_history WHERE contributor_id = 1 ORDER BY rowid").fetchall()
-        self.assertEqual(told[-1], ("lists_paused", code))
-        self.assertIn("lists_paused", self.admin("keys", "--history", "alice"))
-        self.assertTrue(ingest.newcomers(self.db, ingest.clock(), 1)["alice"]["lasted"])
-        self.assertIn("lists_paused", ingest.relay_status(self.db, ingest.clock())["installs_seen"]["last_hour"])
-        off = [json.loads(row[0])["off"] for row in self.db.execute("SELECT report FROM contributor_pace ORDER BY at")]
-        self.assertEqual((off[0], off[-1][1]), ([0, 0], number))
-        self.assertTrue(250 < off[-1][0] <= 310, off)
-        self.assertRegex(self.admin("pcs"), "alice .* [78][0-9]:%s " % {1: "League", 2: "PC"}[number])
-        return made
-
-    def test_at_leagues_limit_lists_stop_and_matches_go_on(self):
-        # Why: this is what keeps the collector from using up the memory of a volunteer's PC; if lists went on, League
-        # would run out of it, and if matches stopped or lists were lost, collection would suffer without anyone seeing.
-        self.check_stop("league_memory", 1, league=6200)
         text = self.output.getvalue()
-        said = (text.count("League is using about 6."), text.count("已占用约 6."))
-        self.assertEqual(said[0], said[1])
-        self.assertTrue(1 <= said[0] <= 1 + int(self.clock.now() - self.began) // collector.REMIND_SECONDS, said)   # told, then reminded every 10 min
-        self.assertNotIn("has nothing for this collector", text)            # (not "nothing to read" instead of why)
-        self.assertNotIn("This PC has only", text)
-        self.assertNotIn("being read again", text)
+        for words in ("League is using about", "This PC has only", "stopped reading match lists"):
+            self.assertNotIn(words, text)
+        told = self.db.execute("SELECT DISTINCT state FROM contributor_history WHERE contributor_id = 1").fetchall()
+        self.assertNotIn(("lists_paused",), told)
+        reports = [json.loads(row[0]) for row in self.db.execute("SELECT report FROM contributor_pace ORDER BY at")]
+        self.assertEqual({tuple(report["off"]) for report in reports}, {(0, 0)})
+        self.assertEqual(max(report["memory"][1] for report in reports), 9000)       # (and it is still told)
 
-    def test_at_the_pcs_limit_lists_stop_and_matches_go_on(self):
-        # Why: as above, where another program than League may be what uses the memory.
-        self.check_stop("pc_memory", 2, left=2900)
-        text = self.output.getvalue()
-        said = (text.count("This PC has only about 2."), text.count("只剩约 2."))
-        self.assertEqual(said[0], said[1])
-        self.assertTrue(1 <= said[0] <= 1 + int(self.clock.now() - self.began) // collector.REMIND_SECONDS, said)
-        self.assertNotIn("has nothing for this collector", text)
-        self.assertNotIn("League is using about", text)
-
-    def test_a_game_is_no_reason_to_stop_and_the_message_comes_once_and_not_in_a_game(self):
-        # Why: every game takes memory, so a volunteer would get two needless messages with each one; and one who is
-        # told something in the middle of a game, or again and again, closes the collector.
-        self.clock.at(self.began + 600, lambda: setattr(self.fake, "phase", "InProgress"))
-        self.at(605, left=1500)                                           # the game takes memory, and gives it back
-        self.at(1190, left=9000)
-        self.clock.at(self.began + 1200, lambda: setattr(self.fake, "phase", "None"))
-        self.at(1800, left=2900)                                          # this is no game: lists stop,
-        self.clock.at(self.began + 1900, lambda: setattr(self.fake, "phase", "InProgress"))
-        self.at(1950, left=1500)
-        self.at(2000, left=9000)                                          # there is enough again in the game, and
-        self.clock.at(self.began + 2600, lambda: setattr(self.fake, "phase", "None"))      # it is told after it
-        self.run_collector(minutes=60, server=self.server())
-        said = [line[9:] for line in self.output.getvalue().splitlines()]
-        self.assertEqual([text.split()[:2] for text in said if text.startswith(("Paused: ", "The pause", "This PC", "There is"))],
-                         [["Paused:", "a"], ["The", "pause"], ["This", "PC"],
-                          ["Paused:", "a"], ["The", "pause"], ["There", "is"]])
-        self.assertTrue(self.lists_asked(after=1220, before=1800))        # lists were read right after the first game
-        self.assertEqual(self.lists_asked(after=1806, before=2600), [])
-        self.assertTrue(self.lists_asked(after=2620))
-
-    def test_a_server_that_hands_out_lists_all_the_same_is_not_asked_for_more_and_more(self):
-        # Why: each list handed out is kept from every other collector for 15 minutes, so one that asked again at once
-        # for what it drops would soon keep a server's lists from all of them.
-        self.league = 7000
-        handed = ingest.app.view_functions["work"]
-
-        def work():
-            sent = json.loads(gzip.decompress(ingest.request.get_data(cache=True)))
-            response = handed()
-            answer = dict(response.get_json(), wait=0, players=[
-                {"puuid": puuid, "job": "j", "since": 0, "begin": 0, "pages": 1, "count": count}
-                for puuid, count in zip(self.fake.players[1:4], (200, 100, 20))] + [       # (the last: as servers that
-                {"puuid": self.fake.players[5], "job": "k", "since": 0, "begin": 20, "pages": 2}])    # name pages)
-            asked.append((self.clock.now() - self.began, sent))
-            return ingest.jsonify(answer)
-        asked = []
-        ingest.app.view_functions["work"] = work
-        self.addCleanup(ingest.app.view_functions.__setitem__, "work", handed)
-        made = self.run_collector(minutes=20, server=self.server(), fast=True)
-        times = [when for when, _ in asked]
-        self.assertTrue(15 <= len(times) <= 22, times)
-        self.assertEqual([report for _, sent in asked for report in sent["reports"]], [])
-        self.assertEqual((len(self.lists_asked()), made.stats["players"], made.reports), (1, 1, []))    # (its own)
-
-    def test_with_little_memory_from_the_start_it_still_learns_the_server_and_collects(self):
-        # Why: without its own short list it does not know the account's server, so none of the waiting matches
-        # could be fetched or uploaded.
-        self.league, self.left = 7000, 1000
-        self.want_all()
-        self.run_collector(minutes=40, server=self.server())
-        self.assertEqual([path.split("?")[1] for _, path in self.starts() if "/products/" in path],
-                         ["begIndex=0&endIndex=19"])
-        self.assertEqual(self.server_ids(), self.fake.arena_ids())
-        text = self.output.getvalue()                   # (each said, then again every REMIND_SECONDS while nothing is read)
-        said = [text.count(start) for start in ("League is using about", "This PC has only about")]
-        self.assertTrue(all(1 <= count <= 1 + 40 * 60 // collector.REMIND_SECONDS for count in said), said)
-        self.assertEqual(text.count("the collector has stopped reading match lists"), sum(said))
-
-    def test_a_test_run_reads_no_more_lists_either(self):
-        # Why: a test run is the first thing a careful volunteer tries, on the same PC with the same memory.
-        self.at(200, league=6144)
-        with contextlib.redirect_stdout(io.StringIO()) as output:
-            made = self.collector(minutes=30)
-            made.run()
-        self.assertTrue(self.lists_asked(before=200))
-        self.assertEqual(self.lists_asked(after=206), [])
-        fetched = [when for when, path in self.starts(self.began) if "/games/" in path]
-        self.assertGreater(max(fetched), 206)                             # (the matches of the last list, all the same)
-        for text in ("League is using about 6.0 GB", "Test run finished"):
-            self.assertEqual(output.getvalue().count(text), 1, text)
-        self.assertIn("Nothing new to read right now. Looking again in a minute.", output.getvalue())
-
-    def test_the_limits_can_be_moved_from_the_server_only_within_their_ranges(self):
-        # Why: admin will move them while volunteers' PCs are in trouble: it must reach them, and a slip must not.
-        default = ingest.get_policy(self.db)
-        self.assertFalse(set(default) & set(ingest.MEMORY_LIMITS))        # (each version of the collector has its own)
-        for name in ingest.MEMORY_LIMITS:
-            program, least_and_most = (getattr(collector, name.upper() + end) for end in ("", "_RANGE"))
-            self.assertEqual(ingest.MEMORY_LIMITS[name], (program,) + least_and_most)      # the same on both sides
-            for wrong in (least_and_most[0] - 1, least_and_most[1] + 1, 0, -1):
-                self.assertIn("Not understood", self.admin("policy", "--%s" % name.replace("_", "-"), str(wrong)))
-        self.assertEqual(ingest.get_policy(self.db), default)
-        self.assertIn("when LeagueClient uses 6144 MB, or less than 3072 MB", self.admin("policy"))
-        self.assertIn("when LeagueClient uses 4000 MB, or less than 2048 MB",
-                      self.admin("policy", "--league-memory", "4000", "--pc-memory", "2048"))
+    def test_whatever_arenasweats_policy_says(self):
+        # Why: the endpoint can still store limits (for older collectors); they must not stop lists in this one.
+        self.admin("policy", "--league-memory", "3072", "--pc-memory", "8192")
         self.league, self.left = 4000, 2048
-        made = self.run_collector(minutes=3, server=self.server())
-        self.assertEqual((made.limit.league, made.limit.pc, made.limit.stopped), (4000, 2048, {"league_memory"}))
-        self.db.execute("UPDATE settings SET value = '99999' WHERE name = 'league_memory'")      # (as if by hand)
-        self.db.commit()
-        self.assertEqual(self.run_collector(minutes=3, server=self.server()).limit.league, collector.LEAGUE_MEMORY)
+        made = self.run_collector(minutes=10, server=self.server())
+        self.assertEqual(made.limit.stopped, set())
+        self.assertGreater(len(self.lists_asked(after=60)), 1)
+
+    def test_a_test_run_reads_lists_too(self):
+        # Why: a test run is the first thing a careful volunteer tries, on the same PC with the same memory.
+        self.at(200, league=7000, left=1000)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.collector(minutes=30).run()
+        self.assertTrue(self.lists_asked(after=206))
+        self.assertNotIn("League is using about", output.getvalue())
 
 
 class Night(ShortOfMemory):
@@ -4010,9 +3863,9 @@ class Night(ShortOfMemory):
     from 1,045 MB on, as on admin's client (OC1, 30 Nov 2026). After 8 hours it is closed, and opened again 5 minutes
     later. (Here there is always another list to read and few matches in each, so lists go on fast.)"""
 
-    def test_lists_stop_at_the_limit_matches_go_on_and_lists_start_again_after_league_does(self):
-        # Why: nobody watches a volunteer's PC at night, so this is when a limit that does not hold would use it up,
-        # and one that never ends would stop new matches from being found for good.
+    def test_lists_go_on_all_night_and_after_league_is_opened_again(self):
+        # Why: nobody watches a volunteer's PC at night: if anything stopped lists, or if a League that ended were not
+        # waited for and taken up again, collection would stop until morning.
         self.fake.close()
         self.fake = FakeClient(clock=self.clock, players=160, arena=160, other=0)
         for player in self.fake.players:                                  # 25,600 more matches, each in one list
@@ -4051,45 +3904,25 @@ class Night(ShortOfMemory):
         self.clock.at(self.began + 8 * 3600 + 300, opened)
         made = self.run_collector(minutes=600, server=self.server())
 
-        # Lists stop at the limit, go on seconds after League is open again, and stop at the limit of that run too.
+        # Lists go on all night, well past the old 6 GB, and seconds after League is open again.
         closed_at, opened_at, end = 8 * 3600, 8 * 3600 + 300, 10 * 3600
-        runs = [[entry for entry in night if (entry[0] > closed_at) == late] for late in (False, True)]
-        for run in runs:
-            self.assertLess(run[-2][1], 6144)
-            self.assertTrue(6144 <= run[-1][1] <= 6144 + 0.45 * 200 + 1, run[-1])     # (passed by the one list it was
-        (stopped, highest), (stopped_again, _) = runs[0][-1], runs[1][-1]             # reading, and no more)
-        self.assertLess(stopped, 2 * 3600)
-        self.assertLess(runs[1][0][0] - opened_at, 60)
-        self.assertLess(stopped_again, end - 1800)
-        # Matches go on being fetched all the while, and everything arrived, each once.
-        fetches = [when for when, path in self.starts(self.began) if "/games/" in path and stopped + 60 < when < closed_at]
-        self.assertGreaterEqual(len(fetches), 5 * 43)                             # (more than 7 hours of them)
+        first, second = ([entry for entry in night if (entry[0] > closed_at) == late] for late in (False, True))
+        highest = first[-1][1]
+        self.assertGreater(highest, 9000)
+        self.assertGreater(first[-1][0], closed_at - 1800)                        # (still reading in the last half hour)
+        asked = [when for when, path in self.starts(self.began) if when > opened_at]
+        self.assertLess(asked[0] - opened_at, 60)                     # it takes up the new League within a minute,
+        self.assertTrue(second)                                       # and reads lists from it too
         self.assertEqual(self.server_ids(), self.fake.arena_ids())
         self.assertEqual((made.stats["failed"], len(self.fetched())), (0, len(set(self.fetched()))))
-        told = [self.output.getvalue().count(text) for text in (                  # told for each stop and start, and
-            "League is using about 6.", "match lists are being read again", "This PC has only")]  # reminded while it waits
-        self.assertEqual(told[1:], [1, 0])
-        self.assertTrue(2 <= told[0] <= 2 + (end - self.began) // collector.REMIND_SECONDS, told)
-        text = self.output.getvalue()                   # (while lists are stopped it says why, not "nothing to read")
-        stopped_part = text[text.index("League is using about 6."):text.index("match lists are being read again")]
-        self.assertNotIn("has nothing for this collector", stopped_part)
-        # And the endpoint has it all: how long lists were off and why, the memory, and the ending with its numbers.
+        for words in ("League is using about", "This PC has only", "stopped reading match lists"):
+            self.assertNotIn(words, self.output.getvalue())
+        # And the endpoint has it all: no time without lists, the memory, and the ending with its numbers.
         reports = [json.loads(row[0]) for row in self.db.execute("SELECT report FROM contributor_pace ORDER BY at")]
-        self.assertEqual({report["off"][1] for report in reports}, {0, 1})
-        self.assertAlmostEqual(sum(report["off"][0] for report in reports),
-                               closed_at - stopped + end - stopped_again, delta=400)      # (the last report is not due)
+        self.assertEqual({tuple(report["off"]) for report in reports}, {(0, 0)})
         (ended,) = [report["ended"] for report in reports if report["ended"][0]]
-        self.assertEqual((ended[0], ended[2], ended[3]), (1, highest, 9000))
-        self.assertAlmostEqual(ended[1], 60 + 8 * 60, delta=2)
-        self.assertAlmostEqual(ended[5], (highest - 1045) / 0.45, delta=30)
-        self.assertGreaterEqual(ended[4], ended[5])
-        (row,) = [line.split() for line in self.admin("pcs").splitlines() if line.startswith("alice ")]
-        self.assertEqual((row[3].split("/")[1], row[8], row[10].split(":")[1]),
-                         (str(max(run[-1][1] for run in runs)), "1", "League"))
-        self.assertAlmostEqual(float(row[7]), 0.45, delta=0.02)
-        self.assertEqual([state for state, in self.db.execute(
-            "SELECT state FROM contributor_history WHERE state IN ('collecting', 'lists_paused') ORDER BY rowid")],
-            ["collecting", "lists_paused"] * 2)
+        self.assertEqual((ended[0], ended[3]), (1, 9000))
+        self.assertGreater(ended[2], 9000)
 
 
 class Blocks(SlowAnswers):

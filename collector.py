@@ -1135,9 +1135,16 @@ class MemoryLimit:
             self.enough_since = self.now()
 
     def check(self, watch):
-        """Take in what the last look showed, when a list could be read next. (Not while you play: a game takes memory,
-        and nothing is read then.) Returns the limits reached that had not stopped lists yet, and whether lists start
-        again now."""
+        """Since 0.3.13 nothing stops match lists (admin, 2 Dec 2026: if League gets big, that is League's problem; the
+        collector goes on, and when League ends it waits for it and goes on with the next one). So it returns no limit
+        reached and nothing that starts again, whatever the policy says. The numbers about memory are still sent, and
+        what is below is kept for if a limit is ever wanted again."""
+        return set(), False
+
+    def check_limits(self, watch):
+        """(Up to 0.3.12, as check.) Take in what the last look showed, when a list could be read next. (Not while you
+        play: a game takes memory, and nothing is read then.) Returns the limits reached that had not stopped lists yet,
+        and whether lists start again now."""
         reached = set()
         if watch.memory and watch.memory[1] >= self.league:
             reached.add("league_memory")
@@ -3144,7 +3151,7 @@ class Collector:
         return {"state": self.state, "detail": self.detail, "note": self.client_note,
                 "connected": self.lcu is not None, "idle_at": self.idle_at, "resuming": self.resuming,
                 "reachable": self.reachable, "full": self.full, "work": bool(self.todo or self.flying),
-                "failures": self.failures, "lists_off": tuple(sorted(self.limit.stopped)), "fast": self.fast_on,
+                "failures": self.failures, "fast": self.fast_on,
                 "matches": self.stats["matches"], "failed": self.failed, "report": self.report_path}
 
     def notify(self):
@@ -3923,8 +3930,6 @@ STATES = {
     "first": ("go", "dance", "WARMING UP", "", "准备中", ""),
     "collecting": ("go", "dance", "COLLECTING", "", "采集中", ""),
     "fast": ("go", "dance", "FAST MODE", "", "快速采集中", ""),
-    "lists_paused": ("act", "dance", "RESTART LEAGUE", "WHEN IT SUITS YOU", "请重启客户端", "方便时再重启即可"),
-    "low_memory": ("act", "dance", "CLOSE SOME APPS", "OR RESTART LEAGUE", "请关闭一些程序", "或重启客户端"),
     "paused": ("wait", None, "PAUSED", "", "已暂停", ""),
     "paused_back": ("act", None, "PAUSED", "GO BACK TO THE LOBBY", "已暂停", "请回到房间或主页"),
     "not_ready": ("wait", None, "LEAGUE LOADING", "", "客户端未就绪", ""),
@@ -3994,9 +3999,7 @@ def situation(facts):
         return "switched_off"
     if facts["failures"] >= FAILING_AFTER:
         return "failing"
-    if facts["lists_off"]:              # (whatever the state says: it also changes for other reasons)
-        return "lists_paused" if "league_memory" in facts["lists_off"] else "low_memory"
-    return "fast" if facts["fast"] else "collecting"
+    return "fast" if facts["fast"] else "collecting"        # (lists_paused too: only up to 0.3.12, see MemoryLimit)
 
 
 def starts_with(name):
@@ -5865,9 +5868,6 @@ class Window(Body):
         """(light, words, line) now. Where there is room, the line says what else needs doing."""
         at = 2 if self.lang == "en" else 4
         light, words, line = STATES[self.state][0], STATES[self.state][at], STATES[self.state][at + 1]
-        lists_off = self.told and self.told["lists_off"]
-        if not line and lists_off and self.state in ("offline", "failing", "switched_off"):
-            line = STATES["lists_paused" if "league_memory" in lists_off else "low_memory"][at]
         return light, words, line or (NEWS[self.lang] if self.unread else "")
 
     def refresh(self):
