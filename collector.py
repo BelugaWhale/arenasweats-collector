@@ -5071,7 +5071,8 @@ class DesktopDancer:
     def spot(self, dancer):
         """(the window's top left corner, its size, its zoom): with its bottom centre where it is being dragged or was
         dropped; or at the bottom right of the main screen, above its taskbar (in its work area), also when the place
-        where it was dropped is on no screen now."""
+        where it was dropped is on no screen now. There its feet are as near the corner as a drag can take them, so
+        that they stay put when another champion, in a box of another width, comes."""
         place, zoom, area = self.dragged or self.place, 4, None
         if place:
             monitor = self.user.MonitorFromPoint(wintypes.POINT(place[0], place[1] - 1), 0)
@@ -5079,6 +5080,7 @@ class DesktopDancer:
             place = self.on_screen(zoom, area, *place)
         if not place:
             zoom, area = self.screen(self.user.MonitorFromPoint(wintypes.POINT(0, 0), 1))       # (1: the main screen)
+            place = self.on_screen(zoom, area, area[2], area[3])
         wide, high = ((side + 3) // 4 * zoom for side in (dancer.width, dancer.height))
         left, bottom = (place[0] - wide // 2, place[1]) if place else (area[2] - wide, area[3])
         return (left, bottom - high), (wide, high), zoom
