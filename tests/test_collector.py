@@ -2661,9 +2661,8 @@ class DancerChoice(CollectorCase):
             on_at_first = window.dancer_on
             self.settle(window, asked)
             self.assertEqual((on_at_first, asked[:1]), (on, ["manifest"] if on else []), config)
-            if on:                                  # (the next in the bag: not the one shown last, when there is another)
-                self.assertEqual(len(asked), 2)
-                self.assertNotEqual(asked[1], config.get("dancer"), config)
+            if on and config.get("dancer"):         # (the one shown last stays; else the first in the bag)
+                self.assertEqual(asked[1], config["dancer"], config)
         window, asked, saved = self.window({"dancer": "B", "dancer_at": [1, 2]}, dancer="new", demo="collecting")
         self.assertEqual((window.dancer_on, window.choice, window.place), (False, None, None))      # (as for somebody new)
         window.keep(dancer_on=True)
@@ -2672,6 +2671,24 @@ class DancerChoice(CollectorCase):
         with contextlib.redirect_stderr(io.StringIO()) as said, self.assertRaises(SystemExit):
             collector.main(["--dancer", "on"])
         self.assertIn("only for --demo", said.getvalue())
+
+    def test_the_one_shown_last_comes_back_while_its_file_is_there_and_right(self):
+        # Why: helpers who like theirs keep it until they right-click; and one whose file is gone or damaged must not
+        # leave them with none.
+        for broken, shown in ((set(), "B"), ({"B"}, "A")):
+            def path(champion, folder, base, kept, broken=broken):
+                if champion.id in broken:
+                    raise ValueError("%s.dancer is not the file its manifest names" % champion.id)
+                return champion.id
+            window, asked, saved = self.window({"dancer": "B", "dancer_bag": ["0123456789abcdef", ""]})
+            stop_fetching(window)
+            window.dancer_wanted = window.dancer_file = None
+            with unittest.mock.patch.object(collector, "dancer_path", path):
+                window.dancer_on = True
+                collector.Window.fetch_dancer(window)
+                until(lambda: window.dancer_file)
+                stop_fetching(window)
+            self.assertEqual(window.dancer_file[1].id, shown, broken)
 
     def test_it_is_kept_either_way_and_switched_off_everything_of_it_ends(self):
         # Why: off must mean that nothing of it runs or is in memory; and on must stay on after the next start.
@@ -2769,10 +2786,14 @@ class Bag(unittest.TestCase):
             out.write("x")
         window.made, window.code, window.working = argparse.Namespace(sending=None, full=False, upload_failures=0), None, True
         window.dancer = argparse.Namespace(good=("path", asked[0]), hint=lambda waiting: None)
+        window.dancer_wanted, window.ready = asked, {order[0]}
         self.assertEqual((collector.DANCERS_AHEAD, collector.KEPT_DANCERS, collector.DOWNLOAD_SECONDS,
                           collector.DOWNLOADS_A_DAY), (8, 12, 2, 200))
         with unittest.mock.patch.object(collector, "dancer_path", path):
-            ahead = lambda: collector.Window.fetch_ahead(window, champions, asked, folder, "https://x")    # noqa: E731
+            def ahead():
+                wait = collector.Window.fetch_ahead(window, champions, asked, folder, "https://x")
+                collector.Window.prune(window, champions, folder)
+                return wait
             for change in (dict(working=False), dict(made=argparse.Namespace(sending=(1, 2), full=False, upload_failures=0)),
                            dict(made=argparse.Namespace(sending=None, full=True, upload_failures=0)),
                            dict(made=argparse.Namespace(sending=None, full=False, upload_failures=1)), dict(code=0),
@@ -2794,7 +2815,7 @@ class Bag(unittest.TestCase):
             self.assertEqual(downloads, order[1:9])                     # (8 ahead, in order, and no more)
             kept = sorted(name[:-7] for name in os.listdir(folder))
             self.assertEqual(kept, sorted(order[:9] + before[:3]))      # (12: of the others, the newest 3)
-            self.assertEqual(window.ready, set(order[1:9]))
+            self.assertEqual(window.ready, set(order[:9]))
             window.downloads = [time.time() - 3600] * collector.DOWNLOADS_A_DAY
             os.remove(os.path.join(folder, order[8] + ".dancer"))
             self.assertIsNone(ahead())

@@ -6367,8 +6367,12 @@ class Window(Body):
                 champions = {one.id: one for one in self.champions}
                 self.switch_pending()                   # (a right-click that waited)
                 asked = self.dancer_wanted
-                if asked is None or asked[0].id not in champions or asked[0].id in self.unusable:
-                    # (the start, on again, or the one asked for cannot be used: the next in the bag)
+                shown = champions.get(self.choice) if asked is None else None
+                known = shown and shown.id not in self.unusable and self.get_dancer(shown, kept, None)
+                if known:
+                    asked = self.dancer_wanted = shown, self.bag   # (the start, or on again: the one shown last stays,
+                elif asked is None or asked[0].id not in champions or asked[0].id in self.unusable:  # while its file
+                    # (is there and right; else, or when the one asked for cannot be used: the next in the bag)
                     skip = ({self.choice} if len(champions) > 1 else set()) | self.unusable
                     following = bag_next(list(champions), self.bag, 1, skip)
                     if not following:
@@ -6376,7 +6380,7 @@ class Window(Body):
                     asked = self.dancer_wanted = champions[following[0][0]], following[0][1]
                 if (self.dancer_file or (None, None))[1] != asked[0]:
                     dancer = self.dancer
-                    path = self.get_dancer(asked[0], kept, base)
+                    path = known or self.get_dancer(asked[0], kept, base)
                     if path is None and not (dancer and dancer.good):
                         asked, path = self.first_dancer(champions, asked, kept, base)
                     if path and self.dancer_wanted is asked:    # (no other one was asked for meanwhile)
@@ -6384,6 +6388,7 @@ class Window(Body):
                         if dancer:              # (it can be switched off at any moment)
                             dancer.change(path, asked[0])
                 wait = self.fetch_ahead(champions, asked, kept, base)
+                self.prune(champions, kept)
                 pause = FETCH_SECONDS if wait is None else min(wait, FETCH_SECONDS)     # (0: the next download, now)
                 if self.dancer_wanted is not asked:
                     pause = 0                           # (a right-click has changed it meanwhile)
@@ -6438,15 +6443,13 @@ class Window(Body):
         return max(0.0, DOWNLOAD_SECONDS - (now - self.downloads[-1])) if self.downloads else 0.0
 
     def fetch_ahead(self, champions, asked, kept, base):
-        """Once the one asked for dances: get the next DANCERS_AHEAD in the bag ready, in order, so that a right-click
+        """Once the one asked for is ready: get the next DANCERS_AHEAD in the bag ready, in order, so that a right-click
         changes at once. Downloads only while it collects (so never in a queue or a game), while no upload is on its way
-        or held back after one failed and the outbox is not full, and within may_download. Then at most KEPT_DANCERS
-        files are kept: never the one that dances, the one asked for or those ahead, and of the others the oldest go.
-        Returns how long until the next one may be downloaded, when one waits for that; else None. (With a folder of
-        dancers, --dancers-dir, there is nothing to do: all of them are ready.)"""
-        dancer, made = self.dancer, self.made
-        good = dancer and dancer.good
-        if self.dancers_dir or not (good and good[1].id == asked[0].id):
+        or held back after one failed and the outbox is not full, and within may_download. Returns how long until the
+        next one may be downloaded, when one waits for that; else None. (With a folder of dancers, --dancers-dir, there
+        is nothing to do: all of them are ready.)"""
+        made = self.made
+        if self.dancers_dir or asked[0].id not in self.ready:
             return None
         ahead = [champions[name] for name, _ in bag_next(list(champions), asked[1], DANCERS_AHEAD,
                                                           {asked[0].id} | self.unusable)]
@@ -6459,20 +6462,30 @@ class Window(Body):
                 if one.id not in self.ready:
                     wait = None if busy or not base else self.download_wait()
                     break                       # (in order: the next one only once this one is ready)
+                self.prune(champions, kept)
                 if self.switch_pending():       # (a right-click waited for this one: it dances now, and the next
                     return 0                    # round goes on from there)
-        if os.path.isdir(kept):
-            files = [name for name in os.listdir(kept) if name.endswith((".dancer", ".part"))]
-            keep = {champions[name].file for name in {one.id for one in ahead} | {asked[0].id} if name in champions}
-            others = sorted((os.path.getmtime(os.path.join(kept, name)), name) for name in files if name not in keep)
-            extra = sum(name.endswith(".dancer") for name in files) - KEPT_DANCERS
-            for _, name in others:
-                if name.endswith(".part") or extra > 0:         # (.part: one that was cut off)
-                    os.remove(os.path.join(kept, name))
-                    extra -= name.endswith(".dancer")
-            there = set(os.listdir(kept))
-            self.ready = {one.id for one in champions.values() if one.id in self.ready and one.file in there}
         return wait
+
+    def prune(self, champions, kept):
+        """Keep at most KEPT_DANCERS champions' files: never those of the one that dances, the one asked for or the next
+        DANCERS_AHEAD after it; of the others, the oldest go. (Not in a folder of dancers, --dancers-dir.)"""
+        asked, dancer = self.dancer_wanted, self.dancer
+        if self.dancers_dir or not asked or not os.path.isdir(kept):
+            return
+        needed = {asked[0].id} | {name for name, _ in bag_next(list(champions), asked[1], DANCERS_AHEAD,
+                                                                {asked[0].id} | self.unusable)}
+        good = dancer and dancer.good
+        keep = {champions[name].file for name in needed | ({good[1].id} if good else set()) if name in champions}
+        files = [name for name in os.listdir(kept) if name.endswith((".dancer", ".part"))]
+        others = sorted((os.path.getmtime(os.path.join(kept, name)), name) for name in files if name not in keep)
+        extra = sum(name.endswith(".dancer") for name in files) - KEPT_DANCERS
+        for _, name in others:
+            if name.endswith(".part") or extra > 0:         # (.part: one that was cut off)
+                os.remove(os.path.join(kept, name))
+                extra -= name.endswith(".dancer")
+        there = set(os.listdir(kept))
+        self.ready = {one.id for one in champions.values() if one.id in self.ready and one.file in there}
 
     def dancer_failed(self, why):
         """Say what went wrong with the dancer, in the log and the details, once (and again when it is something
