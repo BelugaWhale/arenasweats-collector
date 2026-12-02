@@ -1114,9 +1114,16 @@ class MemoryLimit:
             self.enough_since = self.now()
 
     def check(self, watch):
-        """Take in what the last look showed, when a list could be read next. (Not while you play: a game takes memory,
-        and nothing is read then.) Returns the limits reached that had not stopped lists yet, and whether lists start
-        again now."""
+        """Since 0.3.13 nothing stops match lists (admin, 2 Dec 2026: if League gets big, that is League's problem; the
+        collector goes on, and when League ends it waits for it and goes on with the next one). So it returns no limit
+        reached and nothing that starts again, whatever the policy says. The numbers about memory are still sent, and
+        what is below is kept for if a limit is ever wanted again."""
+        return set(), False
+
+    def check_limits(self, watch):
+        """(Up to 0.3.12, as check.) Take in what the last look showed, when a list could be read next. (Not while you
+        play: a game takes memory, and nothing is read then.) Returns the limits reached that had not stopped lists yet,
+        and whether lists start again now."""
         reached = set()
         if watch.memory and watch.memory[1] >= self.league:
             reached.add("league_memory")

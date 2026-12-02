@@ -859,7 +859,8 @@ class ClientNumbers(CollectorCase):
 
 
 class StopAndStart(unittest.TestCase):
-    """When match lists stop for want of memory and when they start again (collector.MemoryLimit), look by look."""
+    """When match lists would stop for want of memory and when they would start again (collector.MemoryLimit's
+    check_limits, kept but unused since 0.3.13), look by look; and that nothing stops them now (check)."""
 
     def setUp(self):
         self.time = 1000.0
@@ -873,8 +874,20 @@ class StopAndStart(unittest.TestCase):
         self.limit.looked(pc)
         watch = argparse.Namespace(memory=None if league is None else [30, league if client else 0, 500], pc=pc,
                                    running={client} if client else set())
-        reached, again = self.limit.check(watch)
+        reached, again = self.limit.check_limits(watch)
         return not self.limit.stopped, sorted(reached) + ["again"] * again
+
+    def test_since_0_3_13_nothing_stops_lists(self):
+        # Why: admin, 2 Dec 2026: the limits left lone volunteers collecting nothing for hours; a big League is League's
+        # problem, and a League that ends is waited for. A limit that came back by mistake would stop collection again.
+        self.limit.set({"league_memory": 3072, "pc_memory": 8192})        # (whatever ArenaSweats says)
+        for league, left in ((6200, 9000), (20000, 100), (None, None)):
+            self.time += 5
+            pc = None if left is None else (99, 16 << 30, 24 << 30, left << 20)
+            self.limit.looked(pc)
+            watch = argparse.Namespace(memory=None if league is None else [30, league, 500], pc=pc, running={(4141, 5.0)})
+            self.assertEqual(self.limit.check(watch), (set(), False))
+            self.assertEqual(self.limit.stopped, set())
 
     def test_after_leagues_limit_only_another_league_starts_them_again(self):
         # Why: LeagueClient keeps its memory until it ends; lists started again on the same one would go on until the

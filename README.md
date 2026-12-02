@@ -24,8 +24,8 @@ Windows may warn that the program is from an unknown publisher. Choose "More inf
   request is for one match, or for up to 1,000 matches of one player's match history at
   once: their latest, or (when ArenaSweats asks) older ones further down the history. The
   client can take a minute or more to answer it.
-  ArenaSweats can tell it to slow down or stop, but can never make it go faster. Only you
-  can, with fast mode.
+  ArenaSweats can tell it to slow down or stop, but can never make it go faster or do
+  anything else. Only you can, with fast mode.
 - **Fast mode is off unless you turn it on.** Fast mode collects about 2-3 times faster:
   up to five requests a second, each sent at least 0.2 seconds after the last one was sent,
   not after its answer. **BETA: Please only use with unimportant accounts for now.**
