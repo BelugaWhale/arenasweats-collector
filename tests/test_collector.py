@@ -452,6 +452,31 @@ class FastMode(CollectorCase):
             self.assertIn("fast mode: on (experimental)" if on else "fast mode: off", last)
 
 
+class Quiet(CollectorCase):
+    def test_an_idle_collector_says_why_every_ten_minutes_and_does_not_repeat_its_counts(self):
+        # Why: a volunteer whose collector only repeats the same counts and "nothing to read" thinks it is broken and
+        # closes it (seen 2 Dec 2026), while what it needs is the reason, again, until they restart League.
+        made = self.collector()
+        made.output = io.StringIO()
+        with contextlib.redirect_stdout(made.output):
+            for at in (0, 100, 599, 600, 1300):
+                self.clock.sleep(at - (self.clock.now() - self.began))
+                made.remind("league_memory", lambda: "why, at %d" % at)
+                made.status()
+                made.last_status = float("-inf")
+        lines = [line[9:] for line in made.output.getvalue().splitlines()]
+        self.assertEqual([line for line in lines if line.startswith("why")], ["why, at 0", "why, at 600", "why, at 1300"])
+        self.assertEqual(sum("Arena matches collected" in line for line in lines), 3)     # (0, 600 and 1300: unchanged)
+        made.stats["matches"] += 1
+        with contextlib.redirect_stdout(made.output):
+            made.status()
+        self.assertIn("1 Arena matches collected", made.output.getvalue().splitlines()[-2])   # (a change: at once)
+
+    def setUp(self):
+        super().setUp()
+        self.began = self.clock.now()
+
+
 class Failures(CollectorCase):
     """What the independent review found: failures must slow the collector down and never lose matches."""
 
@@ -2167,6 +2192,8 @@ class WindowFacts(CollectorCase):
                  (facts(state="client_failing", failures=3), "failing", "death"),
                  (facts(state="lists_paused", fast=True, **league), "lists_paused", "dance"),
                  (facts(state="lists_paused", **both), "lists_paused", "dance"),
+                 (facts(state="lists_paused", work=False, **league), "lists_paused", "dance"),     # (not "nothing to read")
+                 (facts(state="lists_paused", work=False, lists_off=("pc_memory",)), "low_memory", "dance"),
                  (facts(state="lists_paused", lists_off=("pc_memory",)), "low_memory", "dance"),
                  (facts(state="client_failing", failures=1, **league), "lists_paused", "dance"),
                  (facts(reachable=False), "collecting", "dance"),       # it still has work,
@@ -2842,6 +2869,15 @@ class WindowShown(CollectorCase):
         window.close()
         window.close()
         self.assertEqual((told, window.closed), ([2], True))
+
+    def test_windows_asking_the_dancer_to_close_closes_it_all_as_the_x_does(self):
+        # Why: taskkill and Task Manager's End task ask each of a program's windows to close, and the dancer's is one;
+        # a collector that went on with no window to close it by, or that ended without a word, would look broken.
+        window, told, closed = self.window(), [], []
+        window.made = argparse.Namespace(closing=told.append)
+        window.dancer = argparse.Namespace(asked_to_close=True, place=None, good=None, close=lambda *given: closed.append(1))
+        window.tick()
+        self.assertEqual((told, window.closed, closed), ([2], True, [1]))
 
     def key(self, made, event, name, x=None, y=None):
         """A press or release of the mouse on one of its keys (or at this place, in pixels)."""

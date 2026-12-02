@@ -3894,7 +3894,10 @@ class ListsStop(ShortOfMemory):
         # would run out of it, and if matches stopped or lists were lost, collection would suffer without anyone seeing.
         self.check_stop("league_memory", 1, league=6200)
         text = self.output.getvalue()
-        self.assertEqual((text.count("League is using about 6.1 GB of memory"), text.count("已占用约 6.1 GB 内存")), (1, 1))
+        said = (text.count("League is using about 6."), text.count("已占用约 6."))
+        self.assertEqual(said[0], said[1])
+        self.assertTrue(1 <= said[0] <= 1 + int(self.clock.now() - self.began) // collector.REMIND_SECONDS, said)   # told, then reminded every 10 min
+        self.assertNotIn("has nothing for this collector", text)            # (not "nothing to read" instead of why)
         self.assertNotIn("This PC has only", text)
         self.assertNotIn("being read again", text)
 
@@ -3902,7 +3905,10 @@ class ListsStop(ShortOfMemory):
         # Why: as above, where another program than League may be what uses the memory.
         self.check_stop("pc_memory", 2, left=2900)
         text = self.output.getvalue()
-        self.assertEqual((text.count("This PC has only about 2.8 GB of memory left"), text.count("只剩约 2.8 GB 内存")), (1, 1))
+        said = (text.count("This PC has only about 2."), text.count("只剩约 2."))
+        self.assertEqual(said[0], said[1])
+        self.assertTrue(1 <= said[0] <= 1 + int(self.clock.now() - self.began) // collector.REMIND_SECONDS, said)
+        self.assertNotIn("has nothing for this collector", text)
         self.assertNotIn("League is using about", text)
 
     def test_a_game_is_no_reason_to_stop_and_the_message_comes_once_and_not_in_a_game(self):
@@ -3959,7 +3965,10 @@ class ListsStop(ShortOfMemory):
         self.assertEqual([path.split("?")[1] for _, path in self.starts() if "/products/" in path],
                          ["begIndex=0&endIndex=19"])
         self.assertEqual(self.server_ids(), self.fake.arena_ids())
-        self.assertEqual(self.output.getvalue().count("the collector has stopped reading match lists"), 2)   # each once
+        text = self.output.getvalue()                   # (each said, then again every REMIND_SECONDS while nothing is read)
+        said = [text.count(start) for start in ("League is using about", "This PC has only about")]
+        self.assertTrue(all(1 <= count <= 1 + 40 * 60 // collector.REMIND_SECONDS for count in said), said)
+        self.assertEqual(text.count("the collector has stopped reading match lists"), sum(said))
 
     def test_a_test_run_reads_no_more_lists_either(self):
         # Why: a test run is the first thing a careful volunteer tries, on the same PC with the same memory.
@@ -4057,8 +4066,13 @@ class Night(ShortOfMemory):
         self.assertGreaterEqual(len(fetches), 5 * 43)                             # (more than 7 hours of them)
         self.assertEqual(self.server_ids(), self.fake.arena_ids())
         self.assertEqual((made.stats["failed"], len(self.fetched())), (0, len(set(self.fetched()))))
-        self.assertEqual([self.output.getvalue().count(text) for text in (        # told once for each stop and start
-            "League is using about 6.", "match lists are being read again", "This PC has only")], [2, 1, 0])
+        told = [self.output.getvalue().count(text) for text in (                  # told for each stop and start, and
+            "League is using about 6.", "match lists are being read again", "This PC has only")]  # reminded while it waits
+        self.assertEqual(told[1:], [1, 0])
+        self.assertTrue(2 <= told[0] <= 2 + (end - self.began) // collector.REMIND_SECONDS, told)
+        text = self.output.getvalue()                   # (while lists are stopped it says why, not "nothing to read")
+        stopped_part = text[text.index("League is using about 6."):text.index("match lists are being read again")]
+        self.assertNotIn("has nothing for this collector", stopped_part)
         # And the endpoint has it all: how long lists were off and why, the memory, and the ending with its numbers.
         reports = [json.loads(row[0]) for row in self.db.execute("SELECT report FROM contributor_pace ORDER BY at")]
         self.assertEqual({report["off"][1] for report in reports}, {0, 1})

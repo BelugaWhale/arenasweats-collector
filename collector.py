@@ -1983,6 +1983,9 @@ def pause_message(status, phase):
                 "已暂停：%s。采集器可以一直开着：%s稍等片刻就会自动继续采集。" % (why[1], ends[1]))
 
 
+REMIND_SECONDS = 600    # a line that says nothing new (the counts, "nothing to read", why lists stopped) at most this often
+
+
 def memory_message(code, watch):
     """Why match lists stopped, and what starts them again, for the window (see MemoryLimit)."""
     if code == "league_memory":
@@ -2070,6 +2073,7 @@ class Collector:
         self.rest_until = {}               # match id -> when a match that keeps failing may be tried again
         self.owed = {}                     # match id -> list entry, for matches still to be fetched after a failure
         self.last_said, self.last_status, self.described = None, now(), False
+        self.said_at, self.last_counts = {}, None      # when each line was said last (see remind); the counts last said
         self.said_working = False          # it has said that it works, which it does once a run (see gate)
         self.limit, self.limits_met = MemoryLimit(now), set()      # (the limits that stopped lists since the last report)
         self.watch = ClientWatch(now, wall, lambda: self.client_gave, self.limit.looked)     # the client's programs,
@@ -2132,6 +2136,13 @@ class Collector:
         self.last_said = text
         log.info("%s", text)
         print(time.strftime("%H:%M:%S ") + text, flush=True)
+
+    def remind(self, key, text):
+        """Say text() (a line about `key`), but not again within REMIND_SECONDS of saying anything about it, whatever
+        was said in between."""
+        if self.now() - self.said_at.get(key, float("-inf")) >= REMIND_SECONDS:
+            self.said_at[key] = self.now()
+            self.say(text())
 
     def sleep(self, seconds):
         end = self.now() + seconds
@@ -2500,6 +2511,7 @@ class Collector:
         self.watch.tick(self.doing)
         reached, again = self.limit.check(self.watch)
         for code in sorted(reached):
+            self.said_at[code] = self.now()             # (so the reminder comes REMIND_SECONDS after this, see work_round)
             self.say(memory_message(code, self.watch))
         if again:
             self.say(both("There is enough memory again, so match lists are being read again.",
@@ -2837,8 +2849,15 @@ class Collector:
             wait = work.get("wait")
             wait = wait if isinstance(wait, (int, float)) and not isinstance(wait, bool) and 10 <= wait <= 3600 else 60
             if not self.todo and not self.flying:
-                self.say("ArenaSweats has nothing for this collector to read right now. Asking again shortly.",
-                         once=True)
+                # While lists are stopped there is nothing else to read here: say why, not that ArenaSweats has nothing.
+                stopped = self.limit.stopped
+                if stopped:
+                    code = "league_memory" if "league_memory" in stopped else "pc_memory"
+                    self.remind(code, lambda: memory_message(code, self.watch))
+                else:
+                    self.remind("nothing", lambda: both("ArenaSweats has nothing for this collector to read right now. "
+                                                        "Asking again shortly.",
+                                                        "ArenaSweats 暂时没有需要这台采集器读取的内容，稍后会再询问。"))
             self.next_ask = self.now() + wait
 
     # -- reading match history -------------------------------------------------
@@ -3359,8 +3378,13 @@ class Collector:
 
     # -- reporting ---------------------------------------------------------------
     def status(self):
+        """The counts, every 30 s while they change, otherwise every REMIND_SECONDS (an idle collector would only repeat them)."""
         self.last_status = self.now()
         numbers = (self.stats["matches"], self.stats["players"], self.stats["requests"], self.stats["failed"])
+        counts = numbers + ((self.store.count(PENDING), self.store.count(REFUSED)) if self.server else ())
+        if counts == self.last_counts and self.now() - self.said_at.get("counts", float("-inf")) < REMIND_SECONDS:
+            return
+        self.last_counts, self.said_at["counts"] = counts, self.now()
         english = "%d Arena matches collected, %d match lists read, %d requests (%d failed)" % numbers
         chinese = "已采集 %d 场斗魂竞技场对局，已读取 %d 份对局列表，共 %d 次请求（%d 次失败）" % numbers
         if self.server:
