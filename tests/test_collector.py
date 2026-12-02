@@ -2450,6 +2450,11 @@ class DancerFailures(CollectorCase):
                 stop_fetching(window)
             self.assertEqual((len(logged.output), window.dancer_file, window.dancer_wanted), (1, None, None), given)
             self.assertIn(why, logged.output[0])
+        window = NoTk()
+        with self.assertLogs(collector.log, "WARNING") as logged:       # (how long a try took is nothing new)
+            for why in ("NoAnswer: direct: refused after 2.0s", "NoAnswer: direct: refused after 2.1s", "OSError: full"):
+                window.dancer_failed(why)
+        self.assertEqual(len(logged.output), 2)
         rounds = []
 
         def offer(*given):

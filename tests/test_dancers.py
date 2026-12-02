@@ -521,7 +521,7 @@ class OnTheDesktop(Folder):
             self.until(lambda: dancer.held)
             button(0x205, 0, *end)
             self.until(lambda: not dancer.held)
-            self.assertEqual(len(clicks), expected, end)
+            self.until(lambda: len(clicks) == expected, 2)              # (it lets go of the button just before)
         for hide in ("allowed", "game"):
             button(0x204, 2)
             self.until(lambda: dancer.held)

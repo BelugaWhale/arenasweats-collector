@@ -6382,10 +6382,11 @@ class Window(Body):
 
     def dancer_failed(self, why):
         """Say what went wrong with the dancer, in the log and the details, once (and again when it is something
-        else). Called from any thread."""
-        if why == self.dancer_said:
+        else: numbers, such as how long a try took, do not count). Called from any thread."""
+        kind = re.sub(r"\d+(\.\d+)?", "", why)
+        if kind == self.dancer_said:
             return
-        self.dancer_said = why
+        self.dancer_said = kind
         log.warning("dancer: %s", why)
         self.hear(time.strftime("%H:%M:%S ") + both("Dancer problem (%s)." % why, "小人出错（%s）。" % why) + "\n")
 
