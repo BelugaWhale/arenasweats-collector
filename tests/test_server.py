@@ -3961,7 +3961,8 @@ class ListsStop(ShortOfMemory):
         self.assertEqual([path.split("?")[1] for _, path in self.starts() if "/products/" in path],
                          ["begIndex=0&endIndex=19"])
         self.assertEqual(self.server_ids(), self.fake.arena_ids())
-        self.assertEqual(self.output.getvalue().count("the collector has stopped reading match lists"), 2)   # each once
+        told = self.output.getvalue().count("the collector has stopped reading match lists")     # each, then a reminder
+        self.assertTrue(2 <= told <= 2 + 40 * 60 // collector.REMIND_SECONDS, told)              # every 10 minutes
 
     def test_a_test_run_reads_no_more_lists_either(self):
         # Why: a test run is the first thing a careful volunteer tries, on the same PC with the same memory.
