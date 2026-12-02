@@ -2812,6 +2812,7 @@ class Bag(unittest.TestCase):
             for _ in range(10):
                 window.downloads[-1] -= collector.DOWNLOAD_SECONDS
                 ahead()
+                self.assertLessEqual(len(os.listdir(folder)), collector.KEPT_DANCERS)  # (room is made first)
             self.assertEqual(downloads, order[1:9])                     # (8 ahead, in order, and no more)
             kept = sorted(name[:-7] for name in os.listdir(folder))
             self.assertEqual(kept, sorted(order[:9] + before[:3]))      # (12: of the others, the newest 3)

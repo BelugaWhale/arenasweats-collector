@@ -6458,6 +6458,8 @@ class Window(Body):
         wait = None
         for one in ahead:
             if one.id not in self.ready:
+                if not busy and base:
+                    self.prune(champions, kept, room=1)    # (room for it first: never more than KEPT_DANCERS)
                 self.get_dancer(one, kept, None if busy else base)
                 if one.id not in self.ready:
                     wait = None if busy or not base else self.download_wait()
@@ -6467,9 +6469,10 @@ class Window(Body):
                     return 0                    # round goes on from there)
         return wait
 
-    def prune(self, champions, kept):
-        """Keep at most KEPT_DANCERS champions' files: never those of the one that dances, the one asked for or the next
-        DANCERS_AHEAD after it; of the others, the oldest go. (Not in a folder of dancers, --dancers-dir.)"""
+    def prune(self, champions, kept, room=0):
+        """Keep at most KEPT_DANCERS champions' files (and `room` fewer, for one about to come): never those of the one
+        that dances, the one asked for or the next DANCERS_AHEAD after it; of the others, the oldest go. (Not in a folder
+        of dancers, --dancers-dir.)"""
         asked, dancer = self.dancer_wanted, self.dancer
         if self.dancers_dir or not asked or not os.path.isdir(kept):
             return
@@ -6479,7 +6482,7 @@ class Window(Body):
         keep = {champions[name].file for name in needed | ({good[1].id} if good else set()) if name in champions}
         files = [name for name in os.listdir(kept) if name.endswith((".dancer", ".part"))]
         others = sorted((os.path.getmtime(os.path.join(kept, name)), name) for name in files if name not in keep)
-        extra = sum(name.endswith(".dancer") for name in files) - KEPT_DANCERS
+        extra = sum(name.endswith(".dancer") for name in files) - KEPT_DANCERS + room
         for _, name in others:
             if name.endswith(".part") or extra > 0:         # (.part: one that was cut off)
                 os.remove(os.path.join(kept, name))
