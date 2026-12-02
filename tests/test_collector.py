@@ -2265,6 +2265,37 @@ class WindowFacts(CollectorCase):
 
 
 class ChartRates(unittest.TestCase):
+    def test_the_demo_goes_on_through_games_and_looks_like_real_use(self):
+        # Why: admin judges the chart by the demo, and its pictures are made with it; a demo that breaks after a game,
+        # or that looks unlike a real helper's numbers, misleads that judgement.
+        made = collector.DemoMinutes(collector.random.Random(4))
+        while not made.game:
+            made.next()
+        self.assertIsNotNone(made.next(games=False))                   # (a game left from before is no game now)
+        window = NoTk(demo="sped_up")
+        window.refresh = lambda: None
+        window.demo_step(0.15)                                          # (as it starts, before it shows anything)
+        window.demo_show("collecting")
+        states = []
+        for _ in range(12 * 3600 // 18):                                # 12 hours, 18 s at a time (150 ms, 120 times)
+            window.demo_step(0.15)
+            states.append(window.state)
+        minutes = list(window.rates.minutes)
+        runs = "".join("g" if count is None else "." for count in minutes).strip("g").split(".")    # (whole games)
+        gaps = [len(run) for run in runs if run]
+        counts = sorted(count for count in minutes if count is not None)
+        self.assertEqual(set(states), {"collecting", "paused"})        # (games, and on after them)
+        self.assertTrue(gaps and all(20 <= length <= 41 for length in gaps), gaps)
+        self.assertTrue(10 <= counts[len(counts) // 2] <= 35 and counts[-1] <= 250, counts)
+        window = NoTk(demo="collecting")
+        window.refresh = lambda: None
+        window.demo_show("collecting")
+        self.assertEqual(len(window.rates.minutes), collector.CHART_MINUTES)   # (6 hours to start with)
+        matches = window.rates.matches
+        for _ in range(600):
+            window.demo_step(1.0)
+        self.assertGreater(window.rates.matches, matches)
+
     def test_gaps_are_gaps_zeros_are_zeros_and_nothing_is_lost(self):
         # Why: the chart is how helpers see whether it works; a pause drawn as zero, or a zero left out, would mislead.
         rates = collector.Rates()
@@ -2410,10 +2441,14 @@ class DancerFailures(CollectorCase):
                 stop_fetching(window)
             self.assertEqual((len(logged.output), window.dancer_file, window.dancer_wanted), (1, None, None), given)
             self.assertIn(why, logged.output[0])
-        rounds, offer = [], collector.dancers_on_offer
+        rounds = []
+
+        def offer(*given):
+            rounds.append(1)
+            raise ConnectionRefusedError("out of reach")
         window = NoTk({"dancer_on": True}, data_dir=self.data_dir, server="http://127.0.0.1:9")
         with unittest.mock.patch.object(collector, "os", unittest.mock.Mock(wraps=os, name="nt")) as windows, \
-                unittest.mock.patch.object(collector, "dancers_on_offer", lambda *given: rounds.append(1) or offer(*given)), \
+                unittest.mock.patch.object(collector, "dancers_on_offer", offer), \
                 unittest.mock.patch.object(collector, "FETCH_SECONDS", 0.01), \
                 unittest.mock.patch.object(collector, "FETCH_AGAIN_SECONDS", 0.16), self.assertLogs(collector.log, "WARNING"):
             windows.name, windows.path = "nt", os.path

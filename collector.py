@@ -4153,7 +4153,7 @@ class DemoMinutes:
         self.minute += 1
         if games and self.minute >= self.next_game:
             self.game, self.next_game = dice.randint(20, 40), self.minute + dice.randint(60, 150)
-        if self.game:
+        if self.game and games:
             self.game -= 1
             return None
         rate = min(140.0, self.hour * self.special * self.burst * math.exp(self.drift))
@@ -5710,6 +5710,7 @@ class Window(Body):
         self.dancers_dir = opts.dancers_dir or config.get("dancers_dir")
         # What is shown.
         self.rates, self.level, self.state, self.working = Rates(), 0, "starting", False
+        self.demo, self.demo_part, self.demo_carry, self.demo_rate = DemoMinutes(random.Random()), 0.0, 0.0, 0.0
         self.chart_file = None if opts.demo else os.path.join(data_folder(opts), "chart.json")
         if self.chart_file:
             self.rates.load(self.chart_file)
@@ -6527,7 +6528,7 @@ class Window(Body):
         self.question = (asks, time.monotonic() + (ADMIN_SECONDS if asks == "admin" else ANSWER_SECONDS),
                          queue.Queue()) if asks else None
         self.offered, self.me, self.rates, self.state = "9.9.9", (48918, 5230), Rates(), "asking" if asks else name
-        self.demo, self.demo_part, self.demo_carry = DemoMinutes(random.Random()), 0.0, 0.0
+        self.demo, self.demo_part, self.demo_carry = DemoMinutes(random.Random()), 0.0, 0.0     # (see demo_step)
         if not (asks or name in ("starting", "updating", "first") or self.opts.demo == "sped_up"):
             for minute in range(CHART_MINUTES):
                 count = self.demo.next() if minute < CHART_MINUTES - 8 or STATES[name][1] == "dance" else None
@@ -6536,17 +6537,20 @@ class Window(Body):
         self.refresh()
 
     def demo_step(self, passed):
-        passed *= 120 if self.opts.demo == "sped_up" else 1
+        sped_up = self.opts.demo == "sped_up"
+        passed *= 120 if sped_up else 1
         working = STATES[self.state][1] == "dance"
         new, left = 0, passed
-        if working and self.state != "first":
-            while left > 0:                     # (each minute's matches, a part at a time)
+        if (working or self.demo_rate is None) and self.state != "first":
+            while left > 0:                     # (each minute's matches, a part at a time; None: a game)
                 part = min(left, 60 - self.demo_part)
-                self.demo_carry += self.demo_rate * part / 60
+                self.demo_carry += (self.demo_rate or 0) * part / 60
                 self.demo_part, left = self.demo_part + part, left - part
                 if self.demo_part >= 60:
-                    self.demo_part, self.demo_rate = 0.0, self.demo.next(games=False)
+                    self.demo_part, self.demo_rate = 0.0, self.demo.next(games=sped_up)
             new, self.demo_carry = int(self.demo_carry), self.demo_carry % 1
+            if sped_up:                         # (sped up, there is a game now and then, as in real use)
+                self.state = "collecting" if self.demo_rate is not None else "paused"
         if self.state not in ("starting", "updating", "asking"):
             self.rates.step(passed, self.rates.matches + new, working)
             self.me = (self.me[0] + new, self.me[1])
