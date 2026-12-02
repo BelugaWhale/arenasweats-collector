@@ -620,6 +620,42 @@ class OnTheDesktop(Folder):
         self.assertTrue(all(-0.002 < late < 0.015 for late in took[:4]), took)
         self.assertTrue(took[4] < 0.1 and took[5] < 0.002, took)
 
+    def test_a_dead_champion_lies_still_for_six_seconds_and_is_only_drawn_now_and_then(self):
+        # Why: one that died again at once, as some files say, would look broken; and one drawn 30 times a second while
+        # nothing moves would use the PC for nothing, all the time the collector does not collect.
+        painted = []
+
+        class Counted(self.Hidden):
+            def paint(self, sheet, frame):
+                frames = sheet.dancer.scenes["death"].frames
+                painted.append((time.perf_counter(), next(number for number, one in enumerate(frames) if one is frame)))
+                super().paint(sheet, frame)
+        self.assertEqual(collector.DesktopDancer.DEAD_SECONDS, 6)
+        made = self.dancer(Counted, show=False)
+        made.show(self.path, self.champion, "death")                    # (its file says: 3 frames at 30 a second, no hold)
+        self.until(lambda: len(painted) > 2)
+        time.sleep(13)
+        starts = [at for (at, number), (_, before) in zip(painted[1:], painted) if number == 0 and before == 2]
+        self.assertEqual(len(starts), 2, painted)
+        self.assertAlmostEqual(starts[1] - starts[0], 6 + 3 / 30, delta=0.15)
+        still = [at for at, number in painted if starts[0] < at < starts[1] and number == 2]
+        self.assertTrue(5 <= len(still) <= 8, still)                    # (the last frame, and then once a second)
+        self.assertEqual(self.said, [])
+
+    def test_windows_asking_its_window_to_close_is_passed_on_and_ends_nothing_by_itself(self):
+        # Why: taskkill and Task Manager's End task ask each of a program's windows to close (WM_CLOSE); the dancer's
+        # window must not go on its own, leaving the collector without it, but tell the collector's window, which then
+        # closes everything (Window.tick).
+        made = self.dancer()
+        self.until(lambda: made.drawn_frames)
+        window = made.sheet.window
+        self.user.PostMessageW(window, 0x10, 0, 0)                      # WM_CLOSE (as taskkill, without /F)
+        self.until(lambda: made.asked_to_close)
+        drawn = made.drawn_frames
+        self.until(lambda: made.drawn_frames > drawn + 10)              # (and it goes on dancing meanwhile)
+        self.assertTrue(self.user.IsWindow(window))
+        self.assertEqual(self.said, [])
+
     def test_every_pixel_it_hands_to_windows_is_right_at_every_scaling(self):
         # Why: Windows shows a pixel with more colour than alpha, or a clear one with colour, as a light or dark box or
         # fringe around the champion.
