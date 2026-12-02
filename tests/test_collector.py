@@ -2472,11 +2472,12 @@ class DancerFailures(CollectorCase):
         self.assertTrue(5 <= len(rounds) <= 15, len(rounds))           # (not 150: out of reach, it is asked less often)
 
 
-    def test_right_clicks_only_go_as_far_as_the_ready_ones_and_a_bad_file_changes_nothing(self):
-        # Why: however often somebody right-clicks, it must never download more than one file at a time, faster than
-        # the limits, or get stuck at one that cannot be used; and the one that dances stays until the next is ready.
+    def test_right_clicks_change_it_once_a_second_at_most_and_a_bad_file_changes_nothing(self):
+        # Why: however often somebody right-clicks, it must never download more than one file at a time or faster than
+        # the limits, use up those ready ahead at once, or get stuck at one that cannot be used; and the one that dances
+        # stays until the next is ready.
         champions = [collector.Champion("C%d" % number, "C", "C", "C%d.dancer" % number, 5, "0" * 64) for number in range(40)]
-        downloads, saved, changed, at_once, ready = [], [], [], [0, 0], threading.Event()
+        downloads, saved, changed, at_once, ready, started = [], [], [], [0, 0], threading.Event(), []
         ready.set()
         bag = ("0123456789abcdef", "")
         order = [name for name, _ in collector.bag_next([one.id for one in champions], bag, 40)]
@@ -2490,6 +2491,7 @@ class DancerFailures(CollectorCase):
             at_once[0] += 1
             at_once[1] = max(at_once)
             downloads.append(champion.id)
+            started.append(time.monotonic())
             ready.wait(5)
             at_once[0] -= 1
             if champion.id == order[2]:
@@ -2507,7 +2509,7 @@ class DancerFailures(CollectorCase):
                 unittest.mock.patch.object(collector, "secure", lambda address: True), \
                 unittest.mock.patch.object(collector, "dancers_on_offer", lambda *where: champions), \
                 unittest.mock.patch.object(collector, "save_config", lambda **values: saved.append(values)), \
-                unittest.mock.patch.object(collector, "DOWNLOAD_SECONDS", 0.5), \
+                unittest.mock.patch.object(collector, "DOWNLOAD_SECONDS", 0.05), \
                 unittest.mock.patch.object(collector, "FETCH_SECONDS", 0.1), \
                 self.assertLogs(collector.log, "WARNING") as logged:
             windows.name, windows.path = "nt", os.path
@@ -2515,42 +2517,97 @@ class DancerFailures(CollectorCase):
             self.addCleanup(stop_fetching, window)
             window.made, window.code, window.working = made, None, True
             until(lambda: window.dancer_file)
-            self.assertEqual((downloads, window.dancer_file[1].id), (order[:1], order[0]))     # the first in the bag
+            self.assertEqual((downloads, window.dancer_file[1].id), (order[:1], order[0]))     # (the first in the bag)
 
             def dances(name):
-                window.dancer = argparse.Namespace(place=None, good=(name, champions[int(name[1:])]),
-                                                   change=lambda path, champion: changed.append(champion.id))
+                window.dancer = argparse.Namespace(place=None, good=(name, champions[int(name[1:])]), hint=lambda on: None,
+                                                   change=lambda path, champion: changed.append((time.monotonic(), champion.id)))
                 window.keep_dancer()
                 window.fetch_now.set()
             dances(order[0])
             self.assertEqual(saved[-1], {"careful": True, "dancer": order[0], "dancer_bag": list(window.dancer_wanted[1])})
-            until(lambda: downloads == order[:2])                       # the next one, ahead
-            window.next_champion()                                      # (it is ready: a click changes to it)
-            self.assertEqual(window.dancer_wanted[0].id, order[1])
-            until(lambda: changed == [order[1]])
-            dances(order[1])
-            until(lambda: logged.output)                                # the one after it: not right
-            self.assertIn(order[2], logged.output[0])
-            until(lambda: order[3] in window.ready)                     # (so it is passed over)
-            del changed[:]
+            until(lambda: len(downloads) == collector.DANCERS_AHEAD + 2)    # (8 ahead, and the one that is not right)
+            self.assertEqual(downloads, order[:collector.DANCERS_AHEAD + 2])
+            self.assertEqual(len(logged.output), 1)
+            self.assertIn(order[2], logged.output[0])                   # (so it is passed over)
+            ahead = order[1:2] + order[3:collector.DANCERS_AHEAD + 2]
+            until(lambda: window.ready >= set(ahead))
             ready.clear()                                               # (downloads now take their time)
             began = time.monotonic()
             for _ in range(50):                                         # 50 right-clicks in 5 seconds
                 window.next_champion()
                 time.sleep(0.1)
-                if changed and window.dancer.good[1].id != changed[-1]:
-                    dances(changed[-1])
+                if changed and window.dancer.good[1].id != changed[-1][1]:
+                    dances(changed[-1][1])
             took = time.monotonic() - began
+            time.sleep(collector.SWITCH_SECONDS + 0.3)                  # (the last click that waited)
             ready.set()
             stop_fetching(window)
         self.assertLess(took, 7)
+        names, times = [name for _, name in changed], [at for at, _ in changed]
+        self.assertTrue(5 <= len(names) <= 7, names)                    # (once a second at most, and the one that waited)
+        self.assertEqual(names, ahead[:len(names)])                     # (in order, never the one that is not right)
+        self.assertTrue(all(two - one >= collector.SWITCH_SECONDS - 0.05 for one, two in zip(times, times[1:])), times)
         self.assertEqual(at_once[1], 1)                                 # (never two downloads at once)
-        self.assertNotIn(order[2], changed)                             # (never the bad one)
-        self.assertLessEqual(set(changed), set(order[3:3 + collector.DANCERS_AHEAD + 1]))   # (only as far as ready ones)
-        self.assertTrue(all(one != two for one, two in zip(changed, changed[1:])))
-        self.assertLessEqual(len(downloads), 2 + 1 + 5 / 0.5 + 1)
+        self.assertLessEqual(sum(began <= at <= began + took for at in started), 2)   # (each took 5 s: one at a time)
         self.assertEqual(len(logged.output), 1)
 
+    def test_a_click_with_nothing_ready_waits_once_shows_so_and_a_folder_of_dancers_never_waits(self):
+        # Why: a click that is lost looks broken, a queue of them would go on changing the champion long after the
+        # clicks, and with a folder of dancers (the demo) there is nothing to wait for.
+        names = ["D%d" % number for number in range(8)]
+        champions = {name: collector.Champion(name, name, name, name + ".dancer", 1, "0" * 64) for name in names}
+        hints, changes = [], []
+
+        def path(champion, local, base, kept):
+            where = os.path.join(local or kept, champion.file)
+            if not os.path.isfile(where):
+                raise FileNotFoundError(where)
+            return where
+
+        def there(folder, *which):
+            os.makedirs(folder, exist_ok=True)
+            for name in which:
+                with open(os.path.join(folder, name + ".dancer"), "w") as out:
+                    out.write("x")
+        window = NoTk({"dancer_on": True}, data_dir=self.data_dir)
+        window.keep, window.champions = (lambda **choices: None), list(champions.values())
+        place = ("0123456789abcdef", "")
+        order = [name for name, _ in collector.bag_next(names, place, len(names))]
+        window.dancer_wanted = champions[order[0]], collector.bag_next(names, place, 1)[0][1]
+
+        def dances(name):
+            window.dancer = argparse.Namespace(good=("path", champions[name]), hint=hints.append,
+                                               change=lambda path, champion: changes.append(champion.id))
+        dances(order[0])
+        with unittest.mock.patch.object(collector, "dancer_path", path):
+            window.next_champion()                                      # (nothing is ready)
+            self.assertEqual((window.pending, changes, hints[-1:]), (True, [], [True]))
+            window.next_champion()
+            window.next_champion()
+            self.assertEqual((window.pending, changes), (True, []))    # (one waits, however often it is clicked)
+            there(window.kept_dancers, order[1])
+            window.ready.add(order[1])
+            self.assertTrue(window.switch_pending())                    # (its download has ended: at once)
+            self.assertEqual((window.pending, changes, hints[-1]), (False, order[1:2], False))
+            dances(order[1])
+            there(window.kept_dancers, order[2])
+            window.ready.add(order[2])
+            clicked = time.monotonic()
+            window.next_champion()                                      # (ready, but it changed less than a second ago)
+            self.assertEqual((window.pending, changes, hints[-1]), (True, order[1:2], False))
+            until(lambda: changes == order[1:3], 3)                     # (then it does)
+            self.assertAlmostEqual(time.monotonic() - clicked, collector.SWITCH_SECONDS, delta=0.3)
+            dances(order[2])
+            window.dancers_dir = os.path.join(self.data_dir, "folder")  # (a folder of dancers: all ready, at once)
+            there(window.dancers_dir, *names)
+            window.ready = set()
+            for _ in range(4):
+                window.next_champion()
+            self.assertEqual((window.pending, changes), (False, order[1:7]))
+            window.dancer_on = False
+            window.next_champion()
+            self.assertEqual(changes, order[1:7])
 
 class DancerChoice(CollectorCase):
     """The dancer is off until somebody switches it on, and what they chose then counts."""
@@ -2665,11 +2722,13 @@ class Bag(unittest.TestCase):
         kept = json.loads(json.dumps(list(place)))                  # (all of it that config.json keeps)
         self.assertEqual(collector.read_bag(kept), place)
         changed = names[50:] + ["New%d" % number for number in range(40)]           # 50 are gone, 40 are new
-        after, ahead = tuple(kept), []
-        for _ in range(len(changed)):
+        after, rounds = tuple(kept), {}
+        for _ in range(2 * len(changed)):
             (name, after), = collector.bag_next(changed, after, 1)
-            ahead.append(name)
-        self.assertEqual(sorted(ahead), sorted(changed))            # (within a round's length: none left out, none twice)
+            rounds.setdefault(after[0], []).append(name)
+        self.assertTrue(all(len(picked) == len(set(picked)) for picked in rounds.values()))    # (none twice in a round,
+        whole = [picked for picked in rounds.values() if len(picked) == len(changed)]           # and a whole one has
+        self.assertTrue(whole and all(sorted(picked) == sorted(changed) for picked in whole))   # every one)
         two = collector.bag_next(names, place, 2, {seen[-1]})
         self.assertEqual(len({name for name, _ in two} | {seen[-1]}), 3)
         self.assertEqual(collector.bag_next(["Only"], place, 2, {"Only"}), [])
@@ -2677,12 +2736,13 @@ class Bag(unittest.TestCase):
         for wrong in (None, [], ["x", ""], ["0" * 16], ["0" * 16, "1"], [1, ""], "0" * 16, ["0" * 16, "g" * 64]):
             self.assertEqual(collector.read_bag(wrong)[1], "", wrong)
 
-    def test_files_ahead_come_one_at_a_time_never_in_a_game_or_with_uploads_and_only_four_are_kept(self):
+    def test_files_ahead_come_one_at_a_time_never_in_a_game_or_with_uploads_and_at_most_twelve_are_kept(self):
         # Why: the dancers are for fun: their downloads must never get in the way of a game, of the collector's
         # uploads or of a slow line, and the data folder must not fill up with thousands of them.
         folder = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, folder, True)
-        champions = {name: collector.Champion(name, name, name, name + ".dancer", 5, "0" * 64) for name in "ABCDEFG"}
+        names = ["C%02d" % number for number in range(20)]
+        champions = {name: collector.Champion(name, name, name, name + ".dancer", 5, "0" * 64) for name in names}
         downloads = []
 
         def path(champion, local, base, kept):
@@ -2697,17 +2757,22 @@ class Bag(unittest.TestCase):
         window = NoTk(data_dir=folder)
         window.keep = lambda **choices: None
         place = ("0123456789abcdef", "")
-        order = [name for name, _ in collector.bag_next(list(champions), place, 7)]
-        asked = champions[order[0]], collector.bag_next(list(champions), place, 1)[0][1]
-        for name in order[:1] + order[5:] + ["Old"]:                    # (the one shown, and others from before)
-            with open(os.path.join(folder, name + ".dancer"), "w") as out:
+        order = [name for name, _ in collector.bag_next(names, place, 20)]
+        asked = champions[order[0]], collector.bag_next(names, place, 1)[0][1]
+        before = order[12:18] + ["Old"]                                 # (others from before: the newest first)
+        for age, name in enumerate(order[:1] + before):
+            made = os.path.join(folder, name + ".dancer")
+            with open(made, "w") as out:
                 out.write("x")
+            os.utime(made, (time.time() - 3600 * age, time.time() - 3600 * age))
         with open(os.path.join(folder, "Old.dancer.123.part"), "w") as out:
             out.write("x")
         window.made, window.code, window.working = argparse.Namespace(sending=None, full=False, upload_failures=0), None, True
-        window.dancer, window.before = argparse.Namespace(good=("path", asked[0])), order[6]
+        window.dancer = argparse.Namespace(good=("path", asked[0]), hint=lambda waiting: None)
+        self.assertEqual((collector.DANCERS_AHEAD, collector.KEPT_DANCERS, collector.DOWNLOAD_SECONDS,
+                          collector.DOWNLOADS_A_DAY), (8, 12, 2, 200))
         with unittest.mock.patch.object(collector, "dancer_path", path):
-            ahead = lambda: collector.Window.fetch_ahead(window, champions, asked, folder, "https://x")
+            ahead = lambda: collector.Window.fetch_ahead(window, champions, asked, folder, "https://x")    # noqa: E731
             for change in (dict(working=False), dict(made=argparse.Namespace(sending=(1, 2), full=False, upload_failures=0)),
                            dict(made=argparse.Namespace(sending=None, full=True, upload_failures=0)),
                            dict(made=argparse.Namespace(sending=None, full=False, upload_failures=1)), dict(code=0),
@@ -2715,37 +2780,37 @@ class Bag(unittest.TestCase):
                 saved = {name: getattr(window, name) for name in change}
                 for name, value in change.items():
                     setattr(window, name, value)
-                ahead()
+                self.assertIsNone(ahead(), change)
                 self.assertEqual(downloads, [], change)                 # (never in a game, or while uploads wait)
                 for name, value in saved.items():
                     setattr(window, name, value)
-            ahead()
+            wait = ahead()
             ahead()
             self.assertEqual(downloads, order[1:2])                     # (one at a time, DOWNLOAD_SECONDS apart)
-            window.downloads[-1] -= collector.DOWNLOAD_SECONDS
-            ahead()
-            ahead()
-            self.assertEqual(downloads, order[1:3])
-            self.assertEqual(sorted(os.listdir(folder)), sorted(name + ".dancer" for name in order[:3] + order[6:7]))
-            self.assertEqual(window.ready, set(order[1:3]))
+            self.assertTrue(0 < wait <= collector.DOWNLOAD_SECONDS, wait)
+            for _ in range(10):
+                window.downloads[-1] -= collector.DOWNLOAD_SECONDS
+                ahead()
+            self.assertEqual(downloads, order[1:9])                     # (8 ahead, in order, and no more)
+            kept = sorted(name[:-7] for name in os.listdir(folder))
+            self.assertEqual(kept, sorted(order[:9] + before[:3]))      # (12: of the others, the newest 3)
+            self.assertEqual(window.ready, set(order[1:9]))
             window.downloads = [time.time() - 3600] * collector.DOWNLOADS_A_DAY
-            os.remove(os.path.join(folder, order[2] + ".dancer"))
-            window.ready.discard(order[2])
-            ahead()
-            self.assertEqual(downloads, order[1:3])                     # (and no more than DOWNLOADS_A_DAY in a day)
+            os.remove(os.path.join(folder, order[8] + ".dancer"))
+            self.assertIsNone(ahead())
+            self.assertEqual(downloads, order[1:9])                     # (and no more than DOWNLOADS_A_DAY in a day)
             window.downloads = [time.time() - 25 * 3600] * collector.DOWNLOADS_A_DAY
             ahead()
-            self.assertEqual(downloads, order[1:3] + order[2:3])        # (a day later, again)
+            self.assertEqual(downloads, order[1:9] + order[8:9])        # (a day later, again)
             window.dancer, window.choice, window.bag = None, order[0], place    # (switched on again, the day's limit
             window.downloads = [time.time() - 3600] * collector.DOWNLOADS_A_DAY     # reached, the next one not there)
-            wanted = champions[order[3]], asked[1]
-            first = lambda: collector.Window.first_dancer(window, champions, wanted, folder, "https://x")
+            wanted = champions[order[9]], asked[1]
+            first = lambda: collector.Window.first_dancer(window, champions, wanted, folder, "https://x")    # noqa: E731
             self.assertEqual(first(), ((champions[order[0]], place), os.path.join(folder, order[0] + ".dancer")))
-            self.assertEqual(len(downloads), 3)                         # (the one shown last, from its file)
+            self.assertEqual(len(downloads), 9)                         # (the one shown last, from its file)
             os.remove(os.path.join(folder, order[0] + ".dancer"))
-            self.assertEqual(first(), (wanted, os.path.join(folder, order[3] + ".dancer")))
-            self.assertEqual(downloads[3:], order[3:4])                 # (with nothing to show: past the limit)
-
+            self.assertEqual(first(), (wanted, os.path.join(folder, order[9] + ".dancer")))
+            self.assertEqual(downloads[9:], order[9:10])                # (with nothing to show: past the limit)
 
 class Stuck(unittest.TestCase):
     def test_a_stuck_thread_is_one_line_in_the_log_and_never_more_than_five(self):

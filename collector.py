@@ -4175,9 +4175,11 @@ MAX_DANCER_PIXELS = 40 * 1024 * 1024    # of all a champion's frames together (a
 MAX_DANCERS = 5000                      # entries in the manifest (champions, and their skins as entries of their own)
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 MANIFEST_SECONDS = 24 * 3600            # ArenaSweats is asked for the manifest at most once a day
-DANCERS_AHEAD = 2                       # the next ones in the bag, downloaded ahead (see Window.fetch_ahead)
-DOWNLOAD_SECONDS = 10                   # downloads of dancers: one at a time, at least this long apart, and at most
-DOWNLOADS_A_DAY = 30                    # ... this many in a day (but the first), however often it is right-clicked
+DANCERS_AHEAD = 8                       # the next ones in the bag, downloaded ahead (see Window.fetch_ahead)
+KEPT_DANCERS = 12                       # champions' files kept in the data folder at most (the oldest others go)
+DOWNLOAD_SECONDS = 2                    # downloads of dancers: one at a time, at least this long apart, and at most
+DOWNLOADS_A_DAY = 200                   # ... this many in a day (but the first), however often it is right-clicked
+SWITCH_SECONDS = 1.0                    # right-clicks change the champion at most this often (Window.switch_pending)
 FETCH_SECONDS = 10                      # how often the dancers' own thread looks whether there is something to do,
 FETCH_AGAIN_SECONDS = 3600              # ... and at most this long after a round that failed (twice as long each time)
 Champion = namedtuple("Champion", "id name_en name_zh file bytes sha256")       # one in the manifest
@@ -4462,6 +4464,7 @@ class DesktopDancer:
         self.grip = self.dragged = None     # while it is dragged: the mouse's place from its own, and its place by now
         self.held = None                    # where the right button went down on it
         self.asked_to_close = False         # Windows asked its window to close (WM_CLOSE): the whole program closes
+        self.waiting = self.hinted = False  # the next one is on its way (see hint), and whether that is drawn
         self.looking = False                # it looks at what is behind it (in_the_way)
         self.game_on, self.game_looked = False, float("-inf")
         self.drawn_frames = 0               # (how many it has drawn, for tests)
@@ -4483,6 +4486,12 @@ class DesktopDancer:
         self.closing = True
         self.tell()
         self.thread.join(wait)
+
+    def hint(self, waiting):
+        """Show (or no longer) that the next champion is on its way: three dots above this one. Called from any thread."""
+        if waiting != self.waiting:
+            self.waiting = waiting
+            self.tell()
 
     def tell(self):
         """Wake its thread: there is something new for it. When it does not rest now, its next rest ends at once."""
@@ -4808,6 +4817,20 @@ class DesktopDancer:
             self.enlarger.enlarge(sheet.source, right - left, bottom - top, zoom, sheet.address + at, 4 * across,
                                   len(sheet.canvas) - at)
 
+    def dots(self, sheet, frame):
+        """Three white dots with a dark edge, just above the champion's head (or at the top of its window): the next one
+        is on its way."""
+        (x, y, wide, _, _), (across, down), zoom = frame, sheet.size, sheet.zoom
+        size = zoom + 1                             # (a dot: 5 pixels at 100%)
+        middle, top = (x + wide // 2) * zoom // 4, max(0, y * zoom // 4 - 2 * size)
+        first = max(min(middle - 5 * size // 2, across - 5 * size), 0)     # (all three in the picture)
+        for left in range(first, min(first + 5 * size, across - size + 1), 2 * size):
+            for row in range(top, min(top + size, down)):
+                edge = row in (top, top + size - 1)
+                start = 4 * (row * across + left)
+                sheet.canvas[start:start + 4 * size] = (b"\x28\x28\x28\xff" * size if edge else
+                                                        b"\x28\x28\x28\xff" + b"\xff" * 4 * (size - 2) + b"\x28\x28\x28\xff")
+
     def draw(self, dancer, frame):
         """Put a frame into the window. Another champion, another zoom or changed screens get a new window: it is made
         where it belongs, and is only shown with a whole frame in it. The one before goes with the next frame. So there
@@ -4821,9 +4844,13 @@ class DesktopDancer:
         if new:
             self.leaving, self.sheet = self.sheet, self.open(dancer, where, size, zoom)
             self.stale, self.frame = False, None
-        sheet = self.sheet
-        if frame is not self.frame or where != self.where or now - self.drawn_at >= self.REDRAW_SECONDS:
+        sheet, hint = self.sheet, self.waiting
+        if frame is not self.frame or where != self.where or now - self.drawn_at >= self.REDRAW_SECONDS or \
+                hint != self.hinted:
             self.paint(sheet, frame)
+            if hint:
+                self.dots(sheet, frame)
+            self.hinted = hint
             if not self.user.UpdateLayeredWindow(
                     sheet.window, None, ctypes.byref(wintypes.POINT(*where)), ctypes.byref(wintypes.SIZE(*size)), sheet.dc,
                     ctypes.byref(wintypes.POINT(0, 0)), 0, b"\0\0\xff\1", 2):      # (over what is behind, by each
@@ -5703,7 +5730,9 @@ class Window(Body):
         self.choice, self.place = chosen.get("dancer"), read_place(chosen.get("dancer_at"))     # (the one shown last)
         self.bag = read_bag(chosen.get("dancer_bag"))   # where the bag is: the place of the one shown last
         self.dancer_wanted = None           # (the Champion asked for now, its place in the bag)
-        self.before = None                  # the one shown before the one shown last (its file is kept, too)
+        self.pending, self.switched_at = False, float("-inf")      # a right-click that waits (one at most), and when
+        self.switch_lock, self.switch_timer = threading.Lock(), None    # ... the last one changed it (time.monotonic())
+        self.kept_dancers = os.path.join(data_folder(opts), "dancers")  # where downloaded ones are kept
         self.fetching, self.fetch_lock, self.fetch_now = None, threading.Lock(), threading.Event()
         self.ready, self.unusable = set(), set()    # ids whose files are there and checked; ids that cannot be used
         downloads = chosen.get("dancer_downloads")  # when the last ones were downloaded (time.time())
@@ -6114,6 +6143,7 @@ class Window(Body):
         self.keep(dancer_on=self.dancer_on)
         if self.dancer_on:
             self.dancer_wanted = self.dancer_file = None    # (on again: the next one in the bag, once it is there)
+            self.pending = False
             self.fetch_dancer()
         self.fetch_now.set()                # (off: its thread ends now)
         self.guide_dancer()
@@ -6252,17 +6282,61 @@ class Window(Body):
             save_config(careful=True, **choices)
 
     def next_champion(self):
-        """The champion was right-clicked: go on to the next one in the bag, never the one that is there, but only when
-        that one is ready (its file is there and checked: see fetch_ahead). Otherwise nothing happens: however often it
-        is right-clicked, it never gets past the ready ones and never asks for a download. The one that is there stays
-        until the next one dances. Called from the dancer's thread."""
-        champions, dancer = self.champions, self.dancer
-        good = dancer and dancer.good
-        after = self.dancer_wanted[1] if self.dancer_wanted else self.bag
-        following = bag_next([one.id for one in champions], after, 1, ({good[1].id} if good else set()) | self.unusable)
-        if self.dancer_on and following and following[0][0] in self.ready:
-            self.dancer_wanted = next(one for one in champions if one.id == following[0][0]), following[0][1]
+        """The champion was right-clicked: go on to the next one in the bag, never the one that is there (see
+        switch_pending). Called from the dancer's thread."""
+        if self.dancer_on:
+            with self.switch_lock:
+                self.pending = True
+            self.switch_pending()
             self.fetch_now.set()
+
+    def switch_pending(self):
+        """A right-click waits here, one at most however often it is right-clicked: it changes to the next one in the bag
+        as soon as that is ready (its file is there and checked: see fetch_ahead), and SWITCH_SECONDS after the last
+        change, so that clicks cannot use up those downloaded ahead at once. Meanwhile the dancer shows that the next one
+        is on its way (DesktopDancer.hint). The one that is there stays until the next one dances. With a folder of
+        dancers (--dancers-dir) all of them are ready, at once. Returns whether it changed. Called from any thread: the
+        dancer's (a right-click), the dancers' own (a download has ended) and a timer (SWITCH_SECONDS are up)."""
+        with self.switch_lock:
+            ready = changed = False
+            if self.pending and self.dancer_on and not self.closed:
+                champions, dancer = self.champions, self.dancer
+                good = dancer and dancer.good
+                after = self.dancer_wanted[1] if self.dancer_wanted else self.bag
+                following = bag_next([one.id for one in champions], after, 1,
+                                     ({good[1].id} if good else set()) | self.unusable)
+                up = following and (next(one for one in champions if one.id == following[0][0]), following[0][1])
+                ready = bool(up) and (bool(self.dancers_dir) or up[0].id in self.ready)
+                left = 0 if self.dancers_dir else SWITCH_SECONDS - (time.monotonic() - self.switched_at)
+                if not up:
+                    self.pending = False            # (there is no other one)
+                elif ready and left <= 0:
+                    self.dancer_wanted, self.switched_at, self.pending = up, time.monotonic(), False
+                    changed = self.show_wanted(up[0])
+                elif ready and not (self.switch_timer and self.switch_timer.is_alive()):
+                    self.switch_timer = threading.Timer(left, self.switch_pending)
+                    self.switch_timer.daemon = True
+                    self.switch_timer.start()
+            else:
+                self.pending = False
+            dancer = self.dancer
+            if dancer:
+                dancer.hint(self.pending and not ready)
+        return changed
+
+    def show_wanted(self, champion):
+        """Have the dancer change to this champion, which is ready, at once. Returns whether it could (else the dancers'
+        own thread gets it: see fetch_dancers)."""
+        try:
+            path = dancer_path(champion, self.dancers_dir, None, self.kept_dancers)   # (only what is there, checked)
+        except (OSError, ValueError):
+            self.ready.discard(champion.id)
+            self.fetch_now.set()
+            return False
+        self.dancer_file, dancer = (path, champion), self.dancer
+        if dancer:
+            dancer.change(path, champion)
+        return True
 
     def fetch_dancer(self):
         """Have the dancers' own thread look at once (and start it): see fetching."""
@@ -6276,11 +6350,11 @@ class Window(Body):
 
     def fetch_dancers(self):
         """In a thread of its own, while the dancer is on: get the manifest (see dancers_on_offer) and the champion asked
-        for, which comes from the bag (bag_next); and the next ones when it is a good time (fetch_ahead). Of their files,
-        only those of the one shown, the one before and the next ones are kept."""
-        kept = os.path.join(data_folder(self.opts), "dancers")
+        for, which comes from the bag (bag_next); a right-click that waits (switch_pending); and the next ones when it is
+        a good time (fetch_ahead), which also keeps no more than KEPT_DANCERS of their files."""
+        kept = self.kept_dancers
         base = self.address if not self.opts.demo and secure(self.address) else None
-        offered_at, pause = float("-inf"), FETCH_SECONDS
+        offered_at, backoff = float("-inf"), FETCH_SECONDS
         while True:
             with self.fetch_lock:
                 if not self.dancer_on or self.closed:
@@ -6291,6 +6365,7 @@ class Window(Body):
                 if not self.champions or time.monotonic() - offered_at >= MANIFEST_SECONDS:
                     self.champions, offered_at = dancers_on_offer(self.dancers_dir, base, kept), time.monotonic()
                 champions = {one.id: one for one in self.champions}
+                self.switch_pending()                   # (a right-click that waited)
                 asked = self.dancer_wanted
                 if asked is None or asked[0].id not in champions or asked[0].id in self.unusable:
                     # (the start, on again, or the one asked for cannot be used: the next in the bag)
@@ -6308,12 +6383,15 @@ class Window(Body):
                         self.dancer_file, dancer = (path, asked[0]), self.dancer
                         if dancer:              # (it can be switched off at any moment)
                             dancer.change(path, asked[0])
-                self.fetch_ahead(champions, asked, kept, base)
-                pause = FETCH_SECONDS
+                wait = self.fetch_ahead(champions, asked, kept, base)
+                pause = FETCH_SECONDS if wait is None else min(wait, FETCH_SECONDS)     # (0: the next download, now)
+                if self.dancer_wanted is not asked:
+                    pause = 0                           # (a right-click has changed it meanwhile)
+                backoff = FETCH_SECONDS
             except Exception as error:          # (nothing that goes wrong with the dancer may touch anything else)
                 self.dancer_failed("%s: %s" % (type(error).__name__, error))
-                pause = min(2 * pause, FETCH_AGAIN_SECONDS)     # (such as ArenaSweats out of reach: asked less often)
-            self.fetch_now.wait(pause)
+                backoff = pause = min(2 * backoff, FETCH_AGAIN_SECONDS)     # (such as ArenaSweats out of reach: asked
+            self.fetch_now.wait(pause)                                      # less and less often)
 
     def first_dancer(self, champions, asked, kept, base):
         """None dances, and the one asked for is not there and may not be downloaded now: the one shown last, when its
@@ -6349,36 +6427,52 @@ class Window(Body):
         """Whether a dancer may be downloaded now: DOWNLOAD_SECONDS after the last one, and not more than
         DOWNLOADS_A_DAY in a day, unless there is nothing to show (`first`). (They are downloaded in one thread: one
         at a time.)"""
+        return self.download_wait(first) == 0
+
+    def download_wait(self, first=False):
+        """How long until a dancer may be downloaded (see may_download); None: not today."""
         now = time.time()
         self.downloads = [at for at in self.downloads if 0 <= now - at < 24 * 3600]
-        return (not self.downloads or now - self.downloads[-1] >= DOWNLOAD_SECONDS) and (
-            first or len(self.downloads) < DOWNLOADS_A_DAY)
+        if not first and len(self.downloads) >= DOWNLOADS_A_DAY:
+            return None
+        return max(0.0, DOWNLOAD_SECONDS - (now - self.downloads[-1])) if self.downloads else 0.0
 
     def fetch_ahead(self, champions, asked, kept, base):
-        """Once the one asked for dances: get the next ones in the bag ready, in order, so that a right-click changes at
-        once. Downloads only while it collects (so never in a queue or a game), while no upload is on its way or held
-        back after one failed and the outbox is not full, and within may_download. Then only the files that are needed are kept: the one shown, the
-        one before it and those ahead (at most four)."""
+        """Once the one asked for dances: get the next DANCERS_AHEAD in the bag ready, in order, so that a right-click
+        changes at once. Downloads only while it collects (so never in a queue or a game), while no upload is on its way
+        or held back after one failed and the outbox is not full, and within may_download. Then at most KEPT_DANCERS
+        files are kept: never the one that dances, the one asked for or those ahead, and of the others the oldest go.
+        Returns how long until the next one may be downloaded, when one waits for that; else None. (With a folder of
+        dancers, --dancers-dir, there is nothing to do: all of them are ready.)"""
         dancer, made = self.dancer, self.made
         good = dancer and dancer.good
-        if not (good and good[1].id == asked[0].id):
-            return
+        if self.dancers_dir or not (good and good[1].id == asked[0].id):
+            return None
         ahead = [champions[name] for name, _ in bag_next(list(champions), asked[1], DANCERS_AHEAD,
                                                           {asked[0].id} | self.unusable)]
         busy = made is None or self.code is not None or not self.working or made.sending is not None or made.full or \
             made.upload_failures
+        wait = None
         for one in ahead:
             if one.id not in self.ready:
                 self.get_dancer(one, kept, None if busy else base)
                 if one.id not in self.ready:
+                    wait = None if busy or not base else self.download_wait()
                     break                       # (in order: the next one only once this one is ready)
-        if not self.dancers_dir and os.path.isdir(kept):
-            needed = {one.id for one in ahead} | {asked[0].id, self.before}
-            files = {champions[name].file for name in needed if name in champions}
-            for name in os.listdir(kept):
-                if (name.endswith(".dancer") and name not in files) or name.endswith(".part"):     # (.part: cut off)
+                if self.switch_pending():       # (a right-click waited for this one: it dances now, and the next
+                    return 0                    # round goes on from there)
+        if os.path.isdir(kept):
+            files = [name for name in os.listdir(kept) if name.endswith((".dancer", ".part"))]
+            keep = {champions[name].file for name in {one.id for one in ahead} | {asked[0].id} if name in champions}
+            others = sorted((os.path.getmtime(os.path.join(kept, name)), name) for name in files if name not in keep)
+            extra = sum(name.endswith(".dancer") for name in files) - KEPT_DANCERS
+            for _, name in others:
+                if name.endswith(".part") or extra > 0:         # (.part: one that was cut off)
                     os.remove(os.path.join(kept, name))
-            self.ready &= needed
+                    extra -= name.endswith(".dancer")
+            there = set(os.listdir(kept))
+            self.ready = {one.id for one in champions.values() if one.id in self.ready and one.file in there}
+        return wait
 
     def dancer_failed(self, why):
         """Say what went wrong with the dancer, in the log and the details, once (and again when it is something
@@ -6433,7 +6527,7 @@ class Window(Body):
         if good and good[1].id != self.choice:  # another one dances now: keep it, and where the bag is
             asked = self.dancer_wanted
             self.bag = asked[1] if asked and asked[0].id == good[1].id else self.bag
-            self.before, self.choice = self.choice, good[1].id
+            self.choice = good[1].id
             self.keep(dancer=self.choice, dancer_bag=list(self.bag))
 
     def keep_chart(self):

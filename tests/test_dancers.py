@@ -268,6 +268,22 @@ class Rest(unittest.TestCase):
         self.assertEqual(self.rest([(2, 5)], 0), [4])                   # (also when messages keep coming)
 
 
+class Hint(unittest.TestCase):
+    def test_the_dots_that_say_the_next_one_is_coming_stay_in_the_picture_and_are_right_for_windows(self):
+        # Why: a dot outside the picture would write over other memory, and a pixel with more colour than alpha shows as
+        # a light or dark box.
+        for zoom in (4, 5, 6, 8, 12):
+            for frame in ([10, 40, 50, 30, 0], [0, 0, 100, 70, 0], [96, 1, 4, 4, 0], [0, 69, 1, 1, 0]):
+                across, down = (100 + 3) // 4 * zoom, (70 + 3) // 4 * zoom
+                canvas = bytearray(4 * across * down)
+                sheet = argparse.Namespace(size=(across, down), zoom=zoom, canvas=memoryview(canvas))
+                collector.DesktopDancer.dots(None, sheet, frame)
+                self.assertEqual(len(canvas), 4 * across * down)
+                blue, green, red, alpha = (canvas[channel::4] for channel in range(4))
+                self.assertTrue(all(max(colour) <= clear for *colour, clear in zip(blue, green, red, alpha)))
+                self.assertEqual(sum(pixel == 255 for pixel in canvas[3::4]), 3 * (zoom + 1) * min(zoom + 1, down), frame)
+
+
 @unittest.skipUnless(os.name == "nt", "the dancer is for Windows")
 class OnTheDesktop(Folder):
     """The real dancer, on a desktop of its own that is never shown, so that nothing of it is seen. The mouse is only
@@ -640,6 +656,16 @@ class OnTheDesktop(Folder):
         self.assertAlmostEqual(starts[1] - starts[0], 6 + 3 / 30, delta=0.15)
         still = [at for at, number in painted if starts[0] < at < starts[1] and number == 2]
         self.assertTrue(5 <= len(still) <= 8, still)                    # (the last frame, and then once a second)
+        self.assertEqual(self.said, [])
+
+    def test_the_next_one_on_its_way_is_shown_and_goes_again(self):
+        # Why: a right-click that waits for a download must be seen to have worked, and the dots must not stay.
+        made = self.dancer()
+        self.until(lambda: made.drawn_frames)
+        made.hint(True)
+        self.until(lambda: made.hinted and b"\xff\xff\xff\xff" in bytes(made.sheet.canvas))
+        made.hint(False)
+        self.until(lambda: not made.hinted and b"\xff\xff\xff\xff" not in bytes(made.sheet.canvas))
         self.assertEqual(self.said, [])
 
     def test_windows_asking_its_window_to_close_is_passed_on_and_ends_nothing_by_itself(self):
