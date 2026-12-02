@@ -31,8 +31,8 @@ sys.path.insert(0, os.path.join(ROOT, "tests"))
 
 import collector  # noqa: E402
 import ingest  # noqa: E402
-from fake_lcu import Clock, FakeClient, PretendFlights  # noqa: E402
-from test_collector import CollectorCase, history  # noqa: E402
+from fake_lcu import Clock, FakeClient, FakeSgp, PretendFlights  # noqa: E402
+from test_collector import CollectorCase, PlainSgp, history  # noqa: E402
 from werkzeug.serving import make_server  # noqa: E402
 
 
@@ -2559,12 +2559,12 @@ class Policy(ServerCase):
         headers = {"Authorization": "Bearer " + self.key}
         self.assertEqual(self.client.get("/v1/policy", headers=headers).get_json(),
                          {"enabled": True, "delay": 2.0, "fast": True, "fast_delay": 0.2, "fast_flight": 4,
-                          "message": "", "season_start": ingest.date_ms(ingest.DEFAULT_SEASON_START)})
+                          "direct": True, "message": "", "season_start": ingest.date_ms(ingest.DEFAULT_SEASON_START)})
         self.admin("policy", "--off", "--delay", "5", "--message", "back soon", "--season-start", "2027-01-15",
-                   "--fast", "off", "--fast-delay", "1.5", "--fast-flight", "2")
+                   "--fast", "off", "--fast-delay", "1.5", "--fast-flight", "2", "--direct", "off")
         self.assertEqual(self.client.get("/v1/policy", headers=headers).get_json(),
                          {"enabled": False, "delay": 5.0, "fast": False, "fast_delay": 1.5, "fast_flight": 2,
-                          "message": "back soon", "season_start": ingest.date_ms("2027-01-15")})
+                          "direct": False, "message": "back soon", "season_start": ingest.date_ms("2027-01-15")})
         for wrong in ("-1", "nan", "inf", "61"):
             self.assertIn("Not understood", self.admin("policy", "--fast-delay", wrong))
         for wrong in ("0", "-1", "101"):
@@ -2580,6 +2580,65 @@ class Policy(ServerCase):
         self.assertIn("'fast': False", self.admin("stats"))
         self.admin("policy", "--fast", "on")
         self.assertEqual(self.client.get("/v1/policy", headers=headers).get_json()["fast"], True)
+
+
+class DirectTests(ServerCase):
+    """Collectors' tests of the game's own match-history server (0.3.14 on, in fast mode): kept per install, shown by
+    `ingest.py direct`."""
+
+    @staticmethod
+    def result(platform="HN1", status=200, stopped=""):
+        return {"version": "0.3.14", "platform": platform, "stopped": stopped, "hosts": ["hn1-k8s-sgp.lol.qq.com"],
+                "region": {"status": 200, "region": "TENCENT", "locale": "zh_CN"},
+                "config": [{"name": "league_edge", "status": 200, "host": "hn1-k8s-sgp.lol.qq.com", "port": 21019,
+                            "in_table": True}],
+                "token": {"status": 200, "issuer": "hn1-bcs-internal.lol.qq.com", "length": 1110, "minutes_left": 59},
+                "requests": [{"host": "hn1-k8s-sgp.lol.qq.com", "request": "own_arena", "status": status, "seconds": 0.4,
+                              "wire": 7000, "encoding": "gzip", "unpacked": 90000, "games": 20, "queues": [1700],
+                              "platforms": ["HN1"], "players": [16], "fields": [149], "oldest": "2026-11-20",
+                              "newest": "2026-12-03"} if status == 200 else
+                             {"host": "hn1-k8s-sgp.lol.qq.com", "request": "own", "status": status, "seconds": 1.0,
+                              "wire": 90, "encoding": None, "unpacked": 90, "body": '{"x": "UPSTREAM\u001b[2J"}'}]}
+
+    def send_result(self, result, key=None):
+        return self.send("/v1/direct", result, key=key)
+
+    def test_tests_are_kept_per_install_and_the_latest_of_each_is_shown(self):
+        # Why: these results decide how a later version reads from Tencent's servers; lost or mixed up, they mislead.
+        bob = self.add_key("bob")
+        self.assertEqual(self.send_result(self.result(status=503)).status_code, 200)
+        self.now += 60
+        self.assertEqual(self.send_result(self.result()).status_code, 200)
+        self.assertEqual(self.send_result(self.result("TJ100", stopped="busy"), key=bob).status_code, 200)
+        shown = self.admin("direct")
+        lines = shown.splitlines()
+        self.assertEqual(len(lines), 4, shown)                   # the latest of each install and server, each request
+        self.assertIn("bob", lines[0])
+        self.assertIn("TJ100 (1 tests in 7 days)", lines[0])
+        self.assertIn("STOPPED: busy", lines[0])
+        self.assertIn("alice", lines[2])
+        self.assertIn("HN1 (2 tests in 7 days): region TENCENT zh_CN; the client's settings name: league_edge 200 "
+                      "hn1-k8s-sgp.lol.qq.com:21019 (in the table); login token 200, issuer hn1-bcs-internal.lol.qq.com, "
+                      "1110 characters, 59 min left", lines[2])
+        self.assertIn("hn1-k8s-sgp.lol.qq.com own_arena: 200 in 0.4 s, 7000 bytes (90000 unpacked, gzip): 20 games, "
+                      "queues [1700], servers [\"HN1\"], [16] players a game, [149] fields a player, 2026-11-20 to "
+                      "2026-12-03", lines[3])
+        self.send_result(self.result(status=503))
+        self.assertIn("UPSTREAM", self.admin("direct"))
+        self.assertNotIn("\x1b", self.admin("direct"))                # nothing a collector sent can drive the terminal
+        for _ in range(ingest.DIRECT_PER_INSTALL + 5):
+            self.send_result(self.result())
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM direct_tests WHERE contributor_id = "
+                                         "(SELECT id FROM contributors WHERE name = 'alice')").fetchone()[0],
+                         ingest.DIRECT_PER_INSTALL)
+        self.assertEqual(self.send_result(dict(self.result(), platform="../x")).status_code, 400)
+        self.assertEqual(self.send_result(dict(self.result(), pad="x" * ingest.MAX_DIRECT_BYTES)).status_code, 413)
+        self.assertEqual(self.send("/v1/direct", self.result(), key="as_" + "w" * 30).status_code, 401)
+        self.now += 8 * 86400
+        self.assertIn("No tests", self.admin("direct"))
+        self.db.execute("DROP TABLE direct_tests")                      # a database from before (the command only reads)
+        self.db.commit()
+        self.assertIn("No tests", self.admin("direct"))
 
 
 class Signups(ServerCase):
@@ -3150,6 +3209,71 @@ class EndToEnd(WithServer):
                 collector.Server(url, "k")
         collector.Server("https://arenasweats.lol/collector", "k")
         self.assertIsNone(collector.Server("https://arenasweats.lol/collector", "").key)    # it signs up instead
+
+
+class DirectWithServer(WithServer):
+    """Fast mode's test of the game's match-history server, with the real collector, endpoint and fake League client.
+    Here it runs on the spot (collector.in_background), and FakeSgp stands in for the table's host for OC1."""
+
+    def setUp(self):
+        super().setUp()
+        self.sgp = FakeSgp(self.fake)
+        self.addCleanup(self.sgp.close)
+        for name, value in (("Sgp", PlainSgp), ("SGP_HOSTS", {"OC1": "127.0.0.1"}), ("SGP_PORT", self.sgp.port),
+                            ("SGP_GAP", 0.0), ("in_background", lambda work: work())):
+            self.addCleanup(setattr, collector, name, getattr(collector, name))
+            setattr(collector, name, value)
+        self.fake.edges = {"league_edge": "https://127.0.0.1:%d" % self.sgp.port}
+        self.sent = []                  # every request to ArenaSweats: (address, headers, body)
+        original = collector.request_url
+
+        def record(url, data=None, headers=None, *args, **kwargs):
+            self.sent.append((url, json.dumps(headers), gzip.decompress(data) if data else b""))
+            return original(url, data, headers, *args, **kwargs)
+        self.addCleanup(setattr, collector, "request_url", original)
+        collector.request_url = record
+
+    def test_fast_mode_tests_it_once_a_run_and_no_login_reaches_arenasweats(self):
+        # Why: the login token is the volunteer's account; it may go to the game's own server and nowhere else.
+        made = self.run_collector(minutes=10, server=self.server(), fast=True)
+        self.assertTrue(self.server_ids())                      # collecting went on as before
+        self.assertTrue(1 <= len(self.sgp.requests) <= collector.PROBE_REQUESTS)
+        (report,) = [json.loads(row[0]) for row in self.db.execute("SELECT report FROM direct_tests")]
+        self.assertEqual(report["platform"], "OC1")
+        self.assertEqual([entry["status"] for entry in report["requests"]], [200] * len(self.sgp.requests))
+        self.assertIn("other_arena", [entry["request"] for entry in report["requests"]])   # a list it was handed
+        self.assertIn("Fast mode tested the game's match-history server", self.output.getvalue())
+        self.assertIn("OC1 (1 tests in 7 days)", self.admin("direct"))
+        for secret in (self.fake.access_token, "entitlements-" + self.fake.token, self.fake.token):
+            for url, headers, body in self.sent:
+                self.assertNotIn(secret, url + headers)
+                self.assertNotIn(secret.encode(), body)
+            self.assertNotIn(secret, self.output.getvalue())
+            for name in os.listdir(self.data_dir):
+                with open(os.path.join(self.data_dir, name), "rb") as handle:
+                    self.assertNotIn(secret.encode(), handle.read(), name)
+        stored = json.dumps(report)
+        for puuid in self.fake.players:
+            self.assertNotIn(puuid, stored)
+        self.assertGreater(made.probe_at, float("-inf"))
+
+    def test_never_in_normal_mode_nor_when_switched_off_and_an_older_endpoint_changes_nothing(self):
+        self.run_collector(minutes=10, server=self.server())
+        self.assertEqual(self.sgp.requests, [])
+        self.admin("policy", "--direct", "off")
+        self.run_collector(minutes=10, server=self.server(), fast=True)
+        self.assertEqual(self.sgp.requests, [])
+        self.admin("policy", "--direct", "on")
+        handed = ingest.app.view_functions["direct"]            # an endpoint before 0.3.14 has no /v1/direct
+        self.addCleanup(ingest.app.view_functions.__setitem__, "direct", handed)
+        ingest.app.view_functions["direct"] = lambda: ingest.fail(404, "not found")
+        self.data_dir = os.path.join(self.tmp.name, "data-again")
+        os.makedirs(self.data_dir)
+        self.run_collector(minutes=15, server=self.server(), fast=True)     # (no list handed out: it waits 10 minutes
+        self.assertEqual(len(self.sgp.requests), 2)                         # for one, then asks about this account only)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM direct_tests").fetchone()[0], 0)
+        self.assertNotIn("Unexpected error", self.output.getvalue())       # and it went on as before
+        self.assertEqual(self.db.execute("SELECT state FROM contributor_seen").fetchone()[0], "collecting_fast")
 
 
 class Reaching(WithServer):

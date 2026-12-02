@@ -63,6 +63,9 @@ ME_DAYS = 30                     # /v1/me: an install's matches a day for this m
 ME_CACHE_SECONDS = 300           # ... and its server's numbers, worked out again this often (per worker)
 CHINA_SERVERS = ("HN1", "HN10", "NJ100", "GZ100", "CQ100", "TJ100", "TJ101", "BGP2")   # every current Tencent server, as
                                  # the website lists them (ArenaSweats-webapp backend/china_regions.py, 22 Nov 2026)
+MAX_DIRECT_BYTES = 32 * 1024     # one test of the game's match-history server (see `direct`): a full one is about 4 KB
+DIRECT_PER_INSTALL = 50          # ... an install's latest this many are kept,
+KEEP_DIRECT_DAYS = 30            # ... for this long
 HISTORY_PER_INSTALL = 100        # an install's latest changes of state kept (see note_seen) ...
 HISTORY_DAYS = 30                # ... for this long
 COLLECTING_HOURS = 1             # newcomers: an install still collecting this long after it began did not give up early
@@ -377,6 +380,11 @@ CREATE TABLE IF NOT EXISTS repeat_trial(
                                                -- (add_columns adds it where 767a027 made the table; that one can run on)
 CREATE INDEX IF NOT EXISTS games_by_time ON games(created_ms);
 CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY, value TEXT NOT NULL);
+-- Collectors' tests of the game's own match-history server (0.3.14 on, fast mode only; see `direct`), as they sent them.
+CREATE TABLE IF NOT EXISTS direct_tests(
+    contributor_id INTEGER NOT NULL, at INTEGER NOT NULL, version TEXT NOT NULL, platform TEXT NOT NULL,
+    report TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS direct_tests_by_install ON direct_tests(contributor_id, at);
 CREATE INDEX IF NOT EXISTS games_by_arrival ON games(received_at, platform, contributor_id);
 -- Matches not passed on to the rankings server yet, in the order they arrived. A trigger on games fills it
 -- (see add_outbox), so every match is queued whatever version of this program received it. seq is never reused.
@@ -564,7 +572,8 @@ def get_policy(db):
     """What collectors are told: whether to collect, the slowest pace we ask for, whether fast mode is allowed,
     its shortest gap (collectors whose user turned it on wait a fifth as long, a tenth since 0.3.9, never under
     fast_delay, nor under their own floor: 0.4 s up to 0.3.8, 0.2 s since) and how many requests it may have on their way at once (never more
-    than their own 4), a short message, the season, and the memory limits for match lists that were changed."""
+    than their own 4), whether fast mode tests the game's match-history server ("direct", 0.3.14 on: see `direct`),
+    a short message, the season, and the memory limits for match lists that were changed."""
     values = dict(db.execute("SELECT name, value FROM settings"))
     return {**{name: int(values[name]) for name in MEMORY_LIMITS if name in values},
             "enabled": values.get("enabled", "1") == "1",
@@ -572,6 +581,7 @@ def get_policy(db):
             "fast": values.get("fast", "1") == "1",
             "fast_delay": float(values.get("fast_delay", DEFAULT_FAST_DELAY)),
             "fast_flight": int(values.get("fast_flight", DEFAULT_FAST_FLIGHT)),
+            "direct": values.get("direct", "1") == "1",
             "message": values.get("message", ""),
             "season_start": int(values.get("season_start", date_ms(DEFAULT_SEASON_START)))}
 
@@ -956,6 +966,34 @@ def register():
 @app.get("/v1/policy")
 def policy():
     return jsonify(get_policy(g.db))
+
+
+@app.post("/v1/direct")
+def direct():
+    """A collector's test of the game's own match-history server (collector.py, Probe; 0.3.14 on, in fast mode, while
+    policy --direct is on): what the League client's settings and that server said, as host names, statuses, sizes,
+    times, counts and days. Kept as it was sent, for `ingest.py direct`: the latest DIRECT_PER_INSTALL of each install,
+    for KEEP_DIRECT_DAYS."""
+    body, error = read_body()
+    if error:
+        return error
+    platform = body.get("platform")
+    if not isinstance(platform, str) or not PLATFORM_RE.fullmatch(platform):
+        return fail(400, "bad platform")
+    text = json.dumps(body, sort_keys=True, separators=(",", ":"))
+    if len(text) > MAX_DIRECT_BYTES:
+        return fail(413, "too large")
+    agent = request.headers.get("User-Agent", "")
+    version = agent.split("/", 1)[1] if agent.startswith("arenasweats-collector/") else ""
+    version = version if re.fullmatch(r"[0-9A-Za-z.+-]{1,20}", version) else ""
+    now, db = int(clock()), g.db
+    with db:
+        db.execute("INSERT INTO direct_tests VALUES(?, ?, ?, ?, ?)", (g.contributor, now, version, platform, text))
+        db.execute("DELETE FROM direct_tests WHERE at < ?", (now - KEEP_DIRECT_DAYS * 86400,))
+        db.execute("DELETE FROM direct_tests WHERE contributor_id = ? AND rowid NOT IN (SELECT rowid FROM direct_tests "
+                   "WHERE contributor_id = ? ORDER BY at DESC, rowid DESC LIMIT ?)",
+                   (g.contributor, g.contributor, DIRECT_PER_INSTALL))
+    return jsonify({"kept": True})
 
 
 def first_held(db, platform, game_id):
@@ -2325,6 +2363,60 @@ def cmd_pace(db, args):
         print("No pace numbers received%s." % (" from %s" % args.name if args.name else ""))
 
 
+def plain(value, most=120):
+    """A value from a collector's test, as text that is safe to print."""
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    return "".join(c if c.isprintable() else "?" for c in text)[:most]
+
+
+def cmd_direct(db, args):
+    """Print the latest test of the game's match-history server (see `direct`) of each install and server in the last
+    days, newest first, with how many it sent. Reads only (also a database made before tests were kept)."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'direct_tests'").fetchone():
+        print("No tests of the game's match-history server received.")
+        return
+    rows = db.execute(
+        "SELECT t.at, c.name, t.version, t.platform, t.report, n.tests FROM direct_tests t "
+        "JOIN contributors c ON c.id = t.contributor_id "
+        "JOIN (SELECT contributor_id, platform, MAX(at) AS last, COUNT(*) AS tests FROM direct_tests WHERE at > ? "
+        "GROUP BY contributor_id, platform) n ON n.contributor_id = t.contributor_id AND n.platform = t.platform "
+        "AND n.last = t.at ORDER BY t.at DESC, t.rowid DESC", (int(clock()) - args.days * 86400,)).fetchall()
+    for at, name, version, platform, text, tests in rows:
+        report = json.loads(text)
+        get = lambda part, field: as_dict(report.get(part)).get(field)
+        config = "; ".join("%s %s %s%s" % (plain(entry.get("name")), plain(entry.get("status")),
+                                           plain(entry.get("host") or "-"),
+                                           ":%s" % plain(entry.get("port")) if entry.get("port") else "")
+                           + (" (in the table)" if entry.get("in_table") else "")
+                           for entry in map(as_dict, as_list(report.get("config")))) or "-"
+        print("%s %-16s %-7s %s (%d tests in %d days): region %s %s; the client's settings name: %s; login token %s, "
+              "issuer %s, %s characters, %s min left; hosts asked: %s%s" % (
+                  time.strftime("%Y-%m-%d %H:%M", time.localtime(at)), name, version, platform, tests, args.days,
+                  plain(get("region", "region")), plain(get("region", "locale")), config, plain(get("token", "status")),
+                  plain(get("token", "issuer")), plain(get("token", "length")), plain(get("token", "minutes_left")),
+                  plain(report.get("hosts")), "; STOPPED: " + plain(report["stopped"]) if report.get("stopped") else ""))
+        for entry in map(as_dict, as_list(report.get("requests"))):
+            found = ("%s games, queues %s, servers %s, %s players a game, %s fields a player, %s to %s" % tuple(
+                plain(entry.get(field)) for field in ("games", "queues", "platforms", "players", "fields", "oldest",
+                                                      "newest")) if "games" in entry else "")
+            print("    %s %s: %s in %s s, %s bytes (%s unpacked%s)%s%s%s" % (
+                plain(entry.get("host")), plain(entry.get("request")), plain(entry.get("status")),
+                plain(entry.get("seconds")), plain(entry.get("wire")), plain(entry.get("unpacked")),
+                ", " + plain(entry["encoding"]) if entry.get("encoding") else "", ": " + found if found else "",
+                " [%s]" % plain(entry["problem"]) if entry.get("problem") else "",
+                ": " + plain(json.dumps(entry["body"], ensure_ascii=False), 220) if "body" in entry else ""))
+    if not rows:
+        print("No tests of the game's match-history server received in the last %d days." % args.days)
+
+
+def as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def as_list(value):
+    return value if isinstance(value, list) else []
+
+
 def limits_shown(number):
     """The limits that stopped match lists, as "off" in a report gives them."""
     return "+".join(name for bit, name in ((1, "League"), (2, "PC")) if number & bit) or "-"
@@ -2556,7 +2648,7 @@ def cmd_stats(db, _args):
         if relay["last_urgent_at"] else "never"))
     rules = get_policy(db)
     print("Policy: %s, season starts %s UTC" % (
-        {name: rules[name] for name in ("enabled", "delay", "fast", "fast_delay", "fast_flight", "message")},
+        {name: rules[name] for name in ("enabled", "delay", "fast", "fast_delay", "fast_flight", "direct", "message")},
         time.strftime("%Y-%m-%d", time.gmtime(rules["season_start"] / 1000))))
     print("Collectors that read a list in one request are asked for up to %d matches of it (policy --block); deeper "
           "windows are %s (policy --deeper)" % (block_limit(db), "off" if deeper_off(db) else "on"))
@@ -2642,9 +2734,9 @@ def cmd_policy(db, args):
     with db:
         before, block = get_policy(db)["season_start"], block_limit(db)
         signups, fast = {"on": 1, "off": 0}.get(args.signups), {"on": 1, "off": 0}.get(args.fast)
-        deeper = {"on": 1, "off": 0}.get(args.deeper)
+        deeper, direct_on = {"on": 1, "off": 0}.get(args.deeper), {"on": 1, "off": 0}.get(args.direct)
         for name, value in (("enabled", args.enabled), ("delay", args.delay), ("message", args.message),
-                            ("season_start", season), ("signups", signups), ("fast", fast),
+                            ("season_start", season), ("signups", signups), ("fast", fast), ("direct", direct_on),
                             ("fast_delay", args.fast_delay), ("fast_flight", args.fast_flight), ("deeper", deeper),
                             *((name, getattr(args, name)) for name in MEMORY_LIMITS)):
             if value is not None:
@@ -2890,6 +2982,9 @@ def main(argv=None):
     pace_parser.add_argument("--last", type=int, default=20, help="how many of the newest to show (default 20)")
     pcs_parser = commands.add_parser("pcs", help="how helpers' PCs and League clients are doing, and what to look at "
                                      "(only reads the database)")
+    direct_parser = commands.add_parser("direct", help="the latest test of the game's match-history server of each "
+                                        "install and server (only reads the database)")
+    direct_parser.add_argument("--days", type=int, default=7, help="tests from the last N days (default 7)")
     pcs_parser.add_argument("--days", type=int, default=2, help="installs heard from in the last N days (default 2; the "
                             "numbers are kept for %d)" % KEEP_PACE_DAYS)
     policy_parser = commands.add_parser("policy", help="show or change what collectors are told")
@@ -2910,6 +3005,9 @@ def main(argv=None):
     policy_parser.add_argument("--pc-memory", type=int, metavar="MB",
                                help="... or when less than this is left of the memory all programs on the PC may take "
                                     "(default %d, from %d to %d)" % MEMORY_LIMITS["pc_memory"])
+    policy_parser.add_argument("--direct", choices=("on", "off"),
+                               help="whether collectors from 0.3.14 on in fast mode test the game's match-history "
+                                    "server now and then (see `direct`; on until switched off)")
     policy_parser.add_argument("--message", help="short message shown to every collector ('' to clear)")
     policy_parser.add_argument("--signups", choices=("on", "off"),
                                help="whether new installs can get their own key automatically")
@@ -2940,9 +3038,9 @@ def main(argv=None):
     if args.command == "serve":
         app.run(host="127.0.0.1", port=args.port)
         return 0
-    db = connect_read_only() if args.command == "pcs" else connect()
+    db = connect_read_only() if args.command in ("pcs", "direct") else connect()
     handlers = {"add-key": cmd_add_key, "keys": cmd_keys, "newcomers": cmd_newcomers, "purge": cmd_purge,
-                "stats": cmd_stats, "pace": cmd_pace, "pcs": cmd_pcs,
+                "stats": cmd_stats, "pace": cmd_pace, "pcs": cmd_pcs, "direct": cmd_direct,
                 "policy": cmd_policy, "export": cmd_export, "relay": cmd_relay,
                 "disable-key": lambda d, a: cmd_set_key(d, a, 1), "enable-key": lambda d, a: cmd_set_key(d, a, 0)}
     try:

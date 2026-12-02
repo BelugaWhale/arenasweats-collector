@@ -13,8 +13,15 @@ WHAT IT DOES
      Fast mode, which you can turn on at start, starts each request at least
      0.2 seconds after it started the one before, not after its answer, with
      at most 4 on their way at once (as many as ArenaSweats allows), and fewer
-     whenever the client is slow to answer or fails. BETA: please only use it
-     with unimportant accounts for now.
+     whenever the client is slow to answer or fails. WARNING: Fast mode is
+     experimental! Use it only on an account you don't mind losing. Do NOT use
+     it on your important accounts!
+     Fast mode also tests the game's own match-history server in the
+     background, once a run and again at most every 6 hours, unless
+     ArenaSweats switches that off (see Probe): at most 6 requests, one at a
+     time and at least 2 seconds apart, with the login League holds, and it
+     sends ArenaSweats what came back (never the login or a player id). It
+     changes nothing about how the collector collects.
      Match lists take memory in the client. When it uses 6,144 MB, or less
      than 3,072 MB is left to the PC, no more are read until there is enough
      again; matches still are (see MemoryLimit). Only the short list of your
@@ -39,9 +46,13 @@ WHAT IT DOES
 
 WHAT IT NEVER DOES
   - It never changes anything. Every request to the League client is a GET to
-    one of the five addresses in LCU_ALLOWED below; anything else is refused.
+    one of the addresses in LCU_ALLOWED below; anything else is refused. So is
+    every request to the game's match-history server (fast mode's test only,
+    see Probe) but a GET of a page of a player's matches (SGP_ALLOWED).
   - It never touches the game itself (its process, memory or files).
-  - It never sends your login token, password or account details anywhere.
+  - It never sends your password or account details anywhere, nor your login
+    token, except in fast mode's test to the game's own match-history server
+    (one of SGP_HOSTS), and nowhere else (see Sgp).
     What leaves this computer, and only to the upload address, is: match
     records, which Arena matches a player's list contains (with how long and
     how old that list is), your own player id (the same id that is in your
@@ -59,7 +70,11 @@ WHAT IT NEVER DOES
       - the League client: how long it has run, how many lists and matches it
         gave and how many of the listed matches were new, and how often it
         ended, with these numbers from just before (a crash and a normal
-        close look the same).
+        close look the same);
+    and, from fast mode's test (see Probe), what the client's settings and the
+    game's match-history server said: host names, the region, statuses, sizes,
+    times, counts, match days and short error texts with anything that looks
+    like a login or an id taken out; never the login, a player id or a match id.
     What it says of the League client's programs (memory, processor time,
     how long they have run) is only what Windows' list of running programs
     says. No program is opened for it.
@@ -121,7 +136,7 @@ import zipfile
 import zlib
 from collections import Counter, deque, namedtuple
 
-VERSION = "0.3.12"
+VERSION = "0.3.14"
 DEFAULT_SERVER = "https://arenasweats.lol/collector"   # where matches go unless told otherwise
 KEY_RE = re.compile(r"as_[A-Za-z0-9_-]{20,100}")
 
@@ -200,6 +215,26 @@ RETRY_WAITS = (120, 600, 1800)     # after an unexpected error, wait this long (
                        # list of 200 may take to be answered, so no earlier request is still on its way.)
 TEST_MINUTES = 15      # length of a test run (no upload address set)
 MAX_LCU_BYTES = 16 * 1024 * 1024    # largest answer read from the client (a list of 1,000: about 4.5 MB)
+# Fast mode's test of the game's own match-history server (SGP), which League's lists come from (see Probe). In fast
+# mode only, and while ArenaSweats' policy allows it ("direct": on unless it says false). It changes nothing about how
+# the collector collects: it is to learn how that server answers on China's servers.
+SGP_HOSTS = {"HN1": "hn1-k8s-sgp.lol.qq.com", "HN10": "hn10-k8s-sgp.lol.qq.com", "BGP2": "bgp2-k8s-sgp.lol.qq.com",
+             "NJ100": "nj100-sgp.lol.qq.com", "GZ100": "gz100-sgp.lol.qq.com", "CQ100": "cq100-sgp.lol.qq.com",
+             "TJ100": "tj100-sgp.lol.qq.com", "TJ101": "tj101-sgp.lol.qq.com"}     # Tencent's eight servers: the only
+SGP_PORT = 21019       # hosts it ever asks (https, this port). Nothing ArenaSweats says can add one.
+SGP_NAMES = ("league_edge", "player_platform_edge")     # the client's own settings that name such a host
+SGP_TEST_HOST = ("OC1", "apse1-red.pp.sgp.pvp.net", 443)   # --sgp-test-host (hidden): admin's tests on OC1, this host only
+SGP_PAGE = 50          # the most matches asked for in one request
+PROBE_REQUESTS = 6     # the most requests one test sends,
+SGP_GAP = 2.0          # one at a time, each at least this many seconds after the last one's answer
+SGP_REST = 60          # after an answer that says busy (429, 5xx) or none, the next waits this long (twice as long after
+PROBE_FAILURES = 3     # each such answer in a row); this many in a row end the test
+PROBE_EVERY = 6 * 3600     # a test once a run, and again at most this often
+PROBE_WAIT = 600       # a test waits up to this long after connecting for a list ArenaSweats hands out (it reads a page
+                       # of that player's too), then goes without
+SGP_SECONDS = 30       # longest wait for an answer
+MAX_SGP_BYTES = 32 * 1024 * 1024    # largest answer read, unpacked (a page of 50 Arena matches: about 9-11 MB)
+SGP_AGENT = "ArenaSweatsCollector/%s (+https://github.com/BelugaWhale/arenasweats-collector)" % VERSION   # it says who asks
 
 # Client states in which collection is allowed: the client is open and you are not in a match: on its home screen,
 # in a lobby, or on the post-game screen after a match (EndOfGame, where a client left after a game stays for
@@ -244,10 +279,18 @@ PLATFORM_RE = re.compile(r"[A-Z0-9_]{2,12}")        # a server name such as OC1 
 LCU_ALLOWED = [re.compile(p) for p in (
     r"/lol-gameflow/v1/gameflow-phase",       # are you in a game / queue / lobby?
     r"/lol-summoner/v1/current-summoner",     # which account is logged in (to start from)
-    r"/riotclient/region-locale",             # which region (written to the log only)
+    r"/riotclient/region-locale",             # which region (written to the log; fast mode's test sends it)
     r"/lol-match-history/v1/products/lol/" + PUUID + r"/matches\?begIndex=\d{1,4}&endIndex=\d{1,4}",
     r"/lol-match-history/v1/games/\d{1,20}",
+    # Fast mode's test only (see Probe): the login token League holds, read right before each request to the game's
+    # match-history server and sent nowhere else, and the client's own settings that name that server.
+    r"/entitlements/v1/token",
+    r"/lol-client-config/v3/client-config/lol\.client_settings\.(league_edge|player_platform_edge)\.url",
 )]
+# The ONLY request ever sent to the game's match-history server (GET): a page of up to 50 of one player's matches, all
+# of them or Arena only.
+SGP_ALLOWED = re.compile(r"/match-history-query/v1/products/lol/player/" + PUUID +
+                         r"/SUMMARY\?startIndex=\d{1,4}&count=([1-9]|[1-4][0-9]|50)(&tag=q_1700)?")
 
 PENDING, UNAVAILABLE, REFUSED = 0, 2, 3   # states of a match in the local store (uploaded ones are deleted)
 
@@ -346,6 +389,292 @@ class Lcu:
                         MAX_LCU_BYTES // 2 ** 20)
             return status, None
         return status, parse_json(body)
+
+
+class Sgp:
+    """The game's own match-history server (SGP) at one host of SGP_HOSTS (see Probe). Only GET, and only SGP_ALLOWED: a
+    page of a player's matches.
+
+    It needs the login League holds: the token from the client's /entitlements/v1/token, read right before each request
+    and sent with it to this host only. It is never kept, written down, shown or sent anywhere else. The host's
+    certificate and name are checked, and no proxy or redirect is used, so the request goes to this host and nowhere
+    else. Its user agent says that it is this collector."""
+    scheme = "https"
+
+    def __init__(self, host, port, lcu):
+        self.host, self.port, self.lcu = host, port, lcu
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                                  urllib.request.HTTPSHandler(context=https_context()), NoRedirect())
+
+    def get(self, path):
+        """GET one allowed path. Returns (status, the body as sent (MAX_SGP_BYTES + 1 at most), its Content-Encoding,
+        the seconds it asks us to wait (Retry-After)). Status 0: no answer; 1: the client gave no token."""
+        if not SGP_ALLOWED.fullmatch(path):
+            raise ValueError("refused: not the one request allowed: " + path)
+        status, data = self.lcu.get("/entitlements/v1/token", timeout=10)
+        token = as_dict(data).get("accessToken") if status == 200 else None
+        data = None
+        if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
+            return 1, b"", "", 0
+        request = urllib.request.Request("%s://%s:%d%s" % (self.scheme, self.host, self.port, path), method="GET", headers={
+            "Authorization": "Bearer " + token, "Accept": "application/json", "Accept-Encoding": "gzip",
+            "User-Agent": SGP_AGENT})
+        token = None
+        try:
+            try:
+                with self.opener.open(request, timeout=SGP_SECONDS) as response:
+                    status, headers, raw = response.status, response.headers, response.read(MAX_SGP_BYTES + 1)
+            except urllib.error.HTTPError as error:
+                status, headers, raw = error.code, error.headers, error.read(65536)
+        except (OSError, http.client.HTTPException):
+            return 0, b"", "", 0
+        finally:
+            request = None
+        retry = headers.get("Retry-After") or ""
+        return (status, raw, headers.get("Content-Encoding") or "",
+                min(3600, int(retry)) if re.fullmatch(r"[0-9]{1,5}", retry) else 0)
+
+
+TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/=-]{16,16384}")     # a token that may go in a header as it is (no space or line end)
+SECRET_LIKE = re.compile(r"[A-Za-z0-9_~+/=.%-]{20,}")     # what may be a token, a JWT, a player id: never sent on
+HOST_RE = re.compile(r"[a-z0-9.-]{1,253}")
+WORD_RE = re.compile(r"[A-Za-z0-9_.-]{1,32}")
+
+
+def scrub(text, *secrets):
+    """An answer's text as it may be sent: without anything that looks like a token, a JWT or a player id (any run of 20
+    or more letters, digits and the like, other than capitals and underscores alone, such as INVALID_PLAYER_SESSION),
+    nor the `secrets` given; printable, 200 characters at most."""
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "[x]")
+    text = SECRET_LIKE.sub(lambda found: found.group(0) if re.fullmatch(r"[A-Z_]+", found.group(0)) else "[x]", text)
+    return "".join(c if c.isprintable() else " " for c in text)[:200]
+
+
+def word(value):
+    """A short word from the client (a region, a locale, a server, an encoding) as it may be sent, or None."""
+    return value if isinstance(value, str) and WORD_RE.fullmatch(value) else None
+
+
+def url_host(value):
+    """(host name, port) of an address such as https://hn1-k8s-sgp.lol.qq.com:21019; (None, None) for anything else. The
+    rest of the address is never kept."""
+    try:
+        parts = urllib.parse.urlsplit(value.strip()) if isinstance(value, str) else None
+        host = parts.hostname if parts else None
+        return (host, parts.port) if host and HOST_RE.fullmatch(host) else (None, None)
+    except ValueError:
+        return None, None
+
+
+def minutes_left(token, now):
+    """Minutes until a JWT expires (its `exp`), or None when it is not one. Nothing else of it is read."""
+    try:
+        middle = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(middle + "=" * (-len(middle) % 4)))
+        expires = claims.get("exp") if isinstance(claims, dict) else None
+        return round((expires - now) / 60) if isinstance(expires, int) and not isinstance(expires, bool) else None
+    except (IndexError, ValueError, TypeError, AttributeError, RecursionError, OverflowError):
+        return None
+
+
+def sgp_place(platform, test_host=None):
+    """(host, port) of the game's match-history server for a server: from SGP_HOSTS only, or, with --sgp-test-host, the
+    one OC1 host that flag allows. None for any other server."""
+    if platform in SGP_HOSTS:
+        return SGP_HOSTS[platform], SGP_PORT
+    if test_host == SGP_TEST_HOST[1] and platform == SGP_TEST_HOST[0]:
+        return SGP_TEST_HOST[1], SGP_TEST_HOST[2]
+    return None
+
+
+def unpack(raw, encoding):
+    """An answer's body, unpacked when it is gzip, MAX_SGP_BYTES at most. Returns (the body, why not: "" when it is
+    there; "too_big" or "not_gzip")."""
+    if len(raw) > MAX_SGP_BYTES:
+        return None, "too_big"
+    if encoding.lower() != "gzip":
+        return raw, ""
+    unpacker = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        body = unpacker.decompress(raw, MAX_SGP_BYTES + 1)
+    except zlib.error:
+        return None, "not_gzip"
+    return (None, "too_big") if len(body) > MAX_SGP_BYTES or unpacker.unconsumed_tail else (body, "")
+
+
+PAGE_KEEP = frozenset(("games", "json", "gameCreation", "queueId", "platformId", "participants"))
+
+
+def keep_little(pairs):
+    """For json.loads: of every object only what a page's description needs (see describe_page). A player's row (it
+    has a participantId) becomes the number of its fields. So the matches of a page (about 200 KB of JSON each) never sit
+    in memory whole, and no player id is kept: the ones in `metadata` go with it."""
+    if any(name == "participantId" for name, _ in pairs):
+        return {"fields": len(pairs)}
+    return {name: value for name, value in pairs if name in PAGE_KEEP}
+
+
+def describe_page(body):
+    """What a page of matches from the game's match-history server holds, as numbers and days only: how many matches,
+    the queues and servers seen, players a match and fields a player, and the days of its oldest and newest match.
+    Returns (that, "" or "not_json" when it is not such a page)."""
+    try:
+        data = json.loads(body, object_pairs_hook=keep_little)
+    except (ValueError, RecursionError):
+        return {}, "not_json"
+    games = data.get("games") if isinstance(data, dict) else None
+    if not isinstance(games, list):
+        return {}, "not_json"
+    infos = [as_dict(as_dict(game).get("json")) for game in games]
+    players = [as_list(info.get("participants")) for info in infos]
+    times = sorted(created_ms(info) for info in infos if created_ms(info))
+    day = lambda ms: time.strftime("%Y-%m-%d", time.gmtime(ms / 1000))
+
+    def seen(values):
+        return sorted({value for value in values if value is not None}, key=str)[:10]
+    return {"games": len(games), "queues": seen(info.get("queueId") if isinstance(info.get("queueId"), int) else None
+                                                for info in infos),
+            "platforms": seen(word(info.get("platformId")) for info in infos),
+            "players": seen(len(rows) for rows in players),
+            "fields": seen(as_dict(row).get("fields") for rows in players for row in rows),
+            "oldest": day(times[0]) if times else None, "newest": day(times[-1]) if times else None}, ""
+
+
+def in_background(work):
+    """Start `work` in a thread of its own, and return the thread. (Tests do it on the spot.)"""
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    return thread
+
+
+class Busy(Exception):
+    """A game, queue or champion select started: the test stops."""
+
+
+class Probe:
+    """Fast mode's test of the game's own match-history server (SGP), which the League client's match lists come from:
+    how it answers on China's servers, before any version reads lists from it (on OC1 a list read from there took nothing
+    of League's memory, 3 Dec 2026). It changes nothing about how the collector collects.
+
+    It runs in a thread of its own (see Collector.maybe_probe), once a run and again at most every PROBE_EVERY, and
+    learns, from the League client: the region; the hosts the client's settings name for that server (host names
+    only) and whether each is in SGP_HOSTS; and of the login token League holds only whether it was given, its
+    issuer's host, its length and the minutes until it expires. Then it asks the host of SGP_HOSTS for this account's
+    server, and the one the client's settings name if that is another of SGP_HOSTS (nothing else), for: this
+    account's latest 20 matches; the same, Arena only; and for one player ArenaSweats handed this collector to list,
+    50 Arena matches, and the next 50 when that gave 50. At most PROBE_REQUESTS requests, one at a time, each SGP_GAP
+    after the last answer, never while a game, queue or champion select is on (the test stops when one starts). Of each
+    answer it keeps what describe_page says, its status, time and sizes, and of an error its first 200 characters with
+    anything like a login or an id taken out (see scrub). The result goes to ArenaSweats (/v1/direct)."""
+
+    def __init__(self, lcu, platform, me, other, test_host=None, busy=lambda: False, sleep=time.sleep,
+                 clock=time.monotonic, wall=time.time):
+        self.lcu, self.platform, self.me, self.other, self.test_host = lcu, platform, me, other, test_host
+        self.busy, self.sleep, self.clock, self.wall = busy, sleep, clock, wall
+        self.sent, self.next_at, self.failures = 0, float("-inf"), 0
+
+    def run(self):
+        """The whole test. Returns its result (see the class); never raises."""
+        result = {"version": VERSION, "platform": self.platform, "requests": [], "stopped": ""}
+        try:
+            self.learn(result)
+            self.ask_all(result)
+        except Busy:
+            result["stopped"] = "busy"
+        except ClientGone:
+            result["stopped"] = "client_gone"
+        except Exception as error:      # (a test only: whatever happens, collecting goes on)
+            log.exception("the test of the game's match-history server failed")
+            result["stopped"] = "error." + re.sub(r"[^a-z]", "", type(error).__name__.lower())[:32]
+        return result
+
+    def learn(self, result):
+        """What the League client says: the region, the hosts its settings name, and about the login token."""
+        status, region = self.lcu.get("/riotclient/region-locale", timeout=10)
+        result["region"] = {"status": status, "region": word(as_dict(region).get("region")),
+                            "locale": word(as_dict(region).get("locale"))}
+        result["config"] = []
+        for name in SGP_NAMES:
+            status, value = self.lcu.get("/lol-client-config/v3/client-config/lol.client_settings.%s.url" % name,
+                                         timeout=10)
+            host, port = url_host(value) if status == 200 else (None, None)
+            result["config"].append({"name": name, "status": status, "host": host, "port": port,
+                                     "in_table": host in SGP_HOSTS.values()})
+        status, data = self.lcu.get("/entitlements/v1/token", timeout=10)
+        token = as_dict(data).get("accessToken")
+        result["token"] = {"status": status, "issuer": url_host(as_dict(data).get("issuer"))[0],
+                           "length": len(token) if isinstance(token, str) else 0,
+                           "minutes_left": minutes_left(token, self.wall()) if isinstance(token, str) else None}
+        token = data = None
+
+    def ask_all(self, result):
+        """The requests (see the class), to the table's host for this server, then to the one the client's settings name
+        if that is another of SGP_HOSTS."""
+        place = sgp_place(self.platform, self.test_host)
+        hosts = [place] if place else []
+        for entry in result["config"]:
+            other = (entry["host"], SGP_PORT)
+            if entry["host"] in SGP_HOSTS.values() and other not in hosts:
+                hosts.append(other)
+        result["hosts"] = [host for host, _ in hosts]
+        for number, (host, port) in enumerate(hosts[:2]):
+            sgp = Sgp(host, port, self.lcu)
+            self.ask(result, sgp, "own", self.me, 0, 20, False)
+            self.ask(result, sgp, "own_arena", self.me, 0, 20, True)
+            if number == 0 and self.other:
+                page = self.ask(result, sgp, "other_arena", self.other, 0, SGP_PAGE, True)
+                if page and page.get("games") == SGP_PAGE:
+                    self.ask(result, sgp, "other_arena_next", self.other, SGP_PAGE, SGP_PAGE, True)
+
+    def ask(self, result, sgp, which, puuid, start, count, arena):
+        """One request (and once more with the token read again when the server said it had expired), recorded in the
+        result. Returns what describe_page says of a page, or None."""
+        path = "/match-history-query/v1/products/lol/player/%s/SUMMARY?startIndex=%d&count=%d%s" % (
+            puuid, start, count, "&tag=q_1700" if arena else "")
+        for again in (False, True):
+            if self.sent >= PROBE_REQUESTS or self.failures >= PROBE_FAILURES:
+                return None
+            self.sleep(max(0.0, self.next_at - self.clock()))
+            status, phase = self.lcu.get("/lol-gameflow/v1/gameflow-phase", timeout=10)
+            if self.busy() or status != 200 or phase not in IDLE_PHASES:
+                raise Busy()
+            self.sent += 1
+            started = self.clock()
+            status, raw, encoding, wait = sgp.get(path)
+            seconds = self.clock() - started
+            entry = {"host": sgp.host, "request": which + ("_again" if again else ""), "status": status,
+                     "seconds": round(seconds, 2), "wire": len(raw), "encoding": word(encoding)}
+            result["requests"].append(entry)
+            body, problem = unpack(raw, encoding) if status else (None, "")
+            raw = None
+            if body is not None:
+                entry["unpacked"] = len(body)
+            page, text = None, ""
+            if status == 200 and body is not None:
+                page, problem = describe_page(body)
+                entry.update(page)
+            elif body is not None:
+                text = body[:4096].decode("utf-8", "replace")
+                if len(body) > 4096:        # (a run cut short at the end might be part of a token)
+                    text = re.sub(r"[A-Za-z0-9_~+/=.%-]*$", "", text)
+                entry["body"] = scrub(text, self.me, self.other)
+            if problem:
+                entry["problem"] = problem
+            body = None
+            # Busy (5xx: Tencent's evenings) or no answer: the next request waits longer, and a few in a row end the
+            # test. "Too many requests" ends it at once.
+            busy = status == 0 or status >= 500
+            self.failures = PROBE_FAILURES if status == 429 else self.failures + 1 if busy else 0
+            self.next_at = self.clock() + max(SGP_GAP, min(wait, 300), SGP_REST * 2 ** (self.failures - 1) if busy else 0)
+            log.info("test of the game's match-history server: %s %s -> %s in %.2fs, %d bytes", sgp.host,
+                     entry["request"], status, seconds, entry["wire"])
+            expired = status == 401 or (status in (400, 403) and (
+                "Jwt is expired" in text or "INVALID_PLAYER_SESSION" in text))
+            if not expired:
+                return page
+        return None
 
 
 class BadLockfile(ValueError):
@@ -2072,6 +2401,14 @@ class Collector:
         self.fast_allowed = True           # ArenaSweats can switch fast mode off for everyone (policy "fast")
         self.policy_fast_delay = 0.0       # ... or make fast mode keep a longer gap (policy "fast_delay")
         self.fast_rest_until = float("-inf")    # the normal pace until then, after the client pushed back
+        # Fast mode's test of the game's match-history server (see Probe and maybe_probe)
+        self.probe_allowed = True          # ArenaSweats can switch it off (policy "direct": on unless it says false)
+        self.probe_thread = None           # the test that runs, or ran last
+        self.probe_at = float("-inf")      # when it started
+        self.probe_player = None           # a player ArenaSweats handed this collector to list (the test reads a page)
+        self.probe_result = None           # a test's result, still to be sent to ArenaSweats
+        self.probe_sending = False         # ... and on its way there
+        self.connected_at = now()          # when it connected to the client in use
         if server:
             server.fast = self.fast
         self.batch, self.next_upload, self.last_upload, self.upload_failures = UPLOAD_BATCH, 0.0, float("-inf"), 0
@@ -2257,7 +2594,7 @@ class Collector:
         self.retries += 1
         # Answers still on their way are not looked at. What was being sent to ArenaSweats is still held, and is sent
         # again; what it handed out is left to other collectors.
-        self.flights, self.asking, self.sending = Flights(), None, None
+        self.flights, self.asking, self.sending, self.probe_sending = Flights(), None, None, False
         self.flying.clear()
         self.todo.clear()
         self.last_lcu, self.lcu = self.lcu or self.last_lcu, None
@@ -2358,7 +2695,8 @@ class Collector:
         if last is None or (lcu.base, lcu.headers) != (last.base, last.headers):     # not the same client again
             self.client_gave = Counter()
             self.client_matches.clear()
-        self.lcu, self.idle_at = lcu, float("-inf")     # (whether you are playing is still to be asked)
+        self.lcu, self.connected_at = lcu, self.now()
+        self.idle_at = float("-inf")        # (whether you are playing is still to be asked)
         self.set_state("collecting")
         if puuid != self.me:
             if self.me is not None:
@@ -2488,6 +2826,7 @@ class Collector:
         with self.not_collecting():
             self.gate()     # nothing is read or taken on while you play (a pause hands in first: see hand_in)
         self.check_memory()     # (the one list above is read all the same: without a server, nothing can be uploaded)
+        self.maybe_probe()
         if self.failures:
             self.heartbeat("client_failing")
         if self.now() - self.pace_at >= PACE_SECONDS and self.server.pace is None:
@@ -2508,6 +2847,31 @@ class Collector:
             self.pace["off"] += self.now() - began
         if self.fast and self.fast_allowed and self.now() < self.fast_rest_until:
             self.pace["rested"] += self.now() - began
+
+    def maybe_probe(self):
+        """Fast mode's test of the game's match-history server (see Probe), in a thread of its own so that it never holds
+        collecting up. It starts when fast mode is on, ArenaSweats allows it (policy "direct"), the client is idle (this
+        runs after gate) and no test started in the last PROBE_EVERY; it waits up to PROBE_WAIT after connecting for a
+        list ArenaSweats hands out, to read a page of that player's too. A finished test's result is sent from here."""
+        if self.probe_result is not None and not self.probe_sending:
+            result, self.probe_result, self.probe_sending = self.probe_result, None, True
+            answers = [entry["status"] for entry in result["requests"]]
+            self.say(both("Fast mode tested the game's match-history server: %d requests, answered %s%s."
+                          % (len(answers), answers, ", stopped: " + result["stopped"] if result["stopped"] else ""),
+                          "快速模式已测试游戏的战绩服务器：%d 次请求，结果 %s。" % (len(answers), answers)))
+            log.info("test of the game's match-history server: %s", json.dumps(result, ensure_ascii=False))
+            self.flights.start("direct", lambda: self.server.call("POST", "/v1/direct", result))
+        if self.probe_thread is not None and self.probe_thread.is_alive():
+            return
+        if (not (self.fast_on and self.probe_allowed and self.server and self.platform and self.lcu)
+                or self.now() < self.probe_at + PROBE_EVERY
+                or (self.probe_player is None and self.now() - self.connected_at < PROBE_WAIT)):
+            return
+        self.probe_at = self.now()
+        probe = Probe(self.lcu, self.platform, self.me, self.probe_player, getattr(self.opts, "sgp_test_host", None),
+                      busy=lambda: self.paused)
+        log.info("testing the game's match-history server for server %s, in the background", self.platform)
+        self.probe_thread = in_background(lambda: setattr(self, "probe_result", probe.run()))
 
     def check_memory(self):
         """Whether match lists may be read now (see MemoryLimit). Checked before every one, by a look that is at most
@@ -2579,6 +2943,9 @@ class Collector:
             self.uploaded(rows, answer)
         elif tag == "work":
             self.asked(answer)
+        elif tag == "direct":
+            self.probe_sending = False
+            log.info("the test's result went to ArenaSweats: status %s", answer[0])
         elif tag in self.flying:
             waiting = bool(self.todo) and self.choose() is None      # a request is waiting for a place to come free
             self.landed(self.flying.pop(tag), answer, waiting)
@@ -2834,6 +3201,8 @@ class Collector:
                 good = isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
                 return value if good else default
             if isinstance(item.get("puuid"), str) and PUUID_RE.fullmatch(item["puuid"]):
+                if self.probe_player in (None, self.me):     # fast mode's test reads a page of one such player's:
+                    self.probe_player = item["puuid"]        # another player's, when there is one
                 # "count": how many of the player's matches to ask for, in one request, from place "begin" on. An
                 # older ArenaSweats names a place and pages instead: its first page is read as LIST_SIZE matches.
                 count, begin = number("count", 1, 10000, None), number("begin", 0, MAX_BEGIN, 0)
@@ -3075,6 +3444,7 @@ class Collector:
         self.policy_at = self.now()
         self.enabled = policy.get("enabled") is not False
         fast_allowed = policy.get("fast") is not False
+        self.probe_allowed = policy.get("direct") is not False      # fast mode's test (see Probe); old ArenaSweats: on
         if self.fast and fast_allowed != self.fast_allowed:
             self.say("ArenaSweats has switched fast mode back on. 快速模式已恢复。" if fast_allowed else
                      "ArenaSweats has switched fast mode off for now, so collection goes at the normal pace. "
@@ -3663,15 +4033,18 @@ def offer_update(base_url, check=None, ask=timed_input, spawn=start_new_program)
     return True
 
 
-FAST_ON = "Fast mode is on (beta). 快速模式已开启（测试版）。"
+FAST_WARNING = ("WARNING: Fast mode is experimental! Use it only on an account you don't mind losing. Do NOT use it on "
+                "your important accounts!",
+                "警告：快速模式是实验性功能！请只在可以接受丢失的账号（小号）上使用。切勿在重要账号上使用！")   # (admin, 3 Dec 2026)
+FAST_ON = "Fast mode is on. 快速模式已开启。"
 
 
 def ask_fast_mode(ask=timed_input):
-    """Ask at start whether to turn fast mode on. Only a yes turns it on; Enter, or no answer within ANSWER_SECONDS,
-    means no."""
-    print("Fast mode collects about %s times faster. BETA: Please only use with unimportant accounts for now."
-          % FAST_SPEEDUP)
-    print("快速模式的采集速度约为正常速度的 %s 倍。测试版：目前请只在不重要的账号上使用。" % FAST_SPEEDUP)
+    """Ask at start whether to turn fast mode on, after its warning. Only a yes turns it on; Enter, or no answer within
+    ANSWER_SECONDS, means no."""
+    print("Fast mode collects about %s times faster. 快速模式的采集速度约为正常速度的 %s 倍。" % (FAST_SPEEDUP, FAST_SPEEDUP))
+    print(FAST_WARNING[0])
+    print(FAST_WARNING[1])
     try:
         answer = ask("Activate fast mode? 开启快速模式？ [y/N]  No answer = normal mode / 不回答即普通模式: ")
     except (EOFError, KeyboardInterrupt):
@@ -3946,14 +4319,16 @@ STATES = {
     "test_done": ("act", "death", "TEST DONE", "SEND THE FILE: SEE ?", "测试完成", "请发回文件，见“?”"),
 }
 NEWS = {"en": "NEW MESSAGE: SEE ?", "zh": "有新消息，见“?”"}     # the line when there is something to read (call_attention)
-# The start-up questions: what Enter answers (as in the console), then in each language the title and two lines. (The
-# update's is which version it is and which comes.)
+# The start-up questions: what Enter answers (as in the console), then in each language the title and up to three lines.
+# (The update's is which version it is and which comes.)
 QUESTIONS = {
     "admin": ("n", {"en": ("RUN AS ADMIN?", "LEAGUE IN CHINA NEEDS IT.", "YES IS REMEMBERED."),
                     "zh": ("管理员运行？", "国服英雄联盟需要。", "选“是”会被记住。")}),
     "update": ("y", {"en": ("UPDATE NOW?", "%s > %s", ""), "zh": ("现在更新？", "%s > %s", "")}),
-    "fast": ("n", {"en": ("FAST MODE?", FAST_SPEEDUP + "X FASTER. BETA: ONLY FOR", "ACCOUNTS THAT DON'T MATTER."),
-                   "zh": ("开快速模式？", "快 %s 倍。测试版：" % FAST_SPEEDUP, "只用于不重要的账号。")})}
+    "fast": ("n", {"en": ("FAST MODE?", FAST_SPEEDUP + "X FASTER. EXPERIMENTAL!", "ONLY ON AN ACCOUNT YOU DON'T",
+                          "MIND LOSING. NOT YOUR MAIN!"),       # (FAST_WARNING, shortened to fit)
+                   "zh": ("开快速模式？", "快 %s 倍。实验性功能！" % FAST_SPEEDUP, "只用于可以接受丢失的小号，",
+                          "切勿用于重要账号！")})}
 WORDS = {
     "en": {"title": "ArenaSweats collector", "collected": "COLLECTED", "in": "MATCHES IN", "all": "ALL TIME",
            "best": "BEST DAY", "rate": "/MIN", "dancer": "DANCER", "switch": "中文",
@@ -6710,8 +7085,8 @@ def main(argv=None):
                              "with an upload address, ArenaSweats sets it)")
     parser.add_argument("--data-dir", help="where to keep collected data (default: 'data' beside this program)")
     parser.add_argument("--fast", action=argparse.BooleanOptionalAction,
-                        help="BETA: collect about %s times faster; please only use with unimportant accounts for now "
-                             "(either flag skips the question at start)" % FAST_SPEEDUP)
+                        help="collect about %s times faster. %s (Either flag skips the question at start.)"
+                             % (FAST_SPEEDUP, FAST_WARNING[0].replace("%", "%%")))
     parser.add_argument("--no-update", action="store_true", help="don't check for a newer version at start")
     parser.add_argument("--export", metavar="FILE",
                         help="write the match records held locally to FILE (JSON lines; .gz to compress) and exit")
@@ -6731,9 +7106,12 @@ def main(argv=None):
     parser.add_argument("--dancer", choices=("on", "new"),
                         help="only with --demo. on: start with the dancer on. new: as for somebody new, without the "
                              "choices that are kept about it (and keep none)")
+    parser.add_argument("--sgp-test-host", help=argparse.SUPPRESS)     # admin's tests on OC1: SGP_TEST_HOST's host only
     opts = parser.parse_args(argv)
     if opts.dancer and not opts.demo:
         parser.error("--dancer is only for --demo")
+    if opts.sgp_test_host is not None and opts.sgp_test_host != SGP_TEST_HOST[1]:
+        parser.error("--sgp-test-host takes %s only" % SGP_TEST_HOST[1])
     opts.argv = list(sys.argv[1:] if argv is None else argv)       # to start again with (start_elevated)
     opts.handed_over = False        # set when this copy started another one (as administrator, or the update)
     packaged = getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS") and os.name == "nt"
@@ -6838,10 +7216,13 @@ def start(opts):
         if server and opts.fast is None and answerable():
             opts.fast = ask_fast_mode(**asking("fast"))     # after the update offer, so an update never asks twice
         opts.fast = bool(opts.fast)
-        log.info("fast mode: %s; administrator: %s; %s", "on (experimental)" if opts.fast else "off",
-                 {True: "yes", False: "no", None: "not Windows"}[is_elevated()], "window" if window else "console")
+        log.info("fast mode: %s; administrator: %s; %s%s", "on (experimental)" if opts.fast else "off",
+                 {True: "yes", False: "no", None: "not Windows"}[is_elevated()], "window" if window else "console",
+                 "; test host %s for %s" % SGP_TEST_HOST[1::-1] if opts.sgp_test_host else "")
         if opts.fast:
             print(FAST_ON)
+            print(FAST_WARNING[0])
+            print(FAST_WARNING[1])
         keep_awake()
         made = Collector(opts, data_dir, server)
         if window:

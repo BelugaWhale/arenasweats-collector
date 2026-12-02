@@ -618,6 +618,29 @@ Trust covers what a match says, not its size or shape:
   counts, it is none of these: something else stops the collector from getting memory. If the limit itself is far
   below the PC's RAM, something limits the collector.
 
+### Fast mode's test of the game's match-history server: `ingest.py direct`
+
+From 0.3.14 a collector in fast mode tests the game's own match-history server (SGP), which League's lists come from,
+in the background: once a run and again at most every 6 hours, while `policy --direct` is on (it is until switched off;
+older collectors ignore it). It changes nothing about how it collects. It is to learn how that server answers on
+China's servers before a later version reads lists from it (on OC1, 3 Dec 2026, a list read from there took nothing of
+League's memory).
+
+- From the League client: the region, the hosts its settings name (`league_edge`, `player_platform_edge`: host names
+  and ports only, and whether each is one of the eight Tencent hosts in collector.py's `SGP_HOSTS`), and of the login
+  token only whether it was given, its issuer's host, its length and the minutes until it expires.
+- Then at most 6 requests, one at a time and at least 2 s apart, never while a game, queue or champion select is on,
+  to the table's host for the account's server and to the one the client names if that is another of the eight
+  (nothing else): the account's latest 20 matches, the same Arena only, and 50 Arena matches of a player this
+  endpoint handed it to list (and the next 50 when that gave 50). An expired token is read again once.
+- Of each answer: the status, seconds, bytes sent and unpacked, the encoding, and of a page the number of matches,
+  the queues and servers seen, players a match, fields a player and the days of its oldest and newest match; of an
+  error its first 200 characters, with anything like a token or an id taken out. Never the token, a player id or a
+  match id.
+
+It goes to `POST /v1/direct`, which keeps the latest 50 of each install for 30 days (`direct_tests`). `ingest.py direct
+[--days 7]` prints the latest of each install and server, with each request on a line of its own (it only reads).
+
 ### How helpers' PCs are doing: `ingest.py pcs`
 
 `ingest.py pcs [--days 2]` prints one line for each install heard from in those days, then what to look at. It opens
@@ -645,11 +668,12 @@ LeagueClient within 24 hours. They change nothing for any collector.
 | | |
 | --- | --- |
 | `POST /v1/register` | No key needed. A new install gets its own key (201 `{"key", "name"}`). |
-| `GET /v1/policy` | Whether to collect, the pace, whether fast mode is allowed, its shortest gap and how many requests it may have on their way at once, a short message, the season's start. |
+| `GET /v1/policy` | Whether to collect, the pace, whether fast mode is allowed, its shortest gap and how many requests it may have on their way at once, whether fast mode tests the game's match-history server (`direct`), a short message, the season's start. |
 | `POST /v1/work` | Takes match-list reports; answers with matches to fetch and lists to read. |
 | `POST /v1/games` | `{"games": [...]}`, gzip allowed. Answers with accepted / duplicates / skipped / rejected. |
 | `GET /v1/me` | What this install has done, for the collector's own window (below). |
 | `GET /dancers/NAME` | No key needed. The collector's dancers: `manifest.json` and the files it names (letters, digits and `_`, then `.dancer`), from `~/arenasweats-collector-dancers` (or `COLLECTOR_DANCERS`). They are never in this repository. |
+| `POST /v1/direct` | Fast mode's test of the game's match-history server (above). |
 | `GET /healthz` | No key needed. |
 
 `GET /v1/me` answers, about the install whose key it carries and nobody else's:
@@ -725,6 +749,8 @@ python server/ingest.py policy --on --delay 3 --message "thanks!"
 python server/ingest.py stats                 # per server: matches held, still to fetch, players to read
 python server/ingest.py pace                  # the newest pace numbers installs sent (pace NAME --last 50: one install's)
 python server/ingest.py pcs --days 2          # memory, processor time and League's endings on helpers' PCs, with warnings
+python server/ingest.py direct --days 7       # the latest test of the game's match-history server of each install and server
+python server/ingest.py policy --direct off   # fast mode no longer tests that server (on: again)
 python server/ingest.py export out.jsonl.gz --platform HN1   # records still held here
 python server/ingest.py relay status          # what is waiting for the rankings server, uploads per hour
 python server/ingest.py serve                 # development only
