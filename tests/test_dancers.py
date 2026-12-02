@@ -4,6 +4,7 @@ and the window on the desktop (collector.py).  Run:  python -m unittest discover
 import argparse
 import contextlib
 import ctypes
+import gzip
 import hashlib
 import json
 import logging
@@ -113,9 +114,12 @@ class Download(Folder):
         self.assertEqual(([one.id for one in champions], path), (["Teemo", "Ahri"], os.path.join(self.kept, "Ahri.dancer")))
         self.assertEqual((self.asked, sorted(os.listdir(self.kept))),
                          (["manifest.json", "Ahri.dancer"], ["Ahri.dancer", "manifest.json"]))
-        self.get("Ahri")                                                # the next start: the manifest only
-        self.assertEqual(self.asked, ["manifest.json"])
+        self.get("Ahri")                                                # the next start, the same day: nothing
+        self.assertEqual(self.asked, [])
         self.publish("Teemo", "Ahri", frames=5)                         # a new one under the same name
+        self.get("Ahri")
+        self.assertEqual(self.asked, [])                                # (it is known of the next day)
+        self.a_day_later()
         self.get("Ahri")
         self.assertEqual(self.asked, ["manifest.json", "Ahri.dancer"])
         with open(path, "r+b") as handle:                               # damaged on the disk
@@ -126,12 +130,51 @@ class Download(Folder):
         with self.assertRaises(ValueError):
             self.get("Ahri", base=False)
         self.get("Ahri")
-        self.assertEqual(self.asked, ["manifest.json", "Ahri.dancer"])
+        self.assertEqual(self.asked, ["Ahri.dancer"])
         self.http.shutdown()                                            # out of reach (or the demo): what is kept
-        self.assertEqual([one.id for one in self.get("Ahri", base=False)[0]], ["Teemo", "Ahri"])
-        with self.assertRaises(OSError):
-            self.get("Teemo", base=False)
+        self.a_day_later()
+        for base in (True, False):
+            self.assertEqual([one.id for one in self.get("Ahri", base=base)[0]], ["Teemo", "Ahri"])
+            with self.assertRaises(OSError):
+                self.get("Teemo", base=base)
         self.assertEqual(self.asked, [])
+
+    def a_day_later(self):
+        kept = os.path.join(self.kept, "manifest.json")
+        os.utime(kept, (time.time() - collector.MANIFEST_SECONDS, time.time() - collector.MANIFEST_SECONDS))
+
+    def test_a_large_manifest_comes_packed_once_a_day_and_a_bad_one_keeps_the_last_good_one(self):
+        # Why: with thousands of dancers and skins the manifest is large and every helper asks for it; and one that
+        # comes cut off or damaged must not take away the dancers there are.
+        one = self.publish("Teemo")[0]
+        entries = [dict(one, id="Teemo_skin%d" % number, champion="Teemo") for number in range(300)]
+        with open(os.path.join(self.folder, "manifest.json"), "w", encoding="utf-8") as handle:
+            json.dump({"version": 2, "champions": [one] + entries}, handle)
+        with open(os.path.join(self.folder, "manifest.json"), "rb") as handle:
+            plain = handle.read()
+        answers, request_url = [], collector.request_url
+
+        def packed(url, *args, **kwargs):               # (as a web server that packs what it sends)
+            status, body, headers = request_url(url, *args, **kwargs)
+            answers.append(kwargs["headers"].get("Accept-Encoding"))
+            headers = dict(headers, **{"Content-Encoding": "gzip"})
+            return status, answer(gzip.compress(body)), headers
+        answer = lambda body: body                      # noqa: E731
+        with unittest.mock.patch.object(collector, "request_url", packed):
+            champions = collector.dancers_on_offer(None, self.base, self.kept)
+            self.assertEqual((len(champions), champions[-1].id, answers), (301, "Teemo_skin299", ["gzip"]))
+            with open(os.path.join(self.kept, "manifest.json"), "rb") as handle:
+                self.assertEqual(handle.read(), plain)                  # (kept unpacked)
+            self.assertEqual(len(collector.dancers_on_offer(None, self.base, self.kept)), 301)
+            self.assertEqual(len(answers), 1)                           # (the same day: not asked again)
+            for answer in (lambda body: body[:len(body) // 2], lambda body: body[:30] + b"\0" * 20 + body[50:],
+                           lambda body: gzip.compress(b'{"version": 2, "champions": []}'),
+                           lambda body: gzip.compress(b"x" * (collector.MAX_MANIFEST_BYTES + 1))):
+                self.a_day_later()
+                self.assertEqual(len(collector.dancers_on_offer(None, self.base, self.kept)), 301)
+        self.assertEqual(len(answers), 5)
+        with open(os.path.join(self.kept, "manifest.json"), "rb") as handle:
+            self.assertEqual(handle.read(), plain)
 
     def test_a_download_that_is_not_what_the_manifest_names_is_never_kept(self):
         # Why: the file is unpacked on every helper's PC; only the exact bytes the manifest names may get that far, and

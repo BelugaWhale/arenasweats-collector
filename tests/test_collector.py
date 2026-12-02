@@ -2383,6 +2383,17 @@ class DancerFailures(CollectorCase):
                 stop_fetching(window)
             self.assertEqual((len(logged.output), window.dancer_file, window.dancer_wanted), (1, None, None), given)
             self.assertIn(why, logged.output[0])
+        rounds, offer = [], collector.dancers_on_offer
+        window = NoTk({"dancer_on": True}, data_dir=self.data_dir, server="http://127.0.0.1:9")
+        with unittest.mock.patch.object(collector, "os", unittest.mock.Mock(wraps=os, name="nt")) as windows, \
+                unittest.mock.patch.object(collector, "dancers_on_offer", lambda *given: rounds.append(1) or offer(*given)), \
+                unittest.mock.patch.object(collector, "FETCH_SECONDS", 0.01), \
+                unittest.mock.patch.object(collector, "FETCH_AGAIN_SECONDS", 0.16), self.assertLogs(collector.log, "WARNING"):
+            windows.name, windows.path = "nt", os.path
+            collector.Window.fetch_dancer(window)
+            time.sleep(1.5)
+            stop_fetching(window)
+        self.assertTrue(5 <= len(rounds) <= 15, len(rounds))           # (not 150: out of reach, it is asked less often)
 
 
     def test_right_clicks_only_go_as_far_as_the_ready_ones_and_a_bad_file_changes_nothing(self):

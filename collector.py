@@ -4143,15 +4143,16 @@ class DemoMinutes:
 # Only the chosen champion's file is downloaded, and kept in the data folder. It is checked against its size and
 # SHA-256 whenever it is read. None of them is in this program or its repository.
 DANCERS = "/dancers/"
-MAX_DANCER_BYTES = 16 * 1024 * 1024
-MAX_DANCER_PIXELS = 64 * 1024 * 1024    # of all a champion's frames together (a byte each)
+MAX_DANCER_BYTES = 8 * 1024 * 1024
+MAX_DANCER_PIXELS = 40 * 1024 * 1024    # of all a champion's frames together (a byte each)
 MAX_DANCERS = 5000                      # entries in the manifest (champions, and their skins as entries of their own)
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 MANIFEST_SECONDS = 24 * 3600            # ArenaSweats is asked for the manifest at most once a day
 DANCERS_AHEAD = 2                       # the next ones in the bag, downloaded ahead (see Window.fetch_ahead)
 DOWNLOAD_SECONDS = 10                   # downloads of dancers: one at a time, at least this long apart, and at most
 DOWNLOADS_A_DAY = 30                    # ... this many in a day (but the first), however often it is right-clicked
-FETCH_SECONDS = 10                      # how often the dancers' own thread looks whether there is something to do
+FETCH_SECONDS = 10                      # how often the dancers' own thread looks whether there is something to do,
+FETCH_AGAIN_SECONDS = 3600              # ... and at most this long after a round that failed (twice as long each time)
 Champion = namedtuple("Champion", "id name_en name_zh file bytes sha256")       # one in the manifest
 Dancer = namedtuple("Dancer", "width height scenes colours pixels")             # what is in its file: see read_dancer
 Scene = namedtuple("Scene", "fps hold frames")      # hold: seconds the last frame stays; frames: (x, y, width, height, start)
@@ -4172,9 +4173,12 @@ def read_manifest(data):
 
 
 def gunzip(data, limit):
-    """What gzip packed into `data`, of at most `limit` bytes. Raises ValueError (zlib.error is one)."""
+    """What gzip packed into `data`, of at most `limit` bytes. Raises ValueError."""
     unpacker = zlib.decompressobj(16 + zlib.MAX_WBITS)
-    out = unpacker.decompress(data, limit + 1)
+    try:
+        out = unpacker.decompress(data, limit + 1)
+    except zlib.error as error:
+        raise ValueError("the packed manifest is damaged: %s" % error) from None
     if len(out) > limit or not unpacker.eof:
         raise ValueError("the packed manifest is too large or cut off")
     return out
@@ -4250,7 +4254,7 @@ def read_dancer(path, champion):
     with lzma.open(io.BytesIO(packed)) as source:
         data = json.loads(source.readline(1 << 20))
         width, height, scenes, total = data["width"], data["height"], {}, 0
-        if not (data["version"] == 1 and 16 <= width <= 2048 and 16 <= height <= 2048):
+        if not (data["version"] == 1 and 16 <= width <= 1024 and 16 <= height <= 1024):
             raise ValueError("%s is not a dancer this version can show" % champion.file)
         for name in ("dance", "death"):
             scene = data["scenes"][name]
@@ -6251,7 +6255,7 @@ class Window(Body):
         only those of the one shown, the one before and the next ones are kept."""
         kept = os.path.join(data_folder(self.opts), "dancers")
         base = self.address if not self.opts.demo and secure(self.address) else None
-        offered_at = float("-inf")
+        offered_at, pause = float("-inf"), FETCH_SECONDS
         while True:
             with self.fetch_lock:
                 if not self.dancer_on or self.closed:
@@ -6280,9 +6284,11 @@ class Window(Body):
                         if dancer:              # (it can be switched off at any moment)
                             dancer.change(path, asked[0])
                 self.fetch_ahead(champions, asked, kept, base)
+                pause = FETCH_SECONDS
             except Exception as error:          # (nothing that goes wrong with the dancer may touch anything else)
                 self.dancer_failed("%s: %s" % (type(error).__name__, error))
-            self.fetch_now.wait(FETCH_SECONDS)
+                pause = min(2 * pause, FETCH_AGAIN_SECONDS)     # (such as ArenaSweats out of reach: asked less often)
+            self.fetch_now.wait(pause)
 
     def first_dancer(self, champions, asked, kept, base):
         """None dances, and the one asked for is not there and may not be downloaded now: the one shown last, when its
