@@ -2496,7 +2496,7 @@ class DancerFailures(CollectorCase):
 
         class Clicked(NoTk):
             fetch_dancer = collector.Window.fetch_dancer
-        made = argparse.Namespace(sending=None, full=False)
+        made = argparse.Namespace(sending=None, full=False, upload_failures=0)
         with unittest.mock.patch.object(collector, "os", unittest.mock.Mock(wraps=os, name="nt")) as windows, \
                 unittest.mock.patch.object(collector, "dancer_path", path), \
                 unittest.mock.patch.object(collector, "secure", lambda address: True), \
@@ -2699,12 +2699,14 @@ class Bag(unittest.TestCase):
                 out.write("x")
         with open(os.path.join(folder, "Old.dancer.123.part"), "w") as out:
             out.write("x")
-        window.made, window.code, window.working = argparse.Namespace(sending=None, full=False), None, True
+        window.made, window.code, window.working = argparse.Namespace(sending=None, full=False, upload_failures=0), None, True
         window.dancer, window.before = argparse.Namespace(good=("path", asked[0])), order[6]
         with unittest.mock.patch.object(collector, "dancer_path", path):
             ahead = lambda: collector.Window.fetch_ahead(window, champions, asked, folder, "https://x")
-            for change in (dict(working=False), dict(made=argparse.Namespace(sending=(1, 2), full=False)),
-                           dict(made=argparse.Namespace(sending=None, full=True)), dict(code=0), dict(made=None)):
+            for change in (dict(working=False), dict(made=argparse.Namespace(sending=(1, 2), full=False, upload_failures=0)),
+                           dict(made=argparse.Namespace(sending=None, full=True, upload_failures=0)),
+                           dict(made=argparse.Namespace(sending=None, full=False, upload_failures=1)), dict(code=0),
+                           dict(made=None)):
                 saved = {name: getattr(window, name) for name in change}
                 for name, value in change.items():
                     setattr(window, name, value)

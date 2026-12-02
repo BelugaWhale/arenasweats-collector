@@ -6356,8 +6356,8 @@ class Window(Body):
 
     def fetch_ahead(self, champions, asked, kept, base):
         """Once the one asked for dances: get the next ones in the bag ready, in order, so that a right-click changes at
-        once. Downloads only while it collects (so never in a queue or a game), while no upload is on its way and the
-        outbox is not full, and within may_download. Then only the files that are needed are kept: the one shown, the
+        once. Downloads only while it collects (so never in a queue or a game), while no upload is on its way or held
+        back after one failed and the outbox is not full, and within may_download. Then only the files that are needed are kept: the one shown, the
         one before it and those ahead (at most four)."""
         dancer, made = self.dancer, self.made
         good = dancer and dancer.good
@@ -6365,7 +6365,8 @@ class Window(Body):
             return
         ahead = [champions[name] for name, _ in bag_next(list(champions), asked[1], DANCERS_AHEAD,
                                                           {asked[0].id} | self.unusable)]
-        busy = made is None or self.code is not None or not self.working or made.sending is not None or made.full
+        busy = made is None or self.code is not None or not self.working or made.sending is not None or made.full or \
+            made.upload_failures
         for one in ahead:
             if one.id not in self.ready:
                 self.get_dancer(one, kept, None if busy else base)
