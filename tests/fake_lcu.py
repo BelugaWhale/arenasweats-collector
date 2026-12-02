@@ -11,6 +11,7 @@ about 5 minutes and takes memory for every list entry that is new to it.
 """
 
 import base64
+import gzip
 import json
 import os
 import random
@@ -21,6 +22,13 @@ import uuid
 from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+
+
+def fake_jwt(expires, subject):
+    """A token shaped like the login token League holds (a JWT), for the fake client to hand out."""
+    part = lambda data: base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip("=")
+    return "%s.%s.%s" % (part({"alg": "RS256", "kid": "s1"}), part({"sub": subject, "exp": int(expires),
+                                                                      "iat": int(expires) - 3600}), "c2lnbmF0dXJl" * 20)
 
 
 COPY_LIFE = 300     # seconds the measured client keeps a copy, from when it was fetched: fresh again after 5.5-6 minutes,
@@ -136,12 +144,15 @@ class FakeClient:
         self.flying = self.most_at_once = 0   # match-history requests being answered right now, and the most there were
         self.lock = threading.Lock()
         self.requests = []                    # (method, path, pretend time)
+        self.edges = {}                       # the client's settings: lol.client_settings.NAME.url -> an address
+        self.access_token = None              # the login token it hands out (made once there is a player: see below)
         for _ in range(arena):
             self.add_game("CHERRY", 1700, self.random.sample(self.players, 16))
         for player in self.players:
             for _ in range(other):
                 others = self.random.sample([p for p in self.players if p != player], 9)
                 self.add_game("CLASSIC", 420, [player] + others)
+        self.access_token = fake_jwt(time.time() + 3540, self.me)
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.httpd.fake = self
         self.port = self.httpd.server_address[1]
@@ -283,6 +294,15 @@ class FakeClient:
             return self.reply(handler, 200, {"puuid": self.me, "gameName": "Me", "tagLine": "OCE", "summonerLevel": 30})
         if url.path == "/riotclient/region-locale":
             return self.reply(handler, 200, {"locale": "en_AU", "region": self.platform, "webRegion": "oce"})
+        if url.path == "/entitlements/v1/token":
+            return self.reply(handler, 200, {"accessToken": self.access_token, "token": "entitlements-" + self.token,
+                                             "subject": self.me, "issuer": "https://entitlements.auth.riotgames.com",
+                                             "entitlements": []})
+        if url.path.startswith("/lol-client-config/v3/client-config/lol.client_settings."):
+            name = url.path.split("lol.client_settings.")[1].rsplit(".url", 1)[0]
+            if name in self.edges:
+                return self.reply(handler, 200, self.edges[name])
+            return self.reply(handler, 404, {"errorCode": "RESOURCE_NOT_FOUND", "httpStatus": 404, "message": "not found"})
         if parts[:4] == ["lol-match-history", "v1", "products", "lol"] and parts[-1] == "matches":
             query = parse_qs(url.query)
             first, last, ids, saved = self.listed(parts[4], int(query["begIndex"][0]), int(query["endIndex"][0]))
@@ -303,6 +323,75 @@ class FakeClient:
         body = json.dumps(data).encode()
         handler.send_response(status)
         handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+
+class SgpHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.server.sgp.handle(self)
+
+    def log_message(self, *args):
+        pass
+
+
+class FakeSgp:
+    """A stand-in for the game's own match-history server (SGP), over plain HTTP on 127.0.0.1: a player's matches from
+    a FakeClient's world, the latest first, in the shape Riot's server gave them on OC1 (3 Dec 2026): {"games":
+    [{"metadata": {...}, "json": Match-V5's info}]}, gzip when asked, for the login token that client hands out."""
+
+    def __init__(self, fake):
+        self.fake = fake
+        self.requests = []                    # (path, headers)
+        self.fail = lambda path: None         # tests set this: (status, body) to answer with instead
+        self.expire = 0                       # this many requests are answered "Jwt is expired" first
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), SgpHandler)
+        self.httpd.sgp = self
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def handle(self, handler):
+        self.requests.append((handler.path, dict(handler.headers)))
+        if handler.headers.get("Authorization") != "Bearer " + self.fake.access_token:
+            return self.reply(handler, 401, {"status": {"message": "Unauthorized", "status_code": 401}})
+        if self.expire:
+            self.expire -= 1
+            return self.reply(handler, 401, {"status": {"message": "Jwt is expired", "status_code": 401}})
+        forced = self.fail(handler.path)
+        if forced:
+            return self.reply(handler, forced[0], forced[1])
+        url = urlparse(handler.path)
+        query = parse_qs(url.query)
+        puuid = url.path.split("/")[-2]
+        ids = sorted(self.fake.history.get(puuid, []), key=lambda i: -self.fake.games[i]["gameCreation"])
+        if query.get("tag") == ["q_1700"]:
+            ids = [i for i in ids if self.fake.games[i]["queueId"] == 1700]
+        start, count = int(query["startIndex"][0]), min(200, int(query["count"][0]))
+        games = []
+        for game_id in ids[start:start + count]:
+            game = self.fake.games[game_id]
+            players = [dict(participant, puuid=identity["player"]["puuid"], riotIdGameName="Someone")
+                       for participant, identity in zip(game["participants"], game["participantIdentities"])]
+            info = {name: game[name] for name in ("gameId", "gameCreation", "gameDuration", "gameMode", "queueId",
+                                                  "platformId", "gameVersion")}
+            games.append({"metadata": {"match_id": "%s_%d" % (game["platformId"], game_id), "participants":
+                                       [player["puuid"] for player in players], "tags": ["normal"]},
+                          "json": dict(info, participants=players, teams=[])})
+        return self.reply(handler, 200, {"games": games}, gzip_it="gzip" in handler.headers.get("Accept-Encoding", ""))
+
+    @staticmethod
+    def reply(handler, status, data, gzip_it=False):
+        body = json.dumps(data).encode()
+        handler.send_response(status)
+        handler.send_header("Content-Type", "application/json")
+        if gzip_it:
+            body = gzip.compress(body)
+            handler.send_header("Content-Encoding", "gzip")
         handler.send_header("Content-Length", str(len(body)))
         handler.end_headers()
         handler.wfile.write(body)

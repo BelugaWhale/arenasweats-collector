@@ -28,7 +28,8 @@ Windows may warn that the program is from an unknown publisher. Choose "More inf
   anything else. Only you can, with fast mode.
 - **Fast mode is off unless you turn it on.** Fast mode collects about 2-3 times faster:
   up to five requests a second, each sent at least 0.2 seconds after the last one was sent,
-  not after its answer. **BETA: Please only use with unimportant accounts for now.**
+  not after its answer. **WARNING: Fast mode is experimental! Use it only on an account you don't mind losing.
+  Do NOT use it on your important accounts!**
   On real clients it collected about 2.2 times as many matches an hour as the normal pace
   (version 0.3.7, which kept 0.4 seconds between requests); with 0.2 seconds we estimate
   about 3 times. Up to four requests can be on their way at once, as many as ArenaSweats
@@ -41,7 +42,8 @@ Windows may warn that the program is from an unknown publisher. Choose "More inf
   sends nothing more, and drops the requests that are still on their way. ArenaSweats can
   still slow it down, allow fewer requests at once or switch it off, but can never allow
   more than four at once, or less than 0.2 seconds between them.
-- **Your account stays private.** It never reads or sends your password or login. It sends
+- **Your account stays private.** It never reads or sends your password or login, except that fast
+  mode's test sends the login only to the game's own server. It sends
   Arena match results, your player ID, which is already in your match records, and a
   little about how it, League and your PC are running.
 - **Nothing to install.** No background service. Close the window and it stops. Delete its

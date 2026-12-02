@@ -21,7 +21,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 
 import collector  # noqa: E402
-from fake_lcu import Clock, FakeClient, PretendFlights  # noqa: E402
+from fake_lcu import Clock, FakeClient, FakeSgp, PretendFlights  # noqa: E402
 
 
 def history(requests):
@@ -44,9 +44,12 @@ class CollectorCase(unittest.TestCase):
         # running here must never be found and read from.
         # Nor is how the tests were started: GitHub's Windows machine runs them as administrator, which the
         # collector would report and act on. As off Windows (None), unless a test says otherwise.
+        # Nor is the game's match-history server: fast mode's test of it (collector.Probe) is started only by the tests
+        # that ask for it, against FakeSgp, and never reaches a real host.
         for name, value in (("process_table", lambda: {}), ("running_programs", lambda: []),
                             ("installer_dirs", lambda: []), ("installed_dirs", lambda: []),
-                            ("pc_memory", lambda: None), ("is_elevated", lambda: None)):
+                            ("pc_memory", lambda: None), ("is_elevated", lambda: None),
+                            ("in_background", lambda work: None)):
             original = getattr(collector, name)
             setattr(collector, name, value)
             self.addCleanup(setattr, collector, name, original)
@@ -393,10 +396,13 @@ class FastMode(CollectorCase):
                 self.assertEqual(collector.ask_fast_mode(lambda prompt: asked.append(prompt) or answer), expected)
             self.assertEqual(asked, ["Activate fast mode? 开启快速模式？ [y/N]  No answer = normal mode / 不回答即普通模式: "])
         self.assertEqual(collector.FAST_SPEEDUP, "2-3")
+        # Why: admin's exact words (3 Dec 2026) are what a volunteer reads before risking an account.
         self.assertEqual(output.getvalue(),
-                         "Fast mode collects about 2-3 times faster. BETA: Please only use with unimportant accounts "
-                         "for now.\n快速模式的采集速度约为正常速度的 2-3 倍。测试版：目前请只在不重要的账号上使用。\n")
-        for words in ("not sure", "throwaway", "小号", "不确定"):
+                         "Fast mode collects about 2-3 times faster. 快速模式的采集速度约为正常速度的 2-3 倍。\n"
+                         "WARNING: Fast mode is experimental! Use it only on an account you don't mind losing. Do NOT "
+                         "use it on your important accounts!\n"
+                         "警告：快速模式是实验性功能！请只在可以接受丢失的账号（小号）上使用。切勿在重要账号上使用！\n")
+        for words in ("unimportant", "BETA", "不重要", "测试版"):
             self.assertNotIn(words, output.getvalue())
             self.assertNotIn(words, collector.__doc__)
 
@@ -424,17 +430,16 @@ class FastMode(CollectorCase):
     def test_help_and_readmes_give_the_same_warning(self):
         with contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit):
             collector.main(["--help"])
-        self.assertIn("BETA: collect about 2-3 times faster; please only use with unimportant accounts for now",
-                      " ".join(output.getvalue().split()))
+        self.assertIn("collect about 2-3 times faster. " + collector.FAST_WARNING[0], " ".join(output.getvalue().split()))
         texts = {}
         for path in ("README.md", os.path.join("server", "README.md")):
             with open(os.path.join(ROOT, path), encoding="utf-8") as handle:
                 texts[path] = " ".join(handle.read().split())
-            self.assertNotIn("throwaway", texts[path], path)
-            self.assertNotIn("not sure", texts[path], path)
+            self.assertNotIn("unimportant", texts[path], path)
+            self.assertNotIn("never reads or sends your password or login.", texts[path], path)    # (fast mode's test)
         self.assertIn("Fast mode collects about 2-3 times faster: up to five requests a second, each sent at least "
                       "0.2 seconds after the last one was sent, not after its answer. "
-                      "**BETA: Please only use with unimportant accounts for now.**", texts["README.md"])
+                      "**%s**" % collector.FAST_WARNING[0], texts["README.md"])
         self.assertEqual(collector.FAST_MAX_FLIGHT, 4)
 
     def test_the_flag_turns_it_on_and_says_so_every_start(self):
@@ -443,6 +448,8 @@ class FastMode(CollectorCase):
                 collector.main(["--test-run", "--minutes", "0.02", "--league-dir", self.league_dir,
                                 "--data-dir", self.data_dir] + flags)
             self.assertEqual(collector.FAST_ON in output.getvalue(), on, flags)
+            self.assertEqual(collector.FAST_WARNING[0] in output.getvalue(), on, flags)       # and the warning with it
+            self.assertEqual(collector.FAST_WARNING[1] in output.getvalue(), on, flags)
             with open(os.path.join(self.data_dir, "collector.log"), encoding="utf-8") as handle:
                 last = [line for line in handle if "fast mode: " in line][-1]
             self.assertIn("fast mode: on (experimental)" if on else "fast mode: off", last)
@@ -1117,6 +1124,149 @@ class ClientPrograms(CollectorCase):
         self.assertGreater(spent - me.cpu, 0.3)
 
     original_process_table = staticmethod(collector.process_table)
+
+
+class PlainSgp(collector.Sgp):
+    """The fake match-history server speaks plain HTTP, where the real one speaks HTTPS."""
+    scheme = "http"
+
+
+class DirectCase(CollectorCase):
+    """Fast mode's test of the game's own match-history server (collector.Probe), against FakeSgp on 127.0.0.1, which
+    stands in for the table's host for OC1 here."""
+
+    def setUp(self):
+        super().setUp()
+        self.fake.close()
+        self.fake = FakeClient(players=30, arena=150, other=2, clock=self.clock)
+        self.addCleanup(self.fake.close)
+        self.fake.write_lockfile(self.league_dir)
+        self.sgp = FakeSgp(self.fake)
+        self.addCleanup(self.sgp.close)
+        for name, value in (("Sgp", PlainSgp), ("SGP_HOSTS", {"OC1": "127.0.0.1"}), ("SGP_PORT", self.sgp.port)):
+            self.addCleanup(setattr, collector, name, getattr(collector, name))
+            setattr(collector, name, value)
+        self.fake.edges = {"league_edge": "https://127.0.0.1:%d" % self.sgp.port,
+                           "player_platform_edge": "https://apse1-red.pp.sgp.pvp.net"}
+        self.other = max(self.fake.players[1:], key=lambda p: len(self.fake.history[p]))    # in 50 Arena matches or more
+        self.asked_at = []                  # when each request reached the match-history server (pretend time)
+        self.answer = lambda path: None     # what it answers instead, (status, body), or None
+
+        def fail(path):
+            self.asked_at.append(self.clock.now())
+            return self.answer(path)
+        self.sgp.fail = fail
+
+    def probe(self, platform="OC1", other=True, **options):
+        lcu = PlainLcu(self.fake.port, self.fake.token)
+        made = collector.Probe(lcu, platform, self.fake.me, self.other if other else None, sleep=self.clock.sleep,
+                               clock=self.clock.now, **options)
+        return made.run()
+
+    def secrets(self):
+        """What must never leave the PC: the login token, the client's other token and password, and player ids."""
+        return [self.fake.access_token, "entitlements-" + self.fake.token, self.fake.token] + self.fake.players
+
+
+class Direct(DirectCase):
+    def test_a_test_asks_six_times_at_most_one_at_a_time_and_its_result_holds_no_login_or_id(self):
+        # Why: the login token is the volunteer's account; an id or a token in what is sent would leak it for good.
+        collector.SGP_HOSTS["HN1"] = "localhost"                 # the client's settings name another of the table's hosts
+        self.fake.edges["league_edge"] = "https://localhost:%d" % self.sgp.port
+        result = self.probe()
+        asked = [(headers["Host"].split(":")[0], path.split("SUMMARY")[1]) for path, headers in self.sgp.requests]
+        self.assertEqual(asked, [("127.0.0.1", "?startIndex=0&count=20"), ("127.0.0.1", "?startIndex=0&count=20&tag=q_1700"),
+                                 ("127.0.0.1", "?startIndex=0&count=50&tag=q_1700"),
+                                 ("127.0.0.1", "?startIndex=50&count=50&tag=q_1700"),
+                                 ("localhost", "?startIndex=0&count=20"), ("localhost", "?startIndex=0&count=20&tag=q_1700")])
+        self.assertEqual(len(asked), collector.PROBE_REQUESTS)
+        gaps = [b - a for a, b in zip(self.asked_at, self.asked_at[1:])]
+        self.assertGreaterEqual(min(gaps), collector.SGP_GAP)
+        for _, headers in self.sgp.requests:            # the token goes to the match-history server, saying who asks
+            self.assertEqual(headers["Authorization"], "Bearer " + self.fake.access_token)
+            self.assertTrue(headers["User-Agent"].startswith("ArenaSweatsCollector/" + collector.VERSION))
+        for method, path, _ in self.fake.requests:      # and the League client is only read, at allowed addresses
+            self.assertEqual(method, "GET")
+            self.assertTrue(any(p.fullmatch(path) for p in collector.LCU_ALLOWED), path)
+        self.assertEqual([entry["status"] for entry in result["requests"]], [200] * 6)
+        self.assertEqual(result["requests"][2]["games"], 50)
+        self.assertEqual((result["requests"][1]["queues"], result["requests"][1]["players"]), ([1700], [16]))
+        self.assertEqual(result["token"], {"status": 200, "issuer": "entitlements.auth.riotgames.com",
+                                           "length": len(self.fake.access_token), "minutes_left": 59})
+        self.assertEqual([(entry["host"], entry["in_table"]) for entry in result["config"]],
+                         [("localhost", True), ("apse1-red.pp.sgp.pvp.net", False)])
+        text = json.dumps(result)
+        for secret in self.secrets() + [str(game_id) for game_id in self.fake.games]:
+            self.assertNotIn(secret, text)
+
+    def test_only_the_tables_hosts_are_ever_asked(self):
+        # Why: the login token must reach the game's own server and nothing else, whatever the client or anyone says.
+        self.fake.edges = {"league_edge": "https://evil.example:21019", "player_platform_edge": "https://localhost:1"}
+        result = self.probe(platform="EUW1")
+        self.assertEqual((self.sgp.requests, result["hosts"]), ([], []))
+        self.assertEqual([entry["in_table"] for entry in result["config"]], [False, False])
+        collector.SGP_HOSTS = {"HN1": "hn1-k8s-sgp.lol.qq.com"}
+        self.assertEqual(collector.sgp_place("HN1"), ("hn1-k8s-sgp.lol.qq.com", collector.SGP_PORT))
+        self.assertIsNone(collector.sgp_place("OC1"))
+        self.assertIsNone(collector.sgp_place("OC1", "evil.example"))
+        self.assertIsNone(collector.sgp_place("HN10", "apse1-red.pp.sgp.pvp.net"))
+        self.assertEqual(collector.sgp_place("OC1", "apse1-red.pp.sgp.pvp.net"), ("apse1-red.pp.sgp.pvp.net", 443))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            collector.main(["--sgp-test-host", "evil.example", "--test-run"])
+        sgp = PlainSgp("127.0.0.1", self.sgp.port, PlainLcu(self.fake.port, self.fake.token))
+        before = len(self.fake.requests)
+        for path in ("/match-history-query/v1/products/lol/player/%s/SUMMARY?startIndex=0&count=51" % self.fake.me,
+                     "/match-history-query/v1/products/lol/player/%s/SUMMARY?startIndex=0&count=20&tag=q_420" % self.fake.me,
+                     "/match-history-query/v1/products/lol/player/../SUMMARY?startIndex=0&count=20",
+                     "/match-history-query/v1/products/lol/%s_1/DETAILS" % self.fake.platform):
+            with self.assertRaises(ValueError):
+                sgp.get(path)
+        self.assertEqual((len(self.fake.requests), self.sgp.requests), (before, []))    # not even the token was read
+
+    def test_error_texts_lose_anything_like_a_login_or_an_id_and_an_expired_token_is_read_again_once(self):
+        # Why: an error text is sent on as it came; a server that echoes the token or an id must not leak it through us.
+        self.assertEqual(collector.scrub("INVALID_PLAYER_SESSION: Jwt is expired for eyJhbGciOi.eyJzdWIi.c2lnbmF0dXJl "
+                                         "player 6f1d3c5e-0a1b-4c2d-8e9f-0123456789ab", "secret"),
+                         "INVALID_PLAYER_SESSION: Jwt is expired for [x] player [x]")
+        self.assertEqual(collector.scrub("a\x00b secret " + "x" * 300, "secret"), "a b [x] [x]")
+        self.sgp.expire = 1
+        self.answer = lambda path: (400, {"message": "A newer more recent session (%s, token %s, id %s)" % (
+            "INVALID_PLAYER_SESSION", self.fake.access_token, self.fake.me), "pid": self.other}) if "tag" in path else None
+        result = self.probe()
+        self.assertEqual([(entry["request"], entry["status"]) for entry in result["requests"]],
+                         [("own", 401), ("own_again", 200), ("own_arena", 400), ("own_arena_again", 400),
+                          ("other_arena", 400), ("other_arena_again", 400)])      # six at most, retries included
+        self.assertIn("INVALID_PLAYER_SESSION", result["requests"][2]["body"])
+        text = json.dumps(result)
+        for secret in self.secrets():
+            self.assertNotIn(secret, text)
+
+    def test_a_game_starting_stops_the_test(self):
+        # Why: "never while you play" is the collector's first promise, and the test runs beside collecting.
+        def start_a_game(path):
+            self.fake.phase = "ChampSelect"
+        self.answer = start_a_game
+        result = self.probe()
+        self.assertEqual((len(self.sgp.requests), result["stopped"]), (1, "busy"))
+        self.fake.phase = "InProgress"
+        self.sgp.requests.clear()
+        self.assertEqual((self.probe()["stopped"], self.sgp.requests), ("busy", []))
+        self.fake.phase = "None"
+        self.assertEqual((self.probe(busy=lambda: True)["stopped"], self.sgp.requests), ("busy", []))
+
+    def test_a_busy_server_is_given_longer_and_longer_and_too_many_requests_ends_it(self):
+        self.answer = lambda path: (503, {"message": "UPSTREAM_RESPONSE_TIMEOUT"})
+        result = self.probe()
+        self.assertEqual([entry["status"] for entry in result["requests"]], [503] * collector.PROBE_FAILURES)
+        gaps = [b - a for a, b in zip(self.asked_at, self.asked_at[1:])]
+        self.assertEqual([round(gap) for gap in gaps], [collector.SGP_REST, 2 * collector.SGP_REST])
+        self.sgp.requests.clear()
+        self.answer = lambda path: (429, {"message": "slow down"})
+        self.assertEqual([entry["status"] for entry in self.probe()["requests"]], [429])
+        self.answer = lambda path: None
+        self.fake.edges.clear()
+        self.fake.close()                                   # a client that closes: the test ends, and says why
+        self.assertEqual(self.probe()["stopped"], "client_gone")
 
 
 class StubServer:
