@@ -1175,10 +1175,10 @@ class Direct(DirectCase):
         self.fake.edges["league_edge"] = "https://localhost:%d" % self.sgp.port
         result = self.probe()
         asked = [(headers["Host"].split(":")[0], path.split("SUMMARY")[1]) for path, headers in self.sgp.requests]
-        self.assertEqual(asked, [("127.0.0.1", "?startIndex=0&count=20"), ("127.0.0.1", "?startIndex=0&count=20&tag=q_1700"),
-                                 ("127.0.0.1", "?startIndex=0&count=50&tag=q_1700"),
-                                 ("127.0.0.1", "?startIndex=50&count=50&tag=q_1700"),
-                                 ("localhost", "?startIndex=0&count=20"), ("localhost", "?startIndex=0&count=20&tag=q_1700")])
+        self.assertEqual(asked, [("127.0.0.1", "?startIndex=0&count=20"), ("127.0.0.1", "?startIndex=0&count=20&tag=q_1750"),
+                                 ("127.0.0.1", "?startIndex=0&count=50&tag=q_1750"),
+                                 ("127.0.0.1", "?startIndex=50&count=50&tag=q_1750"),
+                                 ("localhost", "?startIndex=0&count=20"), ("localhost", "?startIndex=0&count=20&tag=q_1750")])
         self.assertEqual(len(asked), collector.PROBE_REQUESTS)
         gaps = [b - a for a, b in zip(self.asked_at, self.asked_at[1:])]
         self.assertGreaterEqual(min(gaps), collector.SGP_GAP)
@@ -1190,7 +1190,7 @@ class Direct(DirectCase):
             self.assertTrue(any(p.fullmatch(path) for p in collector.LCU_ALLOWED), path)
         self.assertEqual([entry["status"] for entry in result["requests"]], [200] * 6)
         self.assertEqual(result["requests"][2]["games"], 50)
-        self.assertEqual((result["requests"][1]["queues"], result["requests"][1]["players"]), ([1700], [16]))
+        self.assertEqual((result["requests"][1]["queues"], result["requests"][1]["players"]), ([1750], [16]))
         self.assertEqual(result["token"], {"status": 200, "issuer": "entitlements.auth.riotgames.com",
                                            "length": len(self.fake.access_token), "minutes_left": 59})
         self.assertEqual([(entry["host"], entry["in_table"]) for entry in result["config"]],

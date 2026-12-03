@@ -624,10 +624,11 @@ the League client, whose memory every list fills until League is closed, while `
 
 - First it asks the client whether the player's match history is public
   (`/lol-summoner/v2/summoners/puuid/{puuid}`, `privacy`). Nothing of a hidden one is read; its report says failed.
-- Then Arena matches only, 50 a page from the latest, one request at a time and at least 2 s apart, never while a
-  game, queue or champion select is on, down to the date handed out, the list's end or 1,000 matches.
+- Then the player's Arena list and Arena Bravery list (queues 1750 and 1740: the server lists one queue at a time),
+  each 50 a page from the latest, down to the date handed out, the list's end or 1,000 matches; one request at a time
+  and at least 2 s apart, never while a game, queue or champion select is on.
 - It says `"direct": 1` in `/v1/work`, which then hands it no deeper windows. Its reports carry `direct` (the Arena
-  matches it listed, the oldest's time, whether the list ended): `take_report` marks the list read back to the season's
+  matches it listed; whether both lists ended, or else the oldest match's time in the one it read least far): `take_report` marks the list read back to the season's
   start (`back` 1) when the oldest says so or the list ended, otherwise `back` 2, and ends its deeper windows. A
   League client keeps no copy of such a list, so it is not in `copies` or `repeats`.
 - When the server refuses (429, or the login twice), the client gives no login or does not say whether a history is

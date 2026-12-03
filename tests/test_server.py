@@ -3277,7 +3277,7 @@ class DirectWithServer(WithServer):
         """The players whose matches were asked of the match-history server, and of those the ones read as a list
         (pages of 50 Arena matches, as DirectRead asks; fast mode's test asks so once, for one player)."""
         players = [path.split("/player/")[1].split("/")[0] for path, _ in self.sgp.requests]
-        listed = [puuid for (path, _), puuid in zip(self.sgp.requests, players) if "&count=50&tag=q_1700" in path]
+        listed = [puuid for (path, _), puuid in zip(self.sgp.requests, players) if "&count=50&tag=q_1750" in path]
         return set(players), listed
 
     def client_lists(self):
@@ -3288,9 +3288,13 @@ class DirectWithServer(WithServer):
         # accounts, and nothing else would show that it happens.
         hidden = set(self.fake.players[1:6])
         self.fake.hidden.update(hidden)
+        for _ in range(8):                                  # Arena Bravery (Wednesdays) is a list of its own there
+            self.fake.add_game("CHERRY", 1740, self.fake.random.sample(self.fake.players, 16))
         made = self.run_collector(minutes=30, server=self.server(), fast=True)
         asked, listed = self.asked_for()
         self.assertFalse(asked & hidden)
+        bravery = [path for path, _ in self.sgp.requests if "&tag=q_1740" in path]
+        self.assertEqual(len(bravery), len(listed) - 1)     # one for each list read (not fast mode's test)
         self.assertGreater(len(set(listed)), 10)
         self.assertEqual(len(self.client_lists()), 1)      # the client listed only its own account (to learn its server)
         self.assertEqual(self.server_ids(), self.fake.arena_ids())     # (the hidden players' matches are in others' lists)

@@ -205,6 +205,8 @@ SGP_PORT = 21019       # hosts it ever asks (https, this port). Nothing ArenaSwe
 SGP_NAMES = ("league_edge", "player_platform_edge")     # the client's own settings that name such a host
 SGP_TEST_HOST = ("OC1", "apse1-red.pp.sgp.pvp.net", 443)   # --sgp-test-host (hidden): admin's tests on OC1, this host only
 SGP_PAGE = 50          # the most matches asked for in one request
+ARENA_QUEUES = (1750, 1740)     # Arena's queue since patch 16.20 (6 teams of 3) and Arena Bravery's (Wednesdays): the
+                       # server lists one queue at a time (tag q_1750). (1700, the earlier Arena, gave none on HN10.)
 DIRECT_PAGES = 20      # the most pages one match list read from there takes (1,000 Arena matches)
 DIRECT_REST = 3600     # match lists come from the League client again for this long after that server refused (429), the
                        # client gave no login or did not say whether a history is public, or 3 reads in a row failed
@@ -275,7 +277,8 @@ LCU_ALLOWED = [re.compile(p) for p in (
 # The ONLY request ever sent to the game's match-history server (GET): a page of up to 50 of one player's matches, all
 # of them or Arena only.
 SGP_ALLOWED = re.compile(r"/match-history-query/v1/products/lol/player/" + PUUID +
-                         r"/SUMMARY\?startIndex=\d{1,4}&count=([1-9]|[1-4][0-9]|50)(&tag=q_1700)?")
+                         r"/SUMMARY\?startIndex=\d{1,4}&count=([1-9]|[1-4][0-9]|50)(&tag=q_(%s))?" %
+                         "|".join(map(str, ARENA_QUEUES)))
 
 PENDING, UNAVAILABLE, REFUSED = 0, 2, 3   # states of a match in the local store (uploaded ones are deleted)
 
@@ -626,7 +629,7 @@ class Probe:
         """One request (and once more with the token read again when the server said it had expired), recorded in the
         result. Returns what describe_page says of a page, or None."""
         path = "/match-history-query/v1/products/lol/player/%s/SUMMARY?startIndex=%d&count=%d%s" % (
-            puuid, start, count, "&tag=q_1700" if arena else "")
+            puuid, start, count, "&tag=q_%d" % ARENA_QUEUES[0] if arena else "")
         for again in (False, True):
             if self.sent >= PROBE_REQUESTS or self.failures >= PROBE_FAILURES:
                 return None
@@ -691,14 +694,16 @@ class DirectRead:
     none either.
 
     First it asks the client whether the player's match history is public, and reads nothing of one that is hidden or
-    when the client does not say. Then Arena matches only, a page of SGP_PAGE at a time from the latest, one request at a
-    time, each SGP_GAP after the last answer, until a match as old as the read's `since`, the end of the list, or
-    DIRECT_PAGES pages. Never while a game, queue or champion select is on: then it stops, and the list waits.
+    when the client does not say. Then the list of each of ARENA_QUEUES (Arena, Arena Bravery), a page of SGP_PAGE at a
+    time from the latest, until a match as old as the read's `since`, the end of that list, or DIRECT_PAGES pages. One
+    request at a time, each SGP_GAP after the last answer. Never while a game, queue or champion select is on: then it
+    stops, and the list waits.
 
     `run` (in a thread of its own) returns what came of it: "outcome" (see OUTCOMES); "games", the Arena matches newer
-    than `since` on this server, as {"gameId", "gameCreation"}; "listed", the Arena matches it listed in all, and
-    "oldest", when the oldest of them began (ms); "end", whether the list ended; "pages", "seconds" and "bytes" received;
-    and "wait", the seconds the last answer asked us to wait (Retry-After)."""
+    than `since` on this server, as {"gameId", "gameCreation"}; "listed", the Arena matches it listed in all; how far
+    down it read them all: "end" when every list ended, otherwise "oldest", when the oldest match listed began (ms) in the
+    list that it read least far; "pages", "seconds" and "bytes" received; and "wait", the seconds the last answer asked
+    us to wait (Retry-After)."""
     # read: it was read. hidden: the player hid their match history, so nothing was read. unknown: the client did not say
     # whether it is hidden. busy: a game, queue or champion select started. client_gone: the client went away. no_login:
     # the client gave no login token. refused: the server said too many requests, or did not take the login (twice).
@@ -708,6 +713,7 @@ class DirectRead:
     def __init__(self, sgp, lcu, platform, read, busy=lambda: False, sleep=time.sleep, clock=time.monotonic):
         self.sgp, self.lcu, self.platform, self.read = sgp, lcu, platform, read
         self.busy, self.sleep, self.clock = busy, sleep, clock
+        self.asked = 0                  # requests sent to the server
 
     def run(self):
         """The whole read (see the class). Returns its result."""
@@ -740,35 +746,42 @@ class DirectRead:
             return "unknown"
         if privacy != "PUBLIC":
             return "hidden"
-        for number in range(DIRECT_PAGES):
-            if number:
-                self.sleep(SGP_GAP)
-            games, outcome = self.page(result, number * SGP_PAGE)
-            if outcome:
-                return outcome
-            result["pages"] += 1
-            result["listed"] += len(games)
-            times = [created_ms(game) for game in games]
-            if times and None not in times:
-                result["oldest"] = min(times)
-            for game, created in zip(games, times):
-                if (created and created > read.since and is_arena(game) and match_id(game)
-                        and game.get("platformId") == self.platform):
-                    result["games"].append({"gameId": match_id(game), "gameCreation": created})
-            if len(games) < SGP_PAGE:
-                result["end"] = True
-                return "read"
-            if None in times or min(times) <= read.since:
-                return "read"
+        down = []                       # how far down each list was read (ms); 0: to its end
+        for queue in ARENA_QUEUES:
+            oldest = 0
+            for number in range(DIRECT_PAGES):
+                games, outcome = self.page(result, queue, number * SGP_PAGE)
+                if outcome:
+                    return outcome
+                times = [created_ms(game) for game in games]
+                if None in times:
+                    return "failed"
+                result["pages"] += 1
+                result["listed"] += len(games)
+                oldest = min(times, default=oldest)
+                for game, created in zip(games, times):
+                    if (created > read.since and is_arena(game) and match_id(game)
+                            and game.get("platformId") == self.platform):
+                        result["games"].append({"gameId": match_id(game), "gameCreation": created})
+                if len(games) < SGP_PAGE:
+                    oldest = 0
+                    break
+                if oldest <= read.since:
+                    break
+            down.append(oldest)
+        result["end"], result["oldest"] = not any(down), max(down)
         return "read"
 
-    def page(self, result, start):
-        """One page of the player's Arena matches from place `start` on, asked for once more (with the token read
+    def page(self, result, queue, start):
+        """One page of the player's matches of `queue` from place `start` on, asked for once more (with the token read
         again) when the server says the login has expired. Returns (its matches, "") or (None, the outcome)."""
-        path = "/match-history-query/v1/products/lol/player/%s/SUMMARY?startIndex=%d&count=%d&tag=q_1700" % (
-            self.read.puuid, start, SGP_PAGE)
+        path = "/match-history-query/v1/products/lol/player/%s/SUMMARY?startIndex=%d&count=%d&tag=q_%d" % (
+            self.read.puuid, start, SGP_PAGE, queue)
         for again in (False, True):
+            if self.asked:
+                self.sleep(SGP_GAP)
             self.idle()
+            self.asked += 1
             status, raw, encoding, result["wait"] = self.sgp.get(path)
             result["bytes"] += len(raw)
             body, _ = unpack(raw, encoding) if status else (None, "")
@@ -794,7 +807,6 @@ class DirectRead:
                 return None, "failed"
             if again:
                 return None, "refused"
-            self.sleep(SGP_GAP)
         return None, "failed"
 
 
