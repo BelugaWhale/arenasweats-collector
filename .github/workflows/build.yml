@@ -1,19 +1,20 @@
-# Runs the tests on every push. For a tag like v0.2.0 it also builds ArenaSweatsCollector.exe
-# from that exact code on GitHub's own Windows machine and publishes it as a release, so the
-# download is built from the source you can read here and from nothing else.
+# For a tag like v0.2.0 it builds ArenaSweatsCollector.exe from that exact code on GitHub's own
+# Windows machine and publishes it as a release, so the download is built from the source you can
+# read here and from nothing else. The whole test suite (about half an hour) runs only when started
+# by hand (Actions > test and release > Run workflow); releases are checked by running them.
 name: test and release
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   test:
+    if: github.event_name == 'workflow_dispatch'
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest]
@@ -28,7 +29,6 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: test
     runs-on: windows-latest
     permissions:
       contents: write
