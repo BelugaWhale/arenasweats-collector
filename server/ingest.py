@@ -55,8 +55,8 @@ GAMES_PER_DAY = 440000           # per key; fast mode's floor (0.2 s between req
                                  # 0.4 s: ~100k a day in fast mode, ~30k normally)
 SIGNUPS_PER_ADDRESS = 10         # new installs one internet address can sign up a day (many homes in China share one)
 SIGNUPS_PER_DAY = 500            # new installs signed up a day in all (close with: policy --signups off)
-MAX_PACE_BYTES = 1250            # a collector's few numbers about its own pace and PC (see note_pace): more than any report
-                                 # whose numbers are taken (with all of them at their most it is 1,226 long), and well
+MAX_PACE_BYTES = 1400            # a collector's few numbers about its own pace and PC (see note_pace): more than any report
+                                 # whose numbers are taken (with all of them at their most it is 1,336 long), and well
                                  # under what a header may have: 8,190 bytes in gunicorn, 8 KB in nginx
 KEEP_PACE_DAYS = 14              # ... are kept this long
 ME_DAYS = 30                     # /v1/me: an install's matches a day for this many days
@@ -572,7 +572,8 @@ def get_policy(db):
     """What collectors are told: whether to collect, the slowest pace we ask for, whether fast mode is allowed,
     its shortest gap (collectors whose user turned it on wait a fifth as long, a tenth since 0.3.9, never under
     fast_delay, nor under their own floor: 0.4 s up to 0.3.8, 0.2 s since) and how many requests it may have on their way at once (never more
-    than their own 4), whether fast mode tests the game's match-history server ("direct", 0.3.14 on: see `direct`),
+    than their own 4), whether fast mode tests the game's match-history server ("direct", 0.3.14 on: see `direct`)
+    and reads match lists from it (0.3.15 on: see take_report),
     a short message, the season, and the memory limits for match lists that were changed."""
     values = dict(db.execute("SELECT name, value FROM settings"))
     return {**{name: int(values[name]) for name in MEMORY_LIMITS if name in values},
@@ -677,7 +678,14 @@ def clean_report(report, now):
                "failed": report.get("failed") is True, "block": False, "cached": False,
                "begin": begin if is_int(begin, 0, MAX_DEPTH) else 0,
                "window": tuple(window) if isinstance(window, list) and len(window) == 2 and all(
-                   is_int(place, -1, 10 ** 6) for place in window) else None}
+                   is_int(place, -1, 10 ** 6) for place in window) else None, "direct": None}
+    # From 0.3.15 on, in fast mode: read from the game's own match-history server (see take_report), with whether the
+    # list ended and when the oldest Arena match it listed was played.
+    direct = report.get("direct")
+    if isinstance(direct, dict):
+        oldest = direct.get("oldest")
+        cleaned["direct"] = {"end": direct.get("end") is True,
+                             "oldest": min(oldest, now * 1000) if is_int(oldest, 1, 2 ** 53) else 0}
     # A collector that reads a list as one block also says how many places it asked for, how many matches the client
     # listed (all modes), when the oldest of them was played, and how long the client took to answer. From 0.3.11 on,
     # also whether the client's answer was its copy of other places than the ones asked for ("cached": the places it
@@ -783,7 +791,11 @@ PACE_GROUPS = {"match": 3, "calls": 3,    # each: [how many, the middle answer t
                "client": 4,      # [minutes LeagueClient has run; since the collector connected to it: match lists it
                                  # fetched afresh, the matches they listed, the matches it gave in full]
                "pc": 4,          # [RAM in use in %, RAM, the most all programs together may take, the least left of that]
-               "nomem": 2}       # times there was no memory to read the list of programs: [for the log, to find the client]
+               "nomem": 2,       # times there was no memory to read the list of programs: [for the log, to find the client]
+               # From 0.3.15 on: match lists from the game's match-history server (fast mode): [1 when they come from
+               # there now, how many were read, hidden, failed, and stopped it for an hour, the pages read; how many
+               # read, the middle and a slow time of one in ms]
+               "direct": 9}
 PACE_LISTS = 8                   # "lists": at most this many rows, one for each size of match list asked for: [the size,
                                  # how many answers, their middle time and a slow one in ms, the matches they listed in
                                  # all, how many more answers came from the client's saved copy]
@@ -1276,7 +1288,10 @@ def work():
     # outside the write lock). A deeper window goes only to a collector that reads a list from the place it is told
     # ("windows", from 0.3.11 on; earlier ones read from the top whatever the place), while they are on for the server.
     judged = worths(db, platform, now) if deep else None
-    windows = deep and is_int(body.get("windows"), 1, 10 ** 6) and deeper_state(db, platform, now) == "on"
+    # None for one that reads lists from the game's match-history server ("direct", from 0.3.15 on): it reads all of a
+    # list there, down to the date it is given.
+    windows = (deep and is_int(body.get("windows"), 1, 10 ** 6) and body.get("direct") != 1
+               and deeper_state(db, platform, now) == "on")
     order = list(heapq.merge(((worth, FIRST, games, players) for worth, games, players in judged["order"]),
                              ((worth, DEEPER, key, players) for worth, key, players in
                               (judged["deeper"] if windows else [])),
@@ -1650,7 +1665,8 @@ def take_report(db, platform, now, season, report, reader):
     where = (platform, report["puuid"])
     trial = db.execute("SELECT begin, older_than, earlier_at, contributor_id, outcome FROM repeat_trial WHERE list = ? "
                        "AND job = ?", (list_hash(*where), report["job"])).fetchone()
-    note_read(db, platform, now, report, reader, new, trial is not None)
+    if not report["direct"]:            # (the League client keeps no copy of a list read from the match-history server)
+        note_read(db, platform, now, report, reader, new, trial is not None)
     if trial:
         take_trial(db, platform, now, season, report, reader, held, missing, new, *trial)
         return
@@ -1703,7 +1719,7 @@ def take_report(db, platform, now, season, report, reader):
             db.execute("UPDATE players SET reader = ?, reader_at = ? WHERE platform = ? AND puuid = ?",
                        (reader, now) + where)
         return
-    if not report["block"] and checked_at and not report["newest"]:
+    if not report["block"] and not report["direct"] and checked_at and not report["newest"]:
         # A collector that cannot say how long its client took, and nothing newer than at the last read: that is
         # also what the client's saved copy looks like. Not counted as a read; tried again after as long again.
         again = now + min(MAX_INTERVAL, max(MIN_INTERVAL, now - checked_at))
@@ -1734,6 +1750,13 @@ def take_report(db, platform, now, season, report, reader):
             deeper = (listed, oldest, pace)
     elif whole and not report["next"]:
         back = 1                        # one page of 20, and it got to the season's start (or the list's end)
+    direct = report["direct"]
+    if direct:
+        # Read from the game's own match-history server: all its Arena matches from the top down to the date handed
+        # out, so none in between were missed. Back to the season's start when the oldest it listed says so, or the
+        # list ended; otherwise as far as one read goes (2: it reads 1,000 Arena matches at most). No deeper window is
+        # left to read after it (see below).
+        back = 1 if direct["end"] or 0 < direct["oldest"] <= season else back if back == 1 else 2
     if turned and not (report["block"] and asked >= LIST_CAP):
         # Matches were missed in between: to be read in one request again (from another install, see back_fill), which
         # goes further back than this read did. (After a read of LIST_CAP no read could reach them.)
@@ -1754,7 +1777,7 @@ def take_report(db, platform, now, season, report, reader):
     db.execute("UPDATE players SET read_to = ?, checked_at = ?, due_at = ?, fails = 0, back = ?, depth = ?, "
                "pace = COALESCE(?, pace), reader = ?, reader_at = ? WHERE platform = ? AND puuid = ?",
                (max(read_to, report["newest"]), now, now + int(interval), back, depth, pace, reader, now) + where)
-    if whole or back == 0 or deeper:
+    if whole or back == 0 or deeper or direct:
         # A read of everything since the season began starts the deeper windows again after it (the places further
         # down have moved by the matches played since), or ends them; so does one whose places were all newer than the
         # read before, and a list to be read in one request again.
@@ -3006,8 +3029,9 @@ def main(argv=None):
                                help="... or when less than this is left of the memory all programs on the PC may take "
                                     "(default %d, from %d to %d)" % MEMORY_LIMITS["pc_memory"])
     policy_parser.add_argument("--direct", choices=("on", "off"),
-                               help="whether collectors from 0.3.14 on in fast mode test the game's match-history "
-                                    "server now and then (see `direct`; on until switched off)")
+                               help="whether collectors in fast mode test the game's match-history server now and "
+                                    "then (0.3.14 on; see `direct`) and read match lists from it (0.3.15 on); on "
+                                    "until switched off")
     policy_parser.add_argument("--message", help="short message shown to every collector ('' to clear)")
     policy_parser.add_argument("--signups", choices=("on", "off"),
                                help="whether new installs can get their own key automatically")
