@@ -149,7 +149,7 @@ class FakeClient:
         self.hidden = set()                   # players who hid their match history
         self.privacy = True                   # False: the client does not say whose history is hidden
         for _ in range(arena):
-            self.add_game("CHERRY", 1700, self.random.sample(self.players, 16))
+            self.add_game("CHERRY", 1750, self.random.sample(self.players, 16))
         for player in self.players:
             for _ in range(other):
                 others = self.random.sample([p for p in self.players if p != player], 9)
@@ -378,8 +378,8 @@ class FakeSgp:
         query = parse_qs(url.query)
         puuid = url.path.split("/")[-2]
         ids = sorted(self.fake.history.get(puuid, []), key=lambda i: -self.fake.games[i]["gameCreation"])
-        if query.get("tag") == ["q_1700"]:
-            ids = [i for i in ids if self.fake.games[i]["queueId"] == 1700]
+        if "tag" in query:                    # a queue: q_1750 lists only the matches of queue 1750
+            ids = [i for i in ids if "q_%d" % self.fake.games[i]["queueId"] == query["tag"][0]]
         start, count = int(query["startIndex"][0]), min(200, int(query["count"][0]))
         games = []
         for game_id in ids[start:start + count]:
