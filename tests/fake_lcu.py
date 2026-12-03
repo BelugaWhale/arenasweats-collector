@@ -146,6 +146,8 @@ class FakeClient:
         self.requests = []                    # (method, path, pretend time)
         self.edges = {}                       # the client's settings: lol.client_settings.NAME.url -> an address
         self.access_token = None              # the login token it hands out (made once there is a player: see below)
+        self.hidden = set()                   # players who hid their match history
+        self.privacy = True                   # False: the client does not say whose history is hidden
         for _ in range(arena):
             self.add_game("CHERRY", 1700, self.random.sample(self.players, 16))
         for player in self.players:
@@ -292,6 +294,13 @@ class FakeClient:
             return self.reply(handler, 200, self.phase)
         if url.path == "/lol-summoner/v1/current-summoner":
             return self.reply(handler, 200, {"puuid": self.me, "gameName": "Me", "tagLine": "OCE", "summonerLevel": 30})
+        if parts[:4] == ["lol-summoner", "v2", "summoners", "puuid"] and len(parts) == 5:
+            if parts[4] not in self.players:
+                return self.reply(handler, 404, {"errorCode": "RPC_ERROR", "httpStatus": 404, "message": "not found"})
+            summoner = {"puuid": parts[4], "gameName": "Player" + parts[4][:4], "tagLine": "OCE", "summonerLevel": 30}
+            if self.privacy:
+                summoner["privacy"] = "PRIVATE" if parts[4] in self.hidden else "PUBLIC"
+            return self.reply(handler, 200, summoner)
         if url.path == "/riotclient/region-locale":
             return self.reply(handler, 200, {"locale": "en_AU", "region": self.platform, "webRegion": "oce"})
         if url.path == "/entitlements/v1/token":

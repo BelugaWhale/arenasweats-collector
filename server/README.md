@@ -616,7 +616,25 @@ Trust covers what a match says, not its size or shape:
   counts, it is none of these: something else stops the collector from getting memory. If the limit itself is far
   below the PC's RAM, something limits the collector.
 
-### Fast mode's test of the game's match-history server: `ingest.py direct`
+### Fast mode and the game's match-history server: `ingest.py direct`
+
+From 0.3.15 a collector in fast mode reads its match lists from the game's own match-history server (SGP) instead of
+the League client, whose memory every list fills until League is closed, while `policy --direct` is on (collector.py,
+`DirectRead`). The matches it finds are still fetched from the client one by one.
+
+- First it asks the client whether the player's match history is public
+  (`/lol-summoner/v2/summoners/puuid/{puuid}`, `privacy`). Nothing of a hidden one is read; its report says failed.
+- Then Arena matches only, 50 a page from the latest, one request at a time and at least 2 s apart, never while a
+  game, queue or champion select is on, down to the date handed out, the list's end or 1,000 matches.
+- It says `"direct": 1` in `/v1/work`, which then hands it no deeper windows. Its reports carry `direct` (the Arena
+  matches it listed, the oldest's time, whether the list ended): `take_report` marks the list read back to the season's
+  start (`back` 1) when the oldest says so or the list ended, otherwise `back` 2, and ends its deeper windows. A
+  League client keeps no copy of such a list, so it is not in `copies` or `repeats`.
+- When the server refuses (429, or the login twice), the client gives no login or does not say whether a history is
+  hidden, or 3 reads in a row fail, it reads lists through the client again for an hour.
+- Its pace reports carry `direct` (see `PACE_GROUPS`).
+
+The test below goes on as before.
 
 From 0.3.14 a collector in fast mode tests the game's own match-history server (SGP), which League's lists come from,
 in the background: once a run and again at most every 6 hours, while `policy --direct` is on (it is until switched off;
@@ -630,7 +648,8 @@ League's memory).
 - Then at most 6 requests, one at a time and at least 2 s apart, never while a game, queue or champion select is on,
   to the table's host for the account's server and to the one the client names if that is another of the eight
   (nothing else): the account's latest 20 matches, the same Arena only, and 50 Arena matches of a player this
-  endpoint handed it to list (and the next 50 when that gave 50). An expired token is read again once.
+  endpoint handed it to list (and the next 50 when that gave 50); from 0.3.15 only when the client says that player's
+  match history is public (`other_privacy`). An expired token is read again once.
 - Of each answer: the status, seconds, bytes sent and unpacked, the encoding, and of a page the number of matches,
   the queues and servers seen, players a match, fields a player and the days of its oldest and newest match; of an
   error its first 200 characters, with anything like a token or an id taken out. Never the token, a player id or a
@@ -666,7 +685,7 @@ LeagueClient within 24 hours. They change nothing for any collector.
 | | |
 | --- | --- |
 | `POST /v1/register` | No key needed. A new install gets its own key (201 `{"key", "name"}`). |
-| `GET /v1/policy` | Whether to collect, the pace, whether fast mode is allowed, its shortest gap and how many requests it may have on their way at once, whether fast mode tests the game's match-history server (`direct`), a short message, the season's start. |
+| `GET /v1/policy` | Whether to collect, the pace, whether fast mode is allowed, its shortest gap and how many requests it may have on their way at once, whether fast mode tests and reads lists from the game's match-history server (`direct`), a short message, the season's start. |
 | `POST /v1/work` | Takes match-list reports; answers with matches to fetch and lists to read. |
 | `POST /v1/games` | `{"games": [...]}`, gzip allowed. Answers with accepted / duplicates / skipped / rejected. |
 | `GET /v1/me` | What this install has done, for the collector's own window (below). |
@@ -744,7 +763,7 @@ python server/ingest.py stats                 # per server: matches held, still 
 python server/ingest.py pace                  # the newest pace numbers installs sent (pace NAME --last 50: one install's)
 python server/ingest.py pcs --days 2          # memory, processor time and League's endings on helpers' PCs, with warnings
 python server/ingest.py direct --days 7       # the latest test of the game's match-history server of each install and server
-python server/ingest.py policy --direct off   # fast mode no longer tests that server (on: again)
+python server/ingest.py policy --direct off   # fast mode no longer reads lists from or tests that server (on: again)
 python server/ingest.py export out.jsonl.gz --platform HN1   # records still held here
 python server/ingest.py relay status          # what is waiting for the rankings server, uploads per hour
 python server/ingest.py serve                 # development only

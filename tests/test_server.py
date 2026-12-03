@@ -3233,10 +3233,11 @@ class DirectWithServer(WithServer):
         # Why: the login token is the volunteer's account; it may go to the game's own server and nowhere else.
         made = self.run_collector(minutes=10, server=self.server(), fast=True)
         self.assertTrue(self.server_ids())                      # collecting went on as before
-        self.assertTrue(1 <= len(self.sgp.requests) <= collector.PROBE_REQUESTS)
         (report,) = [json.loads(row[0]) for row in self.db.execute("SELECT report FROM direct_tests")]
+        self.assertTrue(1 <= len(report["requests"]) <= collector.PROBE_REQUESTS)
         self.assertEqual(report["platform"], "OC1")
-        self.assertEqual([entry["status"] for entry in report["requests"]], [200] * len(self.sgp.requests))
+        self.assertEqual([entry["status"] for entry in report["requests"]], [200] * len(report["requests"]))
+        self.assertEqual(report["other_privacy"], "PUBLIC")
         self.assertIn("other_arena", [entry["request"] for entry in report["requests"]])   # a list it was handed
         self.assertIn("Fast mode tested the game's match-history server", self.output.getvalue())
         self.assertIn("OC1 (1 tests in 7 days)", self.admin("direct"))
@@ -3270,6 +3271,57 @@ class DirectWithServer(WithServer):
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM direct_tests").fetchone()[0], 0)
         self.assertNotIn("Unexpected error", self.output.getvalue())       # and it went on as before
         self.assertEqual(self.db.execute("SELECT state FROM contributor_seen").fetchone()[0], "collecting_fast")
+
+
+    def asked_for(self):
+        """The players whose matches were asked of the match-history server, and of those the ones read as a list
+        (pages of 50 Arena matches, as DirectRead asks; fast mode's test asks so once, for one player)."""
+        players = [path.split("/player/")[1].split("/")[0] for path, _ in self.sgp.requests]
+        listed = [puuid for (path, _), puuid in zip(self.sgp.requests, players) if "&count=50&tag=q_1700" in path]
+        return set(players), listed
+
+    def client_lists(self):
+        return [path for _, path, _ in self.fake.requests if "/matches?" in path]
+
+    def test_fast_mode_reads_lists_there_but_never_a_hidden_history(self):
+        # Why: reading a hidden match history is what Tencent warned tools against; doing it could cost volunteers their
+        # accounts, and nothing else would show that it happens.
+        hidden = set(self.fake.players[1:6])
+        self.fake.hidden.update(hidden)
+        made = self.run_collector(minutes=30, server=self.server(), fast=True)
+        asked, listed = self.asked_for()
+        self.assertFalse(asked & hidden)
+        self.assertGreater(len(set(listed)), 10)
+        self.assertEqual(len(self.client_lists()), 1)      # the client listed only its own account (to learn its server)
+        self.assertEqual(self.server_ids(), self.fake.arena_ids())     # (the hidden players' matches are in others' lists)
+        self.assertIn("Fast mode reads match lists from the game's own match-history server", self.output.getvalue())
+        for puuid in hidden:                                # each hidden list counted as a failed read, and nothing more
+            if self.db.execute("SELECT 1 FROM players WHERE puuid = ?", (puuid,)).fetchone():
+                self.assertEqual(self.db.execute("SELECT checked_at FROM players WHERE puuid = ?", (puuid,)).fetchone(),
+                                 (0,))
+        backs = self.db.execute("SELECT back, deep, COUNT(*) FROM players WHERE checked_at > 0 GROUP BY 1, 2").fetchall()
+        self.assertEqual([(back, deep) for back, deep, _ in backs], [(1, 0)])   # each read back to the season's start
+        self.assertTrue(made.direct_on)
+        pace = json.loads(self.db.execute("SELECT report FROM contributor_pace ORDER BY rowid DESC LIMIT 1").fetchone()[0])
+        self.assertEqual(pace["direct"][0], 1)
+
+    def test_lists_come_from_the_client_for_an_hour_when_it_does_not_say_whose_history_is_hidden(self):
+        self.fake.privacy = False
+        made = self.run_collector(minutes=10, server=self.server(), fast=True)
+        self.assertEqual(self.asked_for()[0], {self.fake.me})       # (fast mode's test asks about this account only)
+        self.assertGreater(len(self.client_lists()), 5)
+        self.assertIn("(unknown), so for an hour it reads them through the League client", self.output.getvalue())
+        self.assertFalse(made.direct_on)
+
+    def test_lists_come_from_the_client_for_an_hour_when_the_server_says_too_many_requests(self):
+        self.sgp.fail = lambda path: (429, {"status": {"message": "Too Many Requests"}}) if "count=50" in path else None
+        made = self.run_collector(minutes=10, server=self.server(), fast=True)
+        self.assertEqual(len(self.asked_for()[1]), 2)       # fast mode's test, then one list: both refused
+        self.assertGreater(len(self.client_lists()), 5)
+        self.assertIn("(refused), so for an hour", self.output.getvalue())
+        self.assertNotIn("Unexpected error", self.output.getvalue())
+        self.assertFalse(made.direct_on)
+        self.assertEqual(self.server_ids(), self.fake.arena_ids())
 
 
 class Reaching(WithServer):
@@ -3745,9 +3797,10 @@ class SeveralAtOnce(SlowAnswers):
         for report in reports:
             self.assertEqual(sorted(report), sorted(["seconds", "requests", "failed", "refused", "lists", "match",
                                                      "calls", "paused", "rested", "idle", "expired", "fast", "flight",
-                                                     "most", "off", "nomem"]))
+                                                     "most", "off", "nomem", "direct"]))
+            self.assertEqual(report["direct"], [0] * 9)                 # (no match lists from the match-history server)
             for name, value in report.items():
-                numbers = [value] if name not in ("lists", "match", "calls", "off", "nomem") else value
+                numbers = [value] if name not in ("lists", "match", "calls", "off", "nomem", "direct") else value
                 for number in [n for row in numbers for n in row] if name == "lists" else numbers:
                     self.assertIs(type(number), int, name)
             self.assertTrue(295 <= report["seconds"] <= 310)
@@ -3834,9 +3887,10 @@ class SeveralAtOnce(SlowAnswers):
         # Why: the endpoint drops a report over its limit whole, without a word, and its numbers would be lost.
         made = self.collector(server=self.server())
         made.pace_lists = {1000 - number: [[99.999] * 999, 99999, 9999] for number in range(9)}
-        made.pace_times = {"match": [99.999] * 9999, "call": [99.999] * 9999}
+        made.pace_times = {"match": [99.999] * 9999, "call": [99.999] * 9999, "direct": [99.999] * 9999}
         made.pace.update({name: 99999 for name in ("requests", "failed", "refused", "paused", "rested", "idle",
-                                                   "expired", "most", "off")})
+                                                   "expired", "most", "off", "direct_read", "direct_hidden",
+                                                   "direct_failed", "direct_unknown", "direct_pages")})
         made.limits_met = set(collector.MemoryLimit.CODES)
         made.pace_at -= 99999
         made.watch.memory, made.watch.client_minutes = [99999] * 3, 99999
