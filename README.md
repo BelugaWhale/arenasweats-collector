@@ -39,9 +39,10 @@ Windows may warn that the program is from an unknown publisher. Choose "More inf
   as quickly as before. Two failed requests within a hundred, or slower answers, mean fewer
   at once again. An answer of "too many requests", or three failures in a row, bring back
   the normal pace for an hour.
-  Fast mode reads match lists from the game's own match-history server, not the client, which
-  keeps every list in its memory until League is closed; only of players whose match history
-  is public, one request at a time, at least two seconds apart. It still never runs while you play: when you queue up it
+  Fast mode reads match lists and matches from the game's own match-history server, not the
+  client, which keeps all it gives in its memory until League is closed. It reads lists only of
+  players whose match history is public, one request at a time, at least two seconds apart;
+  matches at fast mode's pace above. It still never runs while you play: when you queue up it
   sends nothing more, and drops the requests that are still on their way. ArenaSweats can
   still slow it down, allow fewer requests at once or switch it off, but can never allow
   more than four at once, or less than 0.2 seconds between them.

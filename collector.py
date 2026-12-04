@@ -39,8 +39,8 @@ WHAT IT NEVER DOES
   - It never changes anything. Every request to the League client is a GET to
     one of the addresses in LCU_ALLOWED below; anything else is refused. So is
     every request to the game's match-history server (fast mode only, see
-    DirectRead and Probe) but a GET of a page of a player's matches
-    (SGP_ALLOWED).
+    DirectRead and Probe) but a GET of a page of a player's matches, or of
+    one match (SGP_ALLOWED).
   - It never touches the game itself (its process, memory or files).
   - It never sends your password or account details anywhere, nor your login
     token, except in fast mode to the game's own match-history server (one of
@@ -116,7 +116,7 @@ import zipfile
 import zlib
 from collections import Counter, deque, namedtuple
 
-VERSION = "0.3.15"
+VERSION = "0.3.16"
 DEFAULT_SERVER = "https://arenasweats.lol/collector"   # where matches go unless told otherwise
 KEY_RE = re.compile(r"as_[A-Za-z0-9_-]{20,100}")
 
@@ -276,9 +276,10 @@ LCU_ALLOWED = [re.compile(p) for p in (
 )]
 # The ONLY request ever sent to the game's match-history server (GET): a page of up to 50 of one player's matches, all
 # of them or Arena only.
-SGP_ALLOWED = re.compile(r"/match-history-query/v1/products/lol/player/" + PUUID +
+SGP_ALLOWED = re.compile(r"/match-history-query/v1/products/lol/(player/" + PUUID +
                          r"/SUMMARY\?startIndex=\d{1,4}&count=([1-9]|[1-4][0-9]|50)(&tag=q_(%s))?" %
-                         "|".join(map(str, ARENA_QUEUES)))
+                         "|".join(map(str, ARENA_QUEUES)) +
+                         r"|[A-Z][A-Z0-9]{1,11}_\d{1,20}/SUMMARY)")      # (or one match: server_id, see sgp_match)
 
 PENDING, UNAVAILABLE, REFUSED = 0, 2, 3   # states of a match in the local store (uploaded ones are deleted)
 
@@ -686,12 +687,80 @@ def keep_matches(pairs):
     return {name: value for name, value in pairs if name in DIRECT_KEEP}
 
 
+# A player's row in the match-history server's records (Match-V5) holds who played next to the numbers; the League
+# client's records keep those apart (participantIdentities), with the seat, champion, team and spells.
+SGP_IDENTITY = {"puuid": "puuid", "riotIdGameName": "gameName", "riotIdTagline": "tagLine", "summonerName": "summonerName",
+                "summonerId": "summonerId", "profileIcon": "profileIcon"}
+SGP_SEAT = {"participantId": "participantId", "championId": "championId", "teamId": "teamId", "spell1Id": "spell1Id",
+            "spell2Id": "spell2Id"}
+# Numbers the client names otherwise (compared on 21 Arena matches, OC1, 4 Dec 2026): kept under both names
+SGP_STATS = {"magicDamageTaken": "magicalDamageTaken", "totalTimeCCDealt": "totalTimeCrowdControlDealt",
+             "totalEnemyJungleMinionsKilled": "neutralMinionsKilledEnemyJungle",
+             "totalAllyJungleMinionsKilled": "neutralMinionsKilledTeamJungle"}
+
+
+def keep_records(pairs):
+    """For json.loads of a page of full matches from the match-history server: a player's row keeps its own numbers and
+    words (not the nested challenges, missions and perks), a match its own fields and its players, a page its matches
+    (not `metadata`). Everything else (what is nested in a player's row, the teams) is dropped."""
+    names = dict(pairs)
+    if "participantId" in names and "puuid" in names:
+        return {name: value for name, value in pairs if not isinstance(value, (dict, list))}
+    if "gameId" in names and "participants" in names:
+        return {name: value for name, value in pairs if name == "participants" or not isinstance(value, (dict, list))}
+    if "json" in names:
+        return {"json": names["json"]}
+    if "games" in names:
+        return {"games": names["games"]}
+    return {}
+
+
+def lcu_shape(info):
+    """A match from the game's match-history server (Match-V5's info, read with keep_records) in the shape the League
+    client gives it (/lol-match-history/v1/games/{id}), which is what ArenaSweats takes: each player's numbers in
+    `stats`, who they are in `participantIdentities`."""
+    participants, identities = [], []
+    for row in as_list(info.get("participants")):
+        row = as_dict(row)
+        seat = {lcu: row.get(sgp) for sgp, lcu in SGP_SEAT.items()}
+        seat["stats"] = {name: value for name, value in row.items() if name not in SGP_IDENTITY and name not in SGP_SEAT}
+        seat["stats"].update({lcu: row[sgp] for sgp, lcu in SGP_STATS.items() if sgp in row},
+                             participantId=row.get("participantId"))
+        participants.append(seat)
+        player = {lcu: row.get(sgp) for sgp, lcu in SGP_IDENTITY.items()}
+        player.update(gameName=player["gameName"] or "", tagLine=player["tagLine"] or "",
+                      platformId=info.get("platformId"))
+        identities.append({"participantId": row.get("participantId"), "player": player})
+    game = {name: value for name, value in info.items() if name != "participants"}
+    created = created_ms(info)
+    if created:
+        game["gameCreationDate"] = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(created / 1000))
+    game.update(participants=participants, participantIdentities=identities, teams=[])
+    return game
+
+
+def sgp_match(sgp, platform, game_id):
+    """One match from the game's match-history server, in the client's shape (see lcu_shape): fast mode's way to fetch
+    a match (Collector.start_request), as the League client's records fill its memory on China's servers (about 0.8 MB
+    each, 3 Dec 2026). Returns (status, the record), as Lcu.get does; the record is None when the answer is not one
+    match. Compared on OC1 (4 Dec 2026): 21 Arena and Arena Bravery matches had every number ArenaSweats uses the same as
+    the client's."""
+    status, raw, encoding, _ = sgp.get("/match-history-query/v1/products/lol/%s_%d/SUMMARY" % (platform, game_id))
+    body, _ = unpack(raw, encoding) if status == 200 else (None, "")
+    raw = None
+    try:
+        data = json.loads(body, object_pairs_hook=keep_records) if body is not None else None
+    except (ValueError, RecursionError):
+        data = None
+    info = as_dict(as_dict(data).get("json"))
+    return status, lcu_shape(info) if info.get("participants") else None
+
+
 class DirectRead:
     """Fast mode's way to read a match list (see Collector.direct_on): from the game's own match-history server (SGP)
     instead of the League client, which keeps every match it lists in its memory until it is closed (about 0.7 MB each on
     China's servers, so that lists stopped within an hour or so of League starting). On OC1 a list read from there took
-    none of League's memory (3 Dec 2026). The matches it finds are still fetched from the client one by one, which takes
-    none either.
+    none of League's memory (3 Dec 2026). The matches it finds are fetched from there too, one by one (see sgp_match).
 
     First it asks the client whether the player's match history is public, and reads nothing of one that is hidden or
     when the client does not say. Then the list of each of ARENA_QUEUES (Arena, Arena Bravery), a page of SGP_PAGE at a
@@ -1868,12 +1937,13 @@ class ListRead:
 
 
 class MatchFetch:
-    """One match to ask the client for in full."""
+    """One match to ask the client for in full (or, in fast mode, the game's match-history server: see sgp_match)."""
     kind, timeout = "match", LCU_SECONDS
 
     def __init__(self, game_id):
         self.game_id = game_id
         self.path = "/lol-match-history/v1/games/%d" % game_id
+        self.direct = False             # asked of the game's match-history server
 
 
 class Flights:
@@ -2527,6 +2597,7 @@ class Collector:
         self.direct_failures = 0           # reads that failed in a row
         self.direct_rest_until = float("-inf")     # lists come from the client until then (see DIRECT_REST)
         self.direct_said = False           # it has said that lists come from there (once a run)
+        self.sgp = None                    # that server, for the client in use (see direct_sgp)
         self.connected_at = now()          # when it connected to the client in use
         if server:
             server.fast = self.fast
@@ -3152,10 +3223,23 @@ class Collector:
             other.alone = False
         self.flying[self.flown] = job
         self.pace["most"] = max(self.pace["most"], len(self.flying))
-        self.flights.start(self.flown, lambda: lcu.get(path, timeout))
+        job.direct = isinstance(job, MatchFetch) and self.direct_on
+        if job.direct:          # (fast mode: from the game's match-history server, which takes none of League's memory)
+            sgp, platform, game_id = self.direct_sgp(), self.platform, job.game_id
+            self.flights.start(self.flown, lambda: sgp_match(sgp, platform, game_id))
+        else:
+            self.flights.start(self.flown, lambda: lcu.get(path, timeout))
         # In fast mode the gap runs from this start. At the normal pace it runs from the answer
         # (see answered), which is awaited first: only one request is on its way.
         self.next_allowed = self.now() + self.gap()
+
+    def direct_sgp(self):
+        """The game's match-history server for this account's server (see sgp_place), with the login of the client in
+        use."""
+        if self.sgp is None or self.sgp.lcu is not self.lcu:
+            host, port = sgp_place(self.platform, getattr(self.opts, "sgp_test_host", None))
+            self.sgp = Sgp(host, port, self.lcu)
+        return self.sgp
 
     def direct_waiting(self):
         """Whether a match list waits to be read from the game's match-history server, and none is on its way there."""
@@ -3174,8 +3258,7 @@ class Collector:
         if read is None:
             return
         self.todo.remove(read)
-        host, port = sgp_place(self.platform, getattr(self.opts, "sgp_test_host", None))
-        reader = DirectRead(Sgp(host, port, self.lcu), self.lcu, self.platform, read, busy=lambda: self.paused,
+        reader = DirectRead(self.direct_sgp(), self.lcu, self.platform, read, busy=lambda: self.paused,
                             sleep=self._sleep, clock=self.now)
         self.direct_read = read
         self.flights.start("list_direct", reader.run)
@@ -3234,7 +3317,7 @@ class Collector:
         seconds, new_trouble = self.now() - job.started, job.started >= self.failed_at
         # Did this answer let a waiting request go? Then more at once would be used.
         awaited = waiting and self.now() >= self.next_allowed and self.choose() is not None
-        data = self.answered(job.path, job.started, status, data, gone, flown=True)
+        data = self.answered(job.path, job.started, status, data, gone, flown=True, direct=job.direct)
         self.landings += 1
         if isinstance(job, MatchFetch):
             game, _ = self.check_game(job.game_id, self.platform, data)
@@ -3518,10 +3601,11 @@ class Collector:
             gone = error
         return self.answered(path, started, status, data, gone)
 
-    def answered(self, path, started, status, data, gone=None, flown=False):
+    def answered(self, path, started, status, data, gone=None, flown=False, direct=False):
         """Take in the answer to one match-history request, or its failure: after failures the next request
         waits longer and longer, and fast mode rests. Returns what the client sent, or None on failure.
-        `flown`: the request was one of those sent on their way by start_request."""
+        `flown`: the request was one of those sent on their way by start_request. `direct`: it went to the game's
+        match-history server (a match in fast mode, see sgp_match)."""
         ok = status == 200 and data is not None
         if ok:
             self.failures = 0
@@ -3532,7 +3616,9 @@ class Collector:
         if not ok and self.fast_on and (status == 429 or self.failures >= 3):
             self.fast_rest_until = self.now() + FAST_REST       # the client is pushing back: no fast mode for a while
             self.flight = 1
-            self.say("The League client is struggling, so fast mode rests for an hour (normal pace). "
+            self.say("The game's match-history server is struggling, so fast mode rests for an hour (normal pace). "
+                     "游戏的战绩服务器响应异常，快速模式暂停一小时（恢复正常速度）。" if direct else
+                     "The League client is struggling, so fast mode rests for an hour (normal pace). "
                      "客户端响应异常，快速模式暂停一小时（恢复正常速度）。")
         # After failures, wait longer and longer (3s, 6s, 12s ... up to MAX_BACKOFF).
         backoff = 0 if ok else min(MAX_BACKOFF, 3 * 2 ** min(self.failures - 1, 10))
@@ -3546,9 +3632,11 @@ class Collector:
         self.took = self.now() - started
         if ok and request_kind(path) == "match":
             self.pace_times["match"].append(self.took)
-            self.client_gave["matches"] += 1
+            self.pace["direct_matches"] += direct
+            self.client_gave["matches"] += not direct
         short = re.sub(PUUID, lambda found: found.group(0)[:8], path.split("/lol-match-history/v1/")[-1])
-        log.info("GET %s -> %s in %.2fs%s", short, gone or status, self.now() - started,
+        log.info("GET %s%s -> %s in %.2fs%s", "(match-history server) " if direct else "", short, gone or status,
+                 self.now() - started,
                  "" if ok else "  body: %.200s  (next wait +%ds)" % (data, backoff))
         if gone:
             raise gone
@@ -3871,7 +3959,8 @@ class Collector:
             most there were
           direct: match lists from the game's match-history server (see DirectRead): [1 when they come from there now,
             how many were read, hidden, failed, and stopped it for a while (DIRECT_REST), the pages read, and how many
-            read, the middle and a slow time of one in ms]
+            read, the middle and a slow time of one in ms]; direct_matches: matches fetched from there (see sgp_match;
+            they are in requests, failed, refused and match too)
           off: [seconds of collecting without match lists, because the League client or the PC was short of memory
             (paused is not in it); the limits that did it (see MemoryLimit): 1 the League client's, 2 the PC's, 3 both]
         And what may use up the PC's memory (Windows only, as far as Windows says; whole MB):
@@ -3909,7 +3998,8 @@ class Collector:
                   "off": [int(pace["off"]), sum(MemoryLimit.CODES[code] for code in self.limits_met)],
                   "direct": [int(self.direct_on), pace["direct_read"], pace["direct_hidden"], pace["direct_failed"],
                              pace["direct_unknown"] + pace["direct_no_login"] + pace["direct_refused"],
-                             pace["direct_pages"]] + answers(times["direct"])}
+                             pace["direct_pages"]] + answers(times["direct"]),
+                  "direct_matches": pace["direct_matches"]}
         watch, cpu = self.watch, time.process_time()
         if watch.memory:
             # (Not connected, and the client used last has ended: another one gave nothing yet.)

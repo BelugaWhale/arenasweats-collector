@@ -3276,16 +3276,18 @@ class DirectWithServer(WithServer):
     def asked_for(self):
         """The players whose matches were asked of the match-history server, and of those the ones read as a list
         (pages of 50 Arena matches, as DirectRead asks; fast mode's test asks so once, for one player)."""
-        players = [path.split("/player/")[1].split("/")[0] for path, _ in self.sgp.requests]
-        listed = [puuid for (path, _), puuid in zip(self.sgp.requests, players) if "&count=50&tag=q_1750" in path]
+        pages = [path for path, _ in self.sgp.requests if "/player/" in path]      # (not the matches asked for by id)
+        players = [path.split("/player/")[1].split("/")[0] for path in pages]
+        listed = [puuid for path, puuid in zip(pages, players) if "&count=50&tag=q_1750" in path]
         return set(players), listed
 
     def client_lists(self):
         return [path for _, path, _ in self.fake.requests if "/matches?" in path]
 
-    def test_fast_mode_reads_lists_there_but_never_a_hidden_history(self):
+    def test_fast_mode_reads_lists_and_matches_there_but_never_a_hidden_history(self):
         # Why: reading a hidden match history is what Tencent warned tools against; doing it could cost volunteers their
-        # accounts, and nothing else would show that it happens.
+        # accounts, and nothing else would show that it happens. And every match the League client gives fills its memory
+        # on China's servers until it crashes.
         hidden = set(self.fake.players[1:6])
         self.fake.hidden.update(hidden)
         for _ in range(8):                                  # Arena Bravery (Wednesdays) is a list of its own there
@@ -3298,6 +3300,12 @@ class DirectWithServer(WithServer):
         self.assertGreater(len(set(listed)), 10)
         self.assertEqual(len(self.client_lists()), 1)      # the client listed only its own account (to learn its server)
         self.assertEqual(self.server_ids(), self.fake.arena_ids())     # (the hidden players' matches are in others' lists)
+        self.assertEqual(self.fetched(), [])                # every match came from the match-history server, none from League
+        self.assertEqual(self.sgp.by_id, len(self.fake.arena_ids()))
+        later = ingest.clock() + ingest.HIDDEN_SECONDS - 3600       # a hidden list goes to nobody for a week
+        reported = self.db.execute("SELECT puuid, due_at FROM players WHERE fails > 0").fetchall()
+        self.assertTrue(reported)
+        self.assertEqual({puuid for puuid, due in reported if due > later}, {puuid for puuid, _ in reported} & hidden)
         self.assertIn("Fast mode reads match lists from the game's own match-history server", self.output.getvalue())
         for puuid in hidden:                                # each hidden list counted as a failed read, and nothing more
             if self.db.execute("SELECT 1 FROM players WHERE puuid = ?", (puuid,)).fetchone():
@@ -3308,6 +3316,8 @@ class DirectWithServer(WithServer):
         self.assertTrue(made.direct_on)
         pace = json.loads(self.db.execute("SELECT report FROM contributor_pace ORDER BY rowid DESC LIMIT 1").fetchone()[0])
         self.assertEqual(pace["direct"][0], 1)
+        self.assertGreaterEqual(sum(json.loads(row[0]).get("direct_matches", 0) for row in self.db.execute(
+            "SELECT report FROM contributor_pace")), 1)
 
     def test_lists_come_from_the_client_for_an_hour_when_it_does_not_say_whose_history_is_hidden(self):
         self.fake.privacy = False
@@ -3801,7 +3811,7 @@ class SeveralAtOnce(SlowAnswers):
         for report in reports:
             self.assertEqual(sorted(report), sorted(["seconds", "requests", "failed", "refused", "lists", "match",
                                                      "calls", "paused", "rested", "idle", "expired", "fast", "flight",
-                                                     "most", "off", "nomem", "direct"]))
+                                                     "most", "off", "nomem", "direct", "direct_matches"]))
             self.assertEqual(report["direct"], [0] * 9)                 # (no match lists from the match-history server)
             for name, value in report.items():
                 numbers = [value] if name not in ("lists", "match", "calls", "off", "nomem", "direct") else value
