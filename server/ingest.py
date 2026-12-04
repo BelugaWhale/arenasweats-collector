@@ -140,6 +140,7 @@ SAVED_COPY_PLACES = 10           # client's saved copy (measured: 0.02-0.15 s, a
 ANSWER_SECONDS = (1, 2, 5, 10, 20, 40, 80)      # size_days counts a client's answers by how long they took: up to these
 UNKNOWN_SPAN = 86400             # with no held match to tell when a list's matches were played, they count as a day's worth
 RETRY_SECONDS = 600              # first retry after a failed read; doubles each time
+HIDDEN_SECONDS = 7 * 86400       # a list whose player hid their match history (0.3.15 on asks) is handed out again after this
 MAX_INDEX = 1000                 # the furthest place in a list a report may name
 SETTLED_SECONDS = 2 * 86400      # a match this old that turns up in a list should be held by now (see seen_days)
 SEEN_MIN = 20                    # held_shares leaves out the days played that lists showed fewer matches of than this
@@ -684,7 +685,7 @@ def clean_report(report, now):
     direct = report.get("direct")
     if isinstance(direct, dict):
         oldest = direct.get("oldest")
-        cleaned["direct"] = {"end": direct.get("end") is True,
+        cleaned["direct"] = {"end": direct.get("end") is True, "hidden": direct.get("outcome") == "hidden",
                              "oldest": min(oldest, now * 1000) if is_int(oldest, 1, 2 ** 53) else 0}
     # A collector that reads a list as one block also says how many places it asked for, how many matches the client
     # listed (all modes), when the oldest of them was played, and how long the client took to answer. From 0.3.11 on,
@@ -777,7 +778,8 @@ def check_key():
 
 
 PACE_COUNTS = ("seconds", "requests", "failed", "refused", "paused", "rested", "idle", "expired", "fast", "flight", "most",
-               "new")     # (on Windows: the matches in "client" that no list had given since it connected to that client)
+               "new",     # (on Windows: the matches in "client" that no list had given since it connected to that client)
+               "direct_matches")      # (0.3.16 on) matches fetched from the game's match-history server
 PACE_GROUPS = {"match": 3, "calls": 3,    # each: [how many, the middle answer time, a slow one], in ms
                "off": 2,         # (after 0.3.11) [seconds of collecting without match lists, for want of memory; the limits
                                  # that did it: 1 LeagueClient's memory, 2 the PC's, 3 both]
@@ -1714,6 +1716,8 @@ def take_report(db, platform, now, season, report, reader):
         # (a copy is gone some time; when is not known). Nothing that was not read is marked as read. A client that
         # answered from its copy still holds one: it is not handed this list to read further back for a while.
         later = now + min(MAX_INTERVAL, RETRY_SECONDS * 2 ** min(fails, 10))
+        if report["direct"] and report["direct"]["hidden"]:
+            later = now + HIDDEN_SECONDS        # the player hid their match history: handed to nobody for a while
         db.execute("UPDATE players SET fails = fails + 1, due_at = ? WHERE platform = ? AND puuid = ?", (later,) + where)
         if saved:
             db.execute("UPDATE players SET reader = ?, reader_at = ? WHERE platform = ? AND puuid = ?",

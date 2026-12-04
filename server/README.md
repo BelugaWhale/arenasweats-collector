@@ -622,10 +622,16 @@ Trust covers what a match says, not its size or shape:
 
 From 0.3.15 a collector in fast mode reads its match lists from the game's own match-history server (SGP) instead of
 the League client, whose memory every list fills until League is closed, while `policy --direct` is on (collector.py,
-`DirectRead`). The matches it finds are still fetched from the client one by one.
+`DirectRead`). From 0.3.16 it fetches the matches it is handed from there too, one at a time by id
+(`/match-history-query/v1/products/lol/{PLATFORM}_{gameId}/SUMMARY`, at fast mode's pace), as each one the client gives
+also fills its memory on China's servers (about 0.8 MB). They are turned into the client's shape (`lcu_shape`: each
+player's numbers in `stats`, who played in `participantIdentities`); on OC1 every number ArenaSweats uses was the same as
+the client's for 21 Arena and Arena Bravery matches (4 Dec 2026), and the server's records also hold numbers the client's
+lack (such as `totalHealsOnTeammates`).
 
 - First it asks the client whether the player's match history is public
-  (`/lol-summoner/v2/summoners/puuid/{puuid}`, `privacy`). Nothing of a hidden one is read; its report says failed.
+  (`/lol-summoner/v2/summoners/puuid/{puuid}`, `privacy`). Nothing of a hidden one is read; its report says failed
+  (`direct.outcome` "hidden"), and the list then goes to nobody for 7 days (`HIDDEN_SECONDS`).
 - Then the player's Arena list and Arena Bravery list (queues 1750 and 1740: the server lists one queue at a time),
   each 50 a page from the latest, down to the date handed out, the list's end or 1,000 matches; one request at a time
   and at least 2 s apart, never while a game, queue or champion select is on.
@@ -635,7 +641,7 @@ the League client, whose memory every list fills until League is closed, while `
   League client keeps no copy of such a list, so it is not in `copies` or `repeats`.
 - When the server refuses (429, or the login twice), the client gives no login or does not say whether a history is
   hidden, or 3 reads in a row fail, it reads lists through the client again for an hour.
-- Its pace reports carry `direct` (see `PACE_GROUPS`).
+- Its pace reports carry `direct` (see `PACE_GROUPS`) and, from 0.3.16, `direct_matches`.
 
 The test below goes on as before.
 

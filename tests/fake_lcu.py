@@ -355,6 +355,7 @@ class FakeSgp:
         self.requests = []                    # (path, headers)
         self.fail = lambda path: None         # tests set this: (status, body) to answer with instead
         self.expire = 0                       # this many requests are answered "Jwt is expired" first
+        self.by_id = 0                        # requests for one match
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), SgpHandler)
         self.httpd.sgp = self
         self.port = self.httpd.server_address[1]
@@ -376,22 +377,37 @@ class FakeSgp:
             return self.reply(handler, forced[0], forced[1])
         url = urlparse(handler.path)
         query = parse_qs(url.query)
+        gzip_it = "gzip" in handler.headers.get("Accept-Encoding", "")
+        if "/player/" not in url.path:        # one match: /match-history-query/v1/products/lol/OC1_<id>/SUMMARY
+            self.by_id += 1
+            game_id = int(url.path.split("/")[-2].split("_")[1])
+            if game_id not in self.fake.games:
+                return self.reply(handler, 404, {"status": {"message": "Not Found", "status_code": 404}})
+            return self.reply(handler, 200, self.entry(game_id), gzip_it=gzip_it)
         puuid = url.path.split("/")[-2]
         ids = sorted(self.fake.history.get(puuid, []), key=lambda i: -self.fake.games[i]["gameCreation"])
         if "tag" in query:                    # a queue: q_1750 lists only the matches of queue 1750
             ids = [i for i in ids if "q_%d" % self.fake.games[i]["queueId"] == query["tag"][0]]
         start, count = int(query["startIndex"][0]), min(200, int(query["count"][0]))
-        games = []
-        for game_id in ids[start:start + count]:
-            game = self.fake.games[game_id]
-            players = [dict(participant, puuid=identity["player"]["puuid"], riotIdGameName="Someone")
-                       for participant, identity in zip(game["participants"], game["participantIdentities"])]
-            info = {name: game[name] for name in ("gameId", "gameCreation", "gameDuration", "gameMode", "queueId",
-                                                  "platformId", "gameVersion")}
-            games.append({"metadata": {"match_id": "%s_%d" % (game["platformId"], game_id), "participants":
-                                       [player["puuid"] for player in players], "tags": ["normal"]},
-                          "json": dict(info, participants=players, teams=[])})
-        return self.reply(handler, 200, {"games": games}, gzip_it="gzip" in handler.headers.get("Accept-Encoding", ""))
+        games = [self.entry(game_id) for game_id in ids[start:start + count]]
+        return self.reply(handler, 200, {"games": games}, gzip_it=gzip_it)
+
+    def entry(self, game_id):
+        """A match as this server gives it: each player's row flat, with who played (Match-V5), and the nested parts."""
+        game = self.fake.games[game_id]
+        players = []
+        for participant, identity in zip(game["participants"], game["participantIdentities"]):
+            row = dict(participant["stats"], participantId=participant["participantId"],
+                       championId=participant["championId"], teamId=participant["teamId"],
+                       puuid=identity["player"]["puuid"], riotIdGameName=identity["player"]["gameName"],
+                       riotIdTagline=identity["player"]["tagLine"], perks={"styles": [{"style": 8000}]},
+                       challenges={"kda": 2.5})
+            players.append(row)
+        info = {name: game[name] for name in ("gameId", "gameCreation", "gameDuration", "gameMode", "queueId",
+                                              "platformId", "gameVersion", "gameType", "mapId")}
+        return {"metadata": {"match_id": "%s_%d" % (game["platformId"], game_id), "participants":
+                             [player["puuid"] for player in players], "tags": ["normal"]},
+                "json": dict(info, participants=players, teams=[{"teamId": 100, "bans": []}])}
 
     @staticmethod
     def reply(handler, status, data, gzip_it=False):
