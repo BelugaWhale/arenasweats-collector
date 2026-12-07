@@ -622,7 +622,8 @@ From 0.3.15 a collector in fast mode reads its match lists from the game's own m
 the League client, whose memory every list fills until League is closed, while `policy --direct` is on (collector.py,
 `DirectRead`). From 0.3.16 it fetches the matches it is handed from there too, one at a time by id
 (`/match-history-query/v1/products/lol/{PLATFORM}_{gameId}/SUMMARY`, at fast mode's pace), as each one the client gives
-also fills its memory on China's servers (about 0.8 MB). They are turned into the client's shape (`lcu_shape`: each
+also fills its memory on China's servers (about 0.8 MB). From 0.3.17 it does both at the normal pace too (normal mode's
+League reached 17-55 GB on China's servers); only fast mode still tests the server (`Probe`). They are turned into the client's shape (`lcu_shape`: each
 player's numbers in `stats`, who played in `participantIdentities`); on OC1 every number ArenaSweats uses was the same as
 the client's for 21 Arena and Arena Bravery matches (4 Dec 2026), and the server's records also hold numbers the client's
 lack (such as `totalHealsOnTeammates`).

@@ -38,20 +38,20 @@ Windows may warn that the program is from an unknown publisher. Choose "More inf
   It starts with one request at a time and allows more only while the client keeps answering
   as quickly as before. Two failed requests within a hundred, or slower answers, mean fewer
   at once again. An answer of "too many requests", or three failures in a row, bring back
-  the normal pace for an hour.
-  Fast mode reads match lists and matches from the game's own match-history server, not the
-  client, which keeps all it gives in its memory until League is closed. It reads lists only of
-  players whose match history is public, one request at a time, at least two seconds apart;
-  matches at fast mode's pace above. When that server has trouble, fast mode goes at the normal
-  pace through the client for 5 minutes (an hour after "too many requests") and then tries it
-  again. It still never runs while you play: when you queue up it sends nothing more, and
-  drops the requests that are still on their way. ArenaSweats can
-  still slow it down, allow fewer requests at once or switch it off, but can never allow
-  more than four at once, or less than 0.2 seconds between them.
-- **Your account stays private.** It never reads or sends your password or login, except that fast
-  mode sends the login only to the game's own match-history server, to read match lists there. It sends
-  Arena match results, your player ID, which is already in your match records, and a
-  little about how it, League and your PC are running.
+  the normal pace for an hour. It still never runs while you play: when you queue up it sends
+  nothing more, and drops the requests that are still on their way. ArenaSweats can still slow
+  it down, allow fewer requests at once or switch it off, but can never allow more than four at
+  once, or less than 0.2 seconds between them.
+- **League's memory stays as it is.** Both the normal pace and fast mode read match lists and
+  matches from the game's own match-history server, not the client, which keeps all it gives in
+  its memory until League is closed. It reads lists only of players whose match history is
+  public, one request at a time, at least two seconds apart; matches at the pace above. When that
+  server has trouble, it reads through the client at the normal pace for 5 minutes (an hour
+  after "too many requests") and then tries it again. ArenaSweats can switch this off.
+- **Your account stays private.** It never reads or sends your password or login, except that it
+  sends the login only to the game's own match-history server, to read match lists and matches
+  there. It sends Arena match results, your player ID, which is already in your match records,
+  and a little about how it, League and your PC are running.
 - **Nothing to install.** No background service. Close the window and it stops. Delete its
   folder and it's gone. It runs as administrator only if you say yes when it asks (see
   below).

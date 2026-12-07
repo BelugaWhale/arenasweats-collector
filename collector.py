@@ -16,6 +16,9 @@ WHAT IT DOES
      whenever the client is slow to answer or fails. WARNING: Fast mode is
      experimental! Use it only on an account you don't mind losing. Do NOT use
      it on your important accounts!
+     From 0.3.17, at either pace, match lists and matches come from the
+     game's own match-history server instead, with the login League holds,
+     unless ArenaSweats switches that off (see DirectRead and sgp_match).
      Fast mode also tests the game's own match-history server in the
      background, once a run and again at most every 6 hours, unless
      ArenaSweats switches that off (see Probe): at most 6 requests, one at a
@@ -2647,10 +2650,11 @@ class Collector:
 
     @property
     def direct_on(self):
-        """Fast mode reads match lists from the game's own match-history server (see DirectRead): fast mode sets the
-        pace, ArenaSweats allows it (policy "direct"), it knows that server's host for this server (see sgp_place), and
-        it is not resting after trouble there (see DIRECT_REST). Only with ArenaSweats, not in a test run."""
-        return (self.fast_on and self.probe_allowed and self.server is not None and self.platform is not None
+        """Match lists and matches come from the game's own match-history server (see DirectRead and sgp_match), at
+        either pace (from 0.3.17; before, in fast mode only): ArenaSweats allows it (policy "direct"), it knows that
+        server's host for this server (see sgp_place), and it is not resting after trouble there (see DIRECT_REST).
+        Only with ArenaSweats, not in a test run."""
+        return (self.probe_allowed and self.server is not None and self.platform is not None
                 and self.now() >= self.direct_rest_until
                 and sgp_place(self.platform, getattr(self.opts, "sgp_test_host", None)) is not None)
 
@@ -3239,7 +3243,7 @@ class Collector:
         self.flying[self.flown] = job
         self.pace["most"] = max(self.pace["most"], len(self.flying))
         job.direct = isinstance(job, MatchFetch) and self.direct_on
-        if job.direct:          # (fast mode: from the game's match-history server, which takes none of League's memory)
+        if job.direct:          # (from the game's match-history server, which takes none of League's memory)
             sgp, platform, game_id = self.direct_sgp(), self.platform, job.game_id
             self.flights.start(self.flown, lambda: sgp_match(sgp, platform, game_id))
         else:
@@ -3262,7 +3266,7 @@ class Collector:
                 and any(isinstance(job, ListRead) for job in self.todo))
 
     def start_direct(self):
-        """Fast mode: send the next match list in the queue to be read from the game's match-history server (see
+        """Send the next match list in the queue to be read from the game's match-history server (see
         DirectRead), in a thread of its own, while the client goes on with the matches. One at a time, SGP_GAP or more
         after the last one ended, and not while fast mode's test of that server runs (see maybe_probe)."""
         if (not self.direct_waiting() or self.now() < self.direct_next
@@ -3317,15 +3321,17 @@ class Collector:
             seconds = max(DIRECT_REFUSED_REST, min(result["wait"], 6 * 3600)) if outcome == "refused" else DIRECT_REST
             self.direct_rest_until = self.now() + seconds
             self.direct_failures = 0
-            self.say(both("Fast mode cannot read from the game's match-history server right now (%s), so for %d "
-                          "minutes it collects at the normal pace, through the League client."
-                          % (outcome.replace("_", " "), seconds // 60),
-                          "快速模式暂时无法从游戏的战绩服务器读取（%s），%d 分钟内改为以正常速度通过客户端收集。"
-                          % (outcome, seconds // 60)))
+            self.say(both("The game's match-history server cannot be read right now (%s), so for %d minutes the "
+                          "collector reads through the League client%s." % (outcome.replace("_", " "), seconds // 60,
+                                                                           ", at the normal pace" if self.fast else ""),
+                          "暂时无法从游戏的战绩服务器读取（%s），%d 分钟内改为%s通过客户端读取。"
+                          % (outcome, seconds // 60, "以正常速度" if self.fast else "")))
         elif outcome == "read" and not self.direct_said:
             self.direct_said = True
-            self.say(both("Fast mode reads match lists from the game's own match-history server, which takes none of "
-                          "League's memory.", "快速模式从游戏自己的战绩服务器读取对局列表，不占用客户端的内存。"))
+            self.say(both("Match lists and matches now come from the game's own match-history server, with the login "
+                          "League holds (never your password). This takes none of League's memory.",
+                          "对局列表和对局现在使用客户端持有的登录凭证（从不读取你的密码）从游戏自己的战绩服务器读取，"
+                          "不占用客户端的内存。"))
 
     def landed(self, job, answer, waiting):
         """Take in the answer to a request that was on its way: a match, or a match list. `waiting`: a
@@ -3437,7 +3443,7 @@ class Collector:
             return lists <= 2 * FAST_LISTS and (matches <= FAST_AHEAD or (
                 not self.lists_stopped and matches <= MAX_WORK_GAMES and len(held) < FAST_LISTS // 2
                 and sum(read.count for read in held) < FAST_PLACES // 2))
-        return not self.todo and not self.flying and self.sending is None
+        return not self.todo and not self.flying and self.direct_read is None and self.sending is None
 
     def work_request(self, more=True):
         """What a request for work says: the match-list reports that are waiting, whether more work is wanted,

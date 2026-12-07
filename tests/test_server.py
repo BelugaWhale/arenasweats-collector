@@ -3254,13 +3254,15 @@ class DirectWithServer(WithServer):
             self.assertNotIn(puuid, stored)
         self.assertGreater(made.probe_at, float("-inf"))
 
-    def test_never_in_normal_mode_nor_when_switched_off_and_an_older_endpoint_changes_nothing(self):
-        self.run_collector(minutes=10, server=self.server())
-        self.assertEqual(self.sgp.requests, [])
+    def test_never_when_switched_off_tested_only_in_fast_mode_and_an_older_endpoint_changes_nothing(self):
         self.admin("policy", "--direct", "off")
+        self.run_collector(minutes=10, server=self.server())
         self.run_collector(minutes=10, server=self.server(), fast=True)
         self.assertEqual(self.sgp.requests, [])
         self.admin("policy", "--direct", "on")
+        self.run_collector(minutes=10, server=self.server())             # normal mode never tests the server
+        self.assertFalse([path for path, _ in self.sgp.requests if "&count=20" in path])
+        self.sgp.requests.clear()
         handed = ingest.app.view_functions["direct"]            # an endpoint before 0.3.14 has no /v1/direct
         self.addCleanup(ingest.app.view_functions.__setitem__, "direct", handed)
         ingest.app.view_functions["direct"] = lambda: ingest.fail(404, "not found")
@@ -3306,7 +3308,7 @@ class DirectWithServer(WithServer):
         reported = self.db.execute("SELECT puuid, due_at FROM players WHERE fails > 0").fetchall()
         self.assertTrue(reported)
         self.assertEqual({puuid for puuid, due in reported if due > later}, {puuid for puuid, _ in reported} & hidden)
-        self.assertIn("Fast mode reads match lists from the game's own match-history server", self.output.getvalue())
+        self.assertIn("Match lists and matches now come from the game's own match-history server", self.output.getvalue())
         for puuid in hidden:                                # each hidden list counted as a failed read, and nothing more
             if self.db.execute("SELECT 1 FROM players WHERE puuid = ?", (puuid,)).fetchone():
                 self.assertEqual(self.db.execute("SELECT checked_at FROM players WHERE puuid = ?", (puuid,)).fetchone(),
@@ -3319,13 +3321,24 @@ class DirectWithServer(WithServer):
         self.assertGreaterEqual(sum(json.loads(row[0]).get("direct_matches", 0) for row in self.db.execute(
             "SELECT report FROM contributor_pace")), 1)
 
+    def test_normal_mode_reads_lists_and_matches_there_too(self):
+        # Why: at the normal pace through the client, League grew to 17-55 GB on China's servers (0.3.16).
+        made = self.run_collector(minutes=30, server=self.server())
+        self.assertFalse(made.fast_on)
+        self.assertTrue(made.direct_on)
+        self.assertEqual(len(self.client_lists()), 1)      # the client listed only its own account (to learn its server)
+        self.assertEqual(self.fetched(), [])                # and fetched no match: all came from the match-history server
+        self.assertEqual(self.server_ids(), self.fake.arena_ids())
+        self.assertFalse([path for path, _ in self.sgp.requests if "startIndex=0&count=20" in path])   # (no fast test)
+        self.assertIn("Match lists and matches now come from the game's own match-history server", self.output.getvalue())
+
     def test_normal_pace_for_5_minutes_when_it_does_not_say_whose_history_is_hidden(self):
         # A fast-pace fallback through the client grew League by 8-13 GB on China's servers (0.3.16).
         self.fake.privacy = False
         made = self.run_collector(minutes=12, server=self.server(), fast=True)
         self.assertEqual(self.asked_for()[0], {self.fake.me})       # (fast mode's test asks about this account only)
         self.assertGreater(len(self.client_lists()), 5)
-        self.assertIn("(unknown), so for 5 minutes it collects at the normal pace, through the League client",
+        self.assertIn("(unknown), so for 5 minutes the collector reads through the League client, at the normal pace",
                       self.output.getvalue())
         times = [at for _, path, at in self.fake.requests                 # (not this account's own, at the start)
                  if ("/matches?" in path and self.fake.me not in path) or "/v1/games/" in path]
@@ -3337,7 +3350,8 @@ class DirectWithServer(WithServer):
         made = self.run_collector(minutes=10, server=self.server(), fast=True)
         self.assertEqual(len(self.asked_for()[1]), 2)       # fast mode's test, then one list: both refused
         self.assertGreater(len(self.client_lists()), 5)
-        self.assertIn("(refused), so for 60 minutes it collects at the normal pace", self.output.getvalue())
+        self.assertIn("(refused), so for 60 minutes the collector reads through the League client, at the normal pace",
+                      self.output.getvalue())
         self.assertNotIn("Unexpected error", self.output.getvalue())
         self.assertFalse(made.direct_on)
         self.assertEqual(self.server_ids(), self.fake.arena_ids())
