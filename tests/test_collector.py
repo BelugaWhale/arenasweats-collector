@@ -1188,9 +1188,9 @@ class Direct(DirectCase):
         self.assertEqual(len(asked), collector.PROBE_REQUESTS)
         gaps = [b - a for a, b in zip(self.asked_at, self.asked_at[1:])]
         self.assertGreaterEqual(min(gaps), collector.SGP_GAP)
-        for _, headers in self.sgp.requests:            # the token goes to the match-history server, saying who asks
+        for _, headers in self.sgp.requests:            # the token goes to the match-history server, with League's label
             self.assertEqual(headers["Authorization"], "Bearer " + self.fake.access_token)
-            self.assertTrue(headers["User-Agent"].startswith("ArenaSweatsCollector/" + collector.VERSION))
+            self.assertEqual(headers["User-Agent"], "LeagueOfLegendsClient/16.23.843.1362 (rcp-be-lol-match-history)")
         for method, path, _ in self.fake.requests:      # and the League client is only read, at allowed addresses
             self.assertEqual(method, "GET")
             self.assertTrue(any(p.fullmatch(path) for p in collector.LCU_ALLOWED), path)

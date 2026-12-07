@@ -3323,20 +3323,25 @@ class DirectWithServer(WithServer):
         self.assertGreaterEqual(sum(json.loads(row[0]).get("direct_matches", 0) for row in self.db.execute(
             "SELECT report FROM contributor_pace")), 1)
 
-    def test_lists_come_from_the_client_for_an_hour_when_it_does_not_say_whose_history_is_hidden(self):
+    def test_normal_pace_for_5_minutes_when_it_does_not_say_whose_history_is_hidden(self):
+        # A fast-pace fallback through the client grew League by 8-13 GB on China's servers (0.3.16).
         self.fake.privacy = False
-        made = self.run_collector(minutes=10, server=self.server(), fast=True)
+        made = self.run_collector(minutes=12, server=self.server(), fast=True)
         self.assertEqual(self.asked_for()[0], {self.fake.me})       # (fast mode's test asks about this account only)
         self.assertGreater(len(self.client_lists()), 5)
-        self.assertIn("(unknown), so for an hour it reads them through the League client", self.output.getvalue())
-        self.assertFalse(made.direct_on)
+        self.assertIn("(unknown), so for 5 minutes it collects at the normal pace, through the League client",
+                      self.output.getvalue())
+        times = [at for _, path, at in self.fake.requests                 # (not this account's own, at the start)
+                 if ("/matches?" in path and self.fake.me not in path) or "/v1/games/" in path]
+        self.assertGreaterEqual(min(b - a for a, b in zip(times, times[1:])), collector.MIN_DELAY)
+        self.assertTrue(made.direct_on)     # and 5 minutes later, fast mode again (here with no lists left by then)
 
-    def test_lists_come_from_the_client_for_an_hour_when_the_server_says_too_many_requests(self):
+    def test_normal_pace_for_an_hour_when_the_server_says_too_many_requests(self):
         self.sgp.fail = lambda path: (429, {"status": {"message": "Too Many Requests"}}) if "count=50" in path else None
         made = self.run_collector(minutes=10, server=self.server(), fast=True)
         self.assertEqual(len(self.asked_for()[1]), 2)       # fast mode's test, then one list: both refused
         self.assertGreater(len(self.client_lists()), 5)
-        self.assertIn("(refused), so for an hour", self.output.getvalue())
+        self.assertIn("(refused), so for 60 minutes it collects at the normal pace", self.output.getvalue())
         self.assertNotIn("Unexpected error", self.output.getvalue())
         self.assertFalse(made.direct_on)
         self.assertEqual(self.server_ids(), self.fake.arena_ids())
