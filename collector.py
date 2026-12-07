@@ -116,7 +116,7 @@ import zipfile
 import zlib
 from collections import Counter, deque, namedtuple
 
-VERSION = "0.3.16"
+VERSION = "0.3.17"
 DEFAULT_SERVER = "https://arenasweats.lol/collector"   # where matches go unless told otherwise
 KEY_RE = re.compile(r"as_[A-Za-z0-9_-]{20,100}")
 
@@ -208,8 +208,10 @@ SGP_PAGE = 50          # the most matches asked for in one request
 ARENA_QUEUES = (1750, 1740)     # Arena's queue since patch 16.20 (6 teams of 3) and Arena Bravery's (Wednesdays): the
                        # server lists one queue at a time (tag q_1750). (1700, the earlier Arena, gave none on HN10.)
 DIRECT_PAGES = 20      # the most pages one match list read from there takes (1,000 Arena matches)
-DIRECT_REST = 3600     # match lists come from the League client again for this long after that server refused (429), the
-                       # client gave no login or did not say whether a history is public, or 3 reads in a row failed
+DIRECT_REST = 300      # fast mode goes at the normal pace, through the League client, for this long after the client
+                       # gave no login or version or did not say whether a history is public, or 3 reads in a row
+                       # failed on the game's match-history server;
+DIRECT_REFUSED_REST = 3600     # and this long (or as long as it asks, up to 6 hours) after that server refused (429)
 PROBE_REQUESTS = 6     # the most requests one test sends,
 SGP_GAP = 2.0          # one at a time, each at least this many seconds after the last one's answer
 SGP_REST = 60          # after an answer that says busy (429, 5xx) or none, the next waits this long (twice as long after
@@ -219,7 +221,8 @@ PROBE_WAIT = 600       # a test waits up to this long after connecting for a lis
                        # of that player's too), then goes without
 SGP_SECONDS = 30       # longest wait for an answer
 MAX_SGP_BYTES = 32 * 1024 * 1024    # largest answer read, unpacked (a page of 50 Arena matches: about 9-11 MB)
-SGP_AGENT = "ArenaSweatsCollector/%s (+https://github.com/BelugaWhale/arenasweats-collector)" % VERSION   # it says who asks
+SGP_AGENT = "LeagueOfLegendsClient/%s (rcp-be-lol-match-history)"   # League's own, on the client's version (see Sgp)
+CLIENT_VERSION_RE = re.compile(r"[0-9]{1,4}(\.[0-9]{1,12}){1,3}")     # 16.23.843.1362
 
 # Client states in which collection is allowed: the client is open and you are not in a match: on its home screen,
 # in a lobby, or on the post-game screen after a match (EndOfGame, where a client left after a game stays for
@@ -265,6 +268,7 @@ LCU_ALLOWED = [re.compile(p) for p in (
     r"/lol-gameflow/v1/gameflow-phase",       # are you in a game / queue / lobby?
     r"/lol-summoner/v1/current-summoner",     # which account is logged in (to start from)
     r"/riotclient/region-locale",             # which region (written to the log; fast mode's test sends it)
+    r"/system/v1/builds",                     # the client's version (fast mode only: see Sgp)
     r"/lol-match-history/v1/products/lol/" + PUUID + r"/matches\?begIndex=\d{1,4}&endIndex=\d{1,4}",
     r"/lol-match-history/v1/games/\d{1,20}",
     # Fast mode only (see DirectRead and Probe): the login token League holds, read right before each request to the
@@ -387,19 +391,28 @@ class Sgp:
     It needs the login League holds: the token from the client's /entitlements/v1/token, read right before each request
     and sent with it to this host only. It is never kept, written down, shown or sent anywhere else. The host's
     certificate and name are checked, and no proxy or redirect is used, so the request goes to this host and nowhere
-    else. Its user agent says that it is this collector."""
+    else. Its user agent is the one League sends with its own match-history requests (SGP_AGENT), on the version of the
+    client in use, read once from the client's /system/v1/builds."""
     scheme = "https"
 
     def __init__(self, host, port, lcu):
         self.host, self.port, self.lcu = host, port, lcu
+        self.agent = None
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
                                                   urllib.request.HTTPSHandler(context=https_context()), NoRedirect())
 
     def get(self, path):
         """GET one allowed path. Returns (status, the body as sent (MAX_SGP_BYTES + 1 at most), its Content-Encoding,
-        the seconds it asks us to wait (Retry-After)). Status 0: no answer; 1: the client gave no token."""
+        the seconds it asks us to wait (Retry-After)). Status 0: no answer; 1: the client gave no token or version."""
         if not SGP_ALLOWED.fullmatch(path):
             raise ValueError("refused: not the one request allowed: " + path)
+        if self.agent is None:
+            status, data = self.lcu.get("/system/v1/builds", timeout=10)
+            version = as_dict(data).get("version") if status == 200 else None
+            found = CLIENT_VERSION_RE.search(version) if isinstance(version, str) else None
+            if found is None:
+                return 1, b"", "", 0
+            self.agent = SGP_AGENT % found.group(0)
         status, data = self.lcu.get("/entitlements/v1/token", timeout=10)
         token = as_dict(data).get("accessToken") if status == 200 else None
         data = None
@@ -407,7 +420,7 @@ class Sgp:
             return 1, b"", "", 0
         request = urllib.request.Request("%s://%s:%d%s" % (self.scheme, self.host, self.port, path), method="GET", headers={
             "Authorization": "Bearer " + token, "Accept": "application/json", "Accept-Encoding": "gzip",
-            "User-Agent": SGP_AGENT})
+            "User-Agent": self.agent})
         token = None
         try:
             try:
@@ -2595,7 +2608,7 @@ class Collector:
         self.direct_read = None            # the list being read there (one at a time)
         self.direct_next = float("-inf")   # the earliest start of the next one
         self.direct_failures = 0           # reads that failed in a row
-        self.direct_rest_until = float("-inf")     # lists come from the client until then (see DIRECT_REST)
+        self.direct_rest_until = float("-inf")     # the normal pace, through the client, until then (see DIRECT_REST)
         self.direct_said = False           # it has said that lists come from there (once a run)
         self.sgp = None                    # that server, for the client in use (see direct_sgp)
         self.connected_at = now()          # when it connected to the client in use
@@ -2626,9 +2639,11 @@ class Collector:
     # -- small helpers -------------------------------------------------------
     @property
     def fast_on(self):
-        """Fast mode sets the pace now: the user turned it on, ArenaSweats allows it, and the client
-        has not pushed back lately."""
-        return self.fast and self.fast_allowed and self.now() >= self.fast_rest_until
+        """Fast mode sets the pace now: the user turned it on, ArenaSweats allows it, the client has not
+        pushed back lately, and the game's match-history server is not resting after trouble (see
+        DIRECT_REST): at the fast pace through the client, League's memory would grow."""
+        return (self.fast and self.fast_allowed and self.now() >= self.fast_rest_until
+                and self.now() >= self.direct_rest_until)
 
     @property
     def direct_on(self):
@@ -3033,7 +3048,7 @@ class Collector:
             self.pace["idle"] += self.now() - began
         if off:
             self.pace["off"] += self.now() - began
-        if self.fast and self.fast_allowed and self.now() < self.fast_rest_until:
+        if self.fast and self.fast_allowed and self.now() < max(self.fast_rest_until, self.direct_rest_until):
             self.pace["rested"] += self.now() - began
 
     def maybe_probe(self):
@@ -3266,10 +3281,10 @@ class Collector:
     def direct_landed(self, result):
         """Take in a match list read from the game's match-history server (see DirectRead) and report it. One that was
         not read because you began to play or the client went away goes back to the front of the queue, unreported.
-        After the server refused, the client gave no login or did not say whether a history is hidden, or 3 reads in a
-        row failed, lists come from the League client again for DIRECT_REST: then the list goes back to the queue for
-        it (one that failed is reported, and handed out again later). A hidden history is reported as failed, with
-        nothing read of it."""
+        After the server refused, the client gave no login or version or did not say whether a history is hidden, or 3
+        reads in a row failed, fast mode goes at the normal pace through the League client for DIRECT_REST (after a
+        refusal, DIRECT_REFUSED_REST): then the list goes back to the queue for it (one that failed is reported, and
+        handed out again later). A hidden history is reported as failed, with nothing read of it."""
         read, self.direct_read = self.direct_read, None
         outcome = result["outcome"]
         log.info("match list of %s from the game's match-history server: %s, %d pages, %d Arena matches listed, "
@@ -3299,11 +3314,14 @@ class Collector:
         self.direct_next = self.now() + max(SGP_GAP, min(result["wait"], 300),
                                             SGP_REST * 2 ** (self.direct_failures - 1) if self.direct_failures else 0)
         if rest:
-            self.direct_rest_until = self.now() + max(DIRECT_REST, min(result["wait"], 6 * 3600))
+            seconds = max(DIRECT_REFUSED_REST, min(result["wait"], 6 * 3600)) if outcome == "refused" else DIRECT_REST
+            self.direct_rest_until = self.now() + seconds
             self.direct_failures = 0
-            self.say(both("Fast mode cannot read match lists from the game's match-history server right now (%s), so "
-                          "for an hour it reads them through the League client." % outcome.replace("_", " "),
-                          "快速模式暂时无法从游戏的战绩服务器读取对局列表（%s），一小时内改为通过客户端读取。" % outcome))
+            self.say(both("Fast mode cannot read from the game's match-history server right now (%s), so for %d "
+                          "minutes it collects at the normal pace, through the League client."
+                          % (outcome.replace("_", " "), seconds // 60),
+                          "快速模式暂时无法从游戏的战绩服务器读取（%s），%d 分钟内改为以正常速度通过客户端收集。"
+                          % (outcome, seconds // 60)))
         elif outcome == "read" and not self.direct_said:
             self.direct_said = True
             self.say(both("Fast mode reads match lists from the game's own match-history server, which takes none of "

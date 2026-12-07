@@ -638,7 +638,9 @@ lack (such as `totalHealsOnTeammates`).
   start (`back` 1) when the oldest says so or the list ended, otherwise `back` 2, and ends its deeper windows. A
   League client keeps no copy of such a list, so it is not in `copies` or `repeats`.
 - When the server refuses (429, or the login twice), the client gives no login or does not say whether a history is
-  hidden, or 3 reads in a row fail, it reads lists through the client again for an hour.
+  hidden, or 3 reads in a row fail, it reads lists through the client again for an hour. From 0.3.17 it goes at the
+  normal pace meanwhile (at fast mode's pace through the client, League grew by 8-13 GB on China's servers), and only
+  for 5 minutes (`DIRECT_REST`), or an hour after a 429 (`DIRECT_REFUSED_REST`).
 - Its pace reports carry `direct` (see `PACE_GROUPS`) and, from 0.3.16, `direct_matches`.
 
 The test below goes on as before.

@@ -303,6 +303,9 @@ class FakeClient:
             return self.reply(handler, 200, summoner)
         if url.path == "/riotclient/region-locale":
             return self.reply(handler, 200, {"locale": "en_AU", "region": self.platform, "webRegion": "oce"})
+        if url.path == "/system/v1/builds":
+            return self.reply(handler, 200, {"branch": "releases/16.23", "gameBranch": "16.23",
+                                             "version": "16.23.843.1362+branch.releases-16-23.content.release"})
         if url.path == "/entitlements/v1/token":
             return self.reply(handler, 200, {"accessToken": self.access_token, "token": "entitlements-" + self.token,
                                              "subject": self.me, "issuer": "https://entitlements.auth.riotgames.com",

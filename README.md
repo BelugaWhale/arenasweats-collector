@@ -42,8 +42,10 @@ Windows may warn that the program is from an unknown publisher. Choose "More inf
   Fast mode reads match lists and matches from the game's own match-history server, not the
   client, which keeps all it gives in its memory until League is closed. It reads lists only of
   players whose match history is public, one request at a time, at least two seconds apart;
-  matches at fast mode's pace above. It still never runs while you play: when you queue up it
-  sends nothing more, and drops the requests that are still on their way. ArenaSweats can
+  matches at fast mode's pace above. When that server has trouble, fast mode goes at the normal
+  pace through the client for 5 minutes (an hour after "too many requests") and then tries it
+  again. It still never runs while you play: when you queue up it sends nothing more, and
+  drops the requests that are still on their way. ArenaSweats can
   still slow it down, allow fewer requests at once or switch it off, but can never allow
   more than four at once, or less than 0.2 seconds between them.
 - **Your account stays private.** It never reads or sends your password or login, except that fast
