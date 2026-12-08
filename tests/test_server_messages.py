@@ -23,8 +23,8 @@ class MessagesCase(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         os.environ["INGEST_DB"] = os.path.join(self.tmp.name, "ingest.db")
         self.addCleanup(os.environ.pop, "INGEST_DB", None)
-        os.environ["COLLECTOR_ADMIN_TOKEN"] = TOKEN
-        self.addCleanup(os.environ.pop, "COLLECTOR_ADMIN_TOKEN", None)
+        self.token_file = os.path.join(self.tmp.name, "admin-token")
+        self.set_token(TOKEN)
         ingest.recent.clear()
         ingest.seen_written.clear()
         self.now = 1796000000.0                      # the server's clock, moved by hand in these tests
@@ -33,6 +33,14 @@ class MessagesCase(unittest.TestCase):
         self.client = ingest.app.test_client()
         self.names = {}
         self.alice = self.add_key("alice")
+
+    def set_token(self, token):
+        """The admin token, as the file beside the database holds it (None: no file)."""
+        if token is None:
+            os.remove(self.token_file)
+        else:
+            with open(self.token_file, "w", encoding="utf-8") as file:
+                file.write(token + "\n")
 
     def add_key(self, name):
         """A new install, signed up as collectors do (at the server's clock), known here as `name`."""
@@ -83,12 +91,12 @@ class AdminAccess(MessagesCase):
         self.assertEqual(self.as_admin("GET", "/admin/v1/messages?after=0").status_code, 200)
         self.assertEqual(self.as_admin("GET", "/v1/messages").status_code, 401)       # the token is no install's key
         self.assertEqual(self.as_admin("GET", "/v1/me").status_code, 401)
-        os.environ["COLLECTOR_ADMIN_TOKEN"] = "short"
+        self.set_token("short")
         self.assertEqual(self.as_admin("GET", "/admin/v1/messages?after=0", token="short").status_code, 503)
-        del os.environ["COLLECTOR_ADMIN_TOKEN"]
+        self.set_token(None)
         off = self.as_admin("GET", "/admin/v1/messages?after=0", token="")
         self.assertEqual((off.status_code, off.get_json()["error"]),
-                         (503, "the admin API is off: COLLECTOR_ADMIN_TOKEN is not set"))
+                         (503, "the admin API is off: there is no admin-token file"))
         # Every admin route is under /admin/, so check_key sees all of them.
         self.assertEqual([rule.rule for rule in ingest.app.url_map.iter_rules() if "admin" in rule.endpoint],
                          [rule.rule for rule in ingest.app.url_map.iter_rules() if rule.rule.startswith("/admin/")])
