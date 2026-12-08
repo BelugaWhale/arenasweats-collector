@@ -93,6 +93,8 @@ ENTRY_MIN = 1000                 # MB for each new match is only worked out from
 SAME_START_SECONDS = 600         # reports of one LeagueClient put its start at most this far apart (they come minutes late)
 
 ARENA_MODES = {"CHERRY"}
+ARENA_QUEUE = 1750               # Arena's queue (since patch 16.20). Collectors from 0.3.17 on also send Arena Bravery's (1740),
+                                 # which is CHERRY too: held, but not counted as held of the season (see held_since)
 DEFAULT_SEASON_START = "2026-10-09"   # UTC. Change with: ingest.py policy --season-start YYYY-MM-DD
 DEFAULT_FAST_DELAY = 0.2         # fast mode's shortest gap between requests, s. Change with: policy --fast-delay S
                                  # (collectors up to 0.3.8 never go under their own 0.4 s, 0.3.9 and later 0.2 s)
@@ -424,6 +426,12 @@ CREATE TABLE IF NOT EXISTS messages(
     id INTEGER PRIMARY KEY AUTOINCREMENT, contributor_id INTEGER, at INTEGER NOT NULL, from_us INTEGER NOT NULL,
     text TEXT NOT NULL, log TEXT);
 CREATE INDEX IF NOT EXISTS messages_by_install ON messages(contributor_id, id);
+-- The held matches of another queue than Arena's (ARENA_QUEUE): Arena Bravery's (1740), or none named. Filled as they
+-- arrive (see `games`); `ingest.py queues` adds those received before this table was. Arena's shares of games were
+-- measured when no other queue was collected, so these do not count as held (see held_since); they still show where the
+-- match ids stood (see season_held), as on the website.
+CREATE TABLE IF NOT EXISTS other_queues(
+    platform TEXT NOT NULL, game_id INTEGER NOT NULL, queue INTEGER, PRIMARY KEY(platform, game_id)) WITHOUT ROWID;
 """
 
 
@@ -1104,10 +1112,20 @@ def first_and_last(db, platform, since):
 
 
 def held_since(db, platform, season):
-    """Matches held of a server that were played since `season` (ms), counted from the index alone."""
+    """Arena matches (ARENA_QUEUE) held of a server that were played since `season` (ms), counted from the indexes alone:
+    the matches held, less those of other queues (see other_queues)."""
     ends = first_and_last(db, platform, season)
-    return db.execute("SELECT COUNT(*) FROM games WHERE platform = ? AND game_id >= ?",
-                      (platform, ends[0][0])).fetchone()[0] if ends else 0
+    if ends is None:
+        return 0
+    return db.execute("SELECT (SELECT COUNT(*) FROM games WHERE platform = :platform AND game_id >= :first) - "
+                      "(SELECT COUNT(*) FROM other_queues WHERE platform = :platform AND game_id >= :first)",
+                      {"platform": platform, "first": ends[0][0]}).fetchone()[0]
+
+
+def queue_of(game):
+    """A match record's queue (queueId), or None when it names none."""
+    queue = game.get("queueId")
+    return queue if is_int(queue, 0, 2 ** 31) else None
 
 
 def shares_fingerprint():
@@ -1434,14 +1452,14 @@ def games():
             rejected.append({"gameId": game_id if is_int(game_id, 0, 2 ** 53) else None, "reason": reason})
             continue
         ready.append((game["platformId"], game["gameId"], game["gameCreation"], human_players(game),
-                      zlib.compress(payload)))
+                      zlib.compress(payload), queue_of(game)))
     db.execute("BEGIN IMMEDIATE")       # one writer at a time, one transaction for the whole batch
     with db:
         today = db.execute("SELECT COUNT(*) FROM games WHERE contributor_id = ? AND received_at > ?",
                            (g.contributor, now - 86400)).fetchone()[0]
         if today + len(batch) > GAMES_PER_DAY:      # refuse the whole batch, so the collector keeps it and waits
             return fail(429, "daily limit reached", **{"Retry-After": "3600"})
-        for platform, game_id, created, players, packed in ready:
+        for platform, game_id, created, players, packed, queue in ready:
             key = (platform, game_id)
             db.execute("DELETE FROM wanted WHERE platform = ? AND game_id = ?", key)
             if created < rules["season_start"]:
@@ -1453,6 +1471,8 @@ def games():
                 duplicates += 1         # already held: the first copy stays
                 continue
             accepted += 1
+            if queue != ARENA_QUEUE:
+                db.execute("INSERT INTO other_queues VALUES(?, ?, ?)", key + (queue,))
             # Everyone in the match becomes a player whose list is worth reading. Of the players not read
             # yet, the ones in the most held matches are read first (see `work`).
             db.executemany("""
@@ -2790,9 +2810,31 @@ def cmd_purge(db, args):
             return
         db.execute("INSERT OR IGNORE INTO wanted(platform, game_id) SELECT platform, game_id FROM games "
                    "WHERE contributor_id = ?", who)
+        db.execute("DELETE FROM other_queues WHERE (platform, game_id) IN (SELECT platform, game_id FROM games "
+                   "WHERE contributor_id = ?)", who)
         removed = db.execute("DELETE FROM games WHERE contributor_id = ?", who).rowcount
         db.execute("DELETE FROM contributor_days WHERE contributor_id = ?", who)
     print("Removed %d matches that %s sent. They will be fetched again by other collectors." % (removed, args.name))
+
+
+def cmd_queues(db, _args):
+    """Add to other_queues the held matches of another queue than Arena's that arrived before it was there, from the
+    records still held here (each record is emptied KEEP_SHIPPED_DAYS after the rankings server confirmed it), then
+    show how many of each queue are held. Running it again changes nothing."""
+    checked, found = 0, []
+    for platform, game_id, payload in db.execute("SELECT platform, game_id, payload FROM games WHERE length(payload) > 0"):
+        checked += 1
+        queue = queue_of(json.loads(zlib.decompress(payload)))
+        if queue != ARENA_QUEUE:
+            found.append((platform, game_id, queue))
+    with db:
+        added = sum(db.execute("INSERT OR IGNORE INTO other_queues VALUES(?, ?, ?)", row).rowcount for row in found)
+    print("Checked the %d records still held here: %d of another queue than Arena's (%d), %d of them added now."
+          % (checked, len(found), ARENA_QUEUE, added))
+    rows = db.execute("SELECT platform, queue, COUNT(*) FROM other_queues GROUP BY 1, 2 ORDER BY 1, 2").fetchall()
+    print("Held, not counted as held of the season: " + (", ".join(
+        "%s queue %s: %d" % (platform, "none" if queue is None else queue, count) for platform, queue, count in rows)
+        or "none"))
 
 
 def cmd_stats(db, _args):
@@ -3204,6 +3246,8 @@ def main(argv=None):
     newcomers_parser.add_argument("--days", type=int, default=NEWCOMER_DAYS, help="signed up in the last N days "
                                   "(default %d)" % NEWCOMER_DAYS)
     commands.add_parser("stats", help="show what is held and what is waiting to be read")
+    commands.add_parser("queues", help="note the held matches of other queues than Arena's (1750) that arrived before "
+                                       "this version, and count them: they are not counted as held of the season")
     commands.add_parser("repeats", help="show how clients answered when an install read a list again, and the trial of "
                                         "such reads (reads only: changes nothing)")
     pace_parser = commands.add_parser("pace", help="show the numbers installs sent about their own pace")
@@ -3270,7 +3314,7 @@ def main(argv=None):
         return 0
     db = connect_read_only() if args.command in ("pcs", "direct") else connect()
     handlers = {"add-key": cmd_add_key, "keys": cmd_keys, "newcomers": cmd_newcomers, "purge": cmd_purge,
-                "stats": cmd_stats, "pace": cmd_pace, "pcs": cmd_pcs, "direct": cmd_direct,
+                "stats": cmd_stats, "queues": cmd_queues, "pace": cmd_pace, "pcs": cmd_pcs, "direct": cmd_direct,
                 "policy": cmd_policy, "export": cmd_export, "relay": cmd_relay,
                 "disable-key": lambda d, a: cmd_set_key(d, a, 1), "enable-key": lambda d, a: cmd_set_key(d, a, 0)}
     try:

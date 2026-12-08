@@ -2481,6 +2481,33 @@ class SeasonHeld(ServerCase):
                           "28% (22% to 37%), an estimate with shares-2026-11-30: a rough one, Arena's share of games is "
                           "only assumed here"])
 
+    def test_only_arenas_own_queue_counts_as_held_but_every_match_reads_the_ids(self):
+        # Why: Arena's shares were measured with queue 1750 alone (as the website counts since 0d80baed), so counting Arena
+        # Bravery's matches as held would tell volunteers, and the health page, that a server is fuller than it is.
+        self.hold("HN1", "2026-10-09", 1, 1000)                     # a day of Arena matches: too short a span alone
+        self.assertIsNone(self.held("HN1", "2026-10-13"))
+        first, hour = ingest.date_ms("2026-10-09"), 3600000
+        bravery = []
+        for hours in (72, 80):                                       # 12 Oct, the ids on the same line
+            game = copy.deepcopy(self.games[0])
+            game.update(gameId=10 ** 9 + 1000 * hours, gameCreation=first + hour * hours, platformId="HN1", queueId=1740)
+            bravery.append(game)
+        bravery[1].pop("queueId")                                    # (a record that names no queue counts as another)
+        self.assertEqual(self.post(bravery).get_json()["accepted"], 2)
+        self.assertEqual(ingest.held_since(self.db, "HN1", self.season), 24)
+        estimate = self.held("HN1", "2026-10-13")                    # 4 days of 24,000 ids at 0.529% Arena
+        self.assertEqual(estimate["best"], round(24 / (4 * 24000 * 0.529 / 100), 4))
+        # Matches that arrived before this version are found in the records still held here.
+        self.db.execute("DELETE FROM other_queues")
+        self.db.execute("UPDATE games SET payload = x'' WHERE game_id = ?", (10 ** 9 + 80000,))     # (emptied already)
+        self.db.commit()
+        self.assertEqual(ingest.held_since(self.db, "HN1", self.season), 26)
+        self.assertIn("HN1 queue 1740: 1", self.admin("queues"))
+        self.assertIn("0 of them added now", self.admin("queues"))
+        self.assertEqual(ingest.held_since(self.db, "HN1", self.season), 25)
+        self.admin("purge", "alice")
+        self.assertEqual(self.count("other_queues"), 0)
+
     def test_the_table_of_shares_is_the_websites(self):
         # Why: if the website's table changes and this one does not, volunteers and the website are told different
         # figures. The website's test (supports/test_china_season_held.py) holds the same fingerprint: change both.
