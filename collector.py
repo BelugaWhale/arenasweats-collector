@@ -4722,13 +4722,13 @@ WORDS = {
     "en": {"title": "ArenaSweats collector", "collected": "COLLECTED", "in": "MATCHES IN", "all": "ALL TIME",
            "best": "BEST DAY", "rate": "/MIN", "dancer": "DANCER", "switch": "中文",
            "yes": "YES", "no": "NO", "details": "DETAILS",
-           "hint": "Right-click the dancer to change it. Drag to move it.", "click": ("RIGHT-CLICK", "TO CHANGE"),
+           "hint": "Click the dancer to change it. Drag to move it.", "click": ("CLICK TO SWAP", "DRAG TO MOVE"),
            "about": "Reads Arena match history from your own League client, read-only, and shares it with ArenaSweats.\n"
                     "Open source, MIT licence: "},
     "zh": {"title": "ArenaSweats 采集器", "collected": "采集场数", "in": "用时", "all": "总计", "best": "单日最高",
            "rate": "场/分", "dancer": "小人", "switch": "EN", "yes": "是", "no": "否",
-           "details": "详情", "hint": "右键点击小人可以更换，拖动可以移动。",
-           "click": ("右键点击切换",),
+           "details": "详情", "hint": "点击小人可以更换，拖动可以移动。",
+           "click": ("点击切换",),
            "about": "从你自己的英雄联盟客户端读取斗魂竞技场的对局记录（只读不改），并分享给 ArenaSweats。\n"
                     "开源，MIT 许可证："}}
 RIOT_NOTICE = (
@@ -4942,8 +4942,8 @@ MANIFEST_SECONDS = 24 * 3600            # ArenaSweats is asked for the manifest 
 DANCERS_AHEAD = 8                       # the next ones in the bag, downloaded ahead (see Window.fetch_ahead)
 KEPT_DANCERS = 12                       # champions' files kept in the data folder at most (the oldest others go)
 DOWNLOAD_SECONDS = 2                    # downloads of dancers: one at a time, at least this long apart, and at most
-DOWNLOADS_A_DAY = 200                   # ... this many in a day (but the first), however often it is right-clicked
-SWITCH_SECONDS = 1.0                    # right-clicks change the champion at most this often (Window.switch_pending)
+DOWNLOADS_A_DAY = 200                   # ... this many in a day (but the first), however often it is clicked
+SWITCH_SECONDS = 1.0                    # clicks change the champion at most this often (Window.switch_pending)
 FETCH_SECONDS = 10                      # how often the dancers' own thread looks whether there is something to do,
 FETCH_AGAIN_SECONDS = 3600              # ... and at most this long after a round that failed (twice as long each time)
 Champion = namedtuple("Champion", "id name_en name_zh file bytes sha256")       # one in the manifest
@@ -5174,7 +5174,7 @@ class DesktopDancer:
     """The champion in the bottom right corner of the main screen, just above the taskbar, or where it was dragged to.
     A window of its own, with smooth edges (each pixel has its own transparency: UpdateLayeredWindow), that never takes
     the focus, and that is neither in the taskbar nor in Alt+Tab. Clicks on its empty parts go to what is behind it.
-    The champion itself can be dragged, and a right-click on it asks for the next one (`clicked`), with nothing but the
+    The champion itself can be dragged, and a click on it asks for the next one (`clicked`), with nothing but the
     mouse messages Windows sends to this window. It is above ordinary windows, but never above a game or another fullscreen program: while one is shown (in_the_way), the
     game's program runs (`game`), or `allowed` says no, there is no window at all, and nothing is drawn.
 
@@ -5652,8 +5652,9 @@ class DesktopDancer:
         return self.user.DefWindowProcW(window, kind, wide, long)
 
     def mouse(self, kind, buttons, x, y):
-        """One of the mouse's messages, with its place in the window. The left button drags it. The right one, when it
-        goes down and up on the champion, asks for the next one. From a button's down to its up, all of them come here,
+        """One of the mouse's messages, with its place in the window. The left button drags it, and when it goes down and
+        up without a drag, asks for the next one (from 0.4.0 test-8; before, the right one only). The right one, when it
+        goes down and up on the champion, asks for the next one too. From a button's down to its up, all of them come here,
         wherever the mouse is: so what is behind never gets only the end of a click, which could open its menu."""
         wide, high = self.sheet.size
         at, grip = (self.where[0] + x, self.where[1] + y), (x - wide // 2, y - high)
@@ -5668,7 +5669,10 @@ class DesktopDancer:
                 if self.dragged or self.apart(grip, self.grip):     # (Windows sends one after a click, too)
                     self.follow(*at)
             elif kind in (0x200, 0x202, 0x215):     # WM_LBUTTONUP, a move without the button (it was let go unseen), or
-                self.let_go(True)                   # WM_CAPTURECHANGED: another window has taken the mouse
+                click = kind == 0x202 and not self.dragged      # WM_CAPTURECHANGED: another window has taken the mouse
+                self.let_go(True)
+                if click:                           # (let go where it was taken hold of: a click)
+                    self.clicked()
         elif self.held:
             if kind in (0x205, 0x215) or (kind == 0x200 and not buttons & 2):       # (WM_RBUTTONUP, or the same two)
                 held, self.held = self.held, None

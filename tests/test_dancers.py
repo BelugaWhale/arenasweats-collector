@@ -516,7 +516,7 @@ class OnTheDesktop(Folder):
         self.until(lambda: dancer.window)
         self.assertEqual(dancer.good, other)
 
-    def test_a_right_click_on_it_is_one_change_and_never_gets_in_the_way_of_a_game(self):
+    def test_a_click_on_it_is_one_change_and_never_gets_in_the_way_of_a_game(self):
         # Why: the click must end here, or the menu of what is behind opens; and one that is half done must not keep
         # the dancer over a game.
         clicks = []
@@ -526,13 +526,16 @@ class OnTheDesktop(Folder):
 
         def button(kind, buttons, x=wide // 2, y=high // 2):
             self.post(dancer, kind, buttons, x, y)
-        for kind, buttons in ((0x201, 1), (0x202, 0), (0x207, 16), (0x208, 0), (0x20A, 0)):     # left, middle, the wheel
+        for kind, buttons in ((0x201, 1), (0x202, 0)):                         # a left click: one change
+            button(kind, buttons)
+        self.until(lambda: len(clicks) == 1, 2)
+        for kind, buttons in ((0x207, 16), (0x208, 0), (0x20A, 0)):             # the middle button and the wheel: none
             button(kind, buttons)
         button(0x205, 0)                                                        # a right one that did not begin here
         time.sleep(0.3)
-        self.assertEqual((clicks, dancer.place), ([], None))
-        for end, expected in (((wide // 2 + 2, high // 2), 1), ((wide // 2 + 40, high // 2), 2), ((-30, high // 2), 2),
-                              ((wide // 2, high + 30), 2)):                     # on it, on it, beside it, below it
+        self.assertEqual((clicks, dancer.place), ([1], None))
+        for end, expected in (((wide // 2 + 2, high // 2), 2), ((wide // 2 + 40, high // 2), 3), ((-30, high // 2), 3),
+                              ((wide // 2, high + 30), 3)):                     # on it, on it, beside it, below it
             button(0x204, 2)
             self.until(lambda: dancer.held)
             button(0x205, 0, *end)
@@ -544,7 +547,7 @@ class OnTheDesktop(Folder):
             before = getattr(self, hide)
             setattr(self, hide, hide == "game")
             self.until(lambda: not dancer.window)
-            self.assertEqual((dancer.held, len(clicks)), (None, 2))
+            self.assertEqual((dancer.held, len(clicks)), (None, 3))
             setattr(self, hide, before)
             self.until(lambda: dancer.window and dancer.where)
         button(0x201, 1)                                        # (the left button holds it: the right one does nothing)
@@ -553,7 +556,11 @@ class OnTheDesktop(Folder):
         button(0x205, 1)
         button(0x202, 0)
         self.until(lambda: not dancer.grip)
-        self.assertEqual((len(clicks), dancer.place, self.said), (2, None, []))
+        self.until(lambda: len(clicks) == 4, 2)                 # (and the left one's click counts once)
+        self.grab(dancer, -120, -90)                            # a drag is no click
+        button(0x202, 0, 0, 0)
+        self.until(lambda: dancer.place)
+        self.assertEqual((len(clicks), self.said), (4, []))
 
     def test_windows_never_takes_it_for_a_window_that_does_not_respond(self):
         # Why: Windows then shows "not responding" and a copy of the window, which is a black or white box.

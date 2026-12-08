@@ -68,7 +68,7 @@ window. While it runs it keeps your PC from going to sleep; the screen can still
 `config.json` next to the program.
 
 Tick "Dancer" in the window, and a champion dances in a corner of your desktop while it collects, but never over
-a game. Right-click it to change it, or drag it to move it. It is off by default.
+a game. Click it to change it, or drag it to move it. It is off by default.
 
 When a new version is out, it asks whether to update before it starts, counting down
 10 seconds; with no answer, it updates. Then it asks whether to turn on fast mode, again
