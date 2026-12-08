@@ -705,7 +705,7 @@ LeagueClient within 24 hours. They change nothing for any collector.
 | `POST /v1/direct` | Fast mode's test of the game's match-history server (above). |
 | `POST /v1/messages` | A helper's message to ArenaSweats, with their log if they attached it (see "Messages" below). |
 | `GET /v1/messages` | This install's messages and the replies and announcements it can see (below). |
-| `/admin/v1/...` | The admin API, for the Discord bot on this machine only, with `COLLECTOR_ADMIN_TOKEN` (below). |
+| `/admin/v1/...` | The admin API, for the Discord bot on this machine only, with the admin token (below). |
 | `GET /healthz` | No key needed. |
 
 `GET /v1/me` answers, about the install whose key it carries and nobody else's:
@@ -745,10 +745,10 @@ For installs, with their own key:
 
 `GET /v1/me` gives `newest_from_us` (above), so a collector asks for `GET /v1/messages` only when that is new.
 
-The admin API is for the Discord bot only. It is off (503 `{"error"}`, which says why) until `COLLECTOR_ADMIN_TOKEN`
-is set in the service's environment, 32 characters or more (see Deployment). It answers only requests made on
+The admin API is for the Discord bot only. It is off (503 `{"error"}`, which says why) until the file `admin-token`
+beside the database holds a token of 32 characters or more (see Deployment). It answers only requests made on
 this machine: a request that came through nginx (which adds `X-Real-IP`), or from another address, gets 403. Each
-request needs `Authorization: Bearer <COLLECTOR_ADMIN_TOKEN>`, compared in constant time; anything else, an install's
+request needs `Authorization: Bearer <token>`, compared in constant time; anything else, an install's
 key included, gets 401. An install's key opens nothing under `/admin/`, and the admin token opens nothing else.
 
 | | |
@@ -865,25 +865,18 @@ restarts the service, reloads nginx, and puts the nginx files back if nginx reje
 
 Collectors send to `https://arenasweats.lol/collector` unless their `config.json` says otherwise.
 
-The admin API (see "Messages") stays off until the service has `COLLECTOR_ADMIN_TOKEN`. The service file is
-reinstalled by `update.sh`, so the token goes in a drop-in that update leaves alone, read from a file only the
-normal user and root can read. Once, as the normal user (it never shows the token):
+The admin API (see "Messages") stays off until there is a token in `~/arenasweats-collector-data/admin-token`
+(beside the database). It is read on each request, so making it needs no restart and no root. Once, as the normal
+user (it never shows the token):
 
 ```
 umask 077
-python3 -c 'import secrets; print("COLLECTOR_ADMIN_TOKEN=" + secrets.token_urlsafe(32))' > ~/arenasweats-collector-data/admin-token.env
+python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > ~/arenasweats-collector-data/admin-token
 ```
 
-then as root:
-
-```
-mkdir -p /etc/systemd/system/arenasweats-collector.service.d
-printf '[Service]\nEnvironmentFile=/home/admin-website-vps1/arenasweats-collector-data/admin-token.env\n' \
-  > /etc/systemd/system/arenasweats-collector.service.d/admin-token.conf
-systemctl daemon-reload && systemctl restart arenasweats-collector
-```
-
-The Discord bot needs the same line in its own `.env`. Without the token the rest works as before.
+The Discord bot needs it as `COLLECTOR_ADMIN_TOKEN` in its own `.env`:
+`printf 'COLLECTOR_ADMIN_TOKEN=%s\n' "$(cat ~/arenasweats-collector-data/admin-token)" >> ~/ArenaSweats-discord/.env`.
+Without the token the rest works as before.
 
 The per-key request limit is counted per gunicorn worker, so the nginx limit is the real ceiling.
 

@@ -80,7 +80,7 @@ MESSAGES_PER_DAY = 10            # a helper's messages a day (UTC), per install
 MESSAGES_SHOWN = 50              # GET /v1/messages: the newest this many, oldest first
 MAX_REPLY_CHARS = 4000           # a reply or an announcement (the longest message Discord takes)
 ADMIN_BATCH = 100                # GET /admin/v1/messages: at most this many at a time
-MIN_ADMIN_TOKEN = 32             # the admin API stays off while COLLECTOR_ADMIN_TOKEN is shorter than this
+MIN_ADMIN_TOKEN = 32             # the admin API stays off while its token (admin_token) is shorter than this
 
 # ---- what `ingest.py pcs` warns about (it changes nothing)
 WARN_PC_LEFT_MB = 3072           # less than this was left of the memory all programs on the PC together may take
@@ -774,6 +774,17 @@ def fail(status, message, **headers):
     return response
 
 
+def admin_token():
+    """The admin API's token: the file admin-token beside the database, made by hand and readable by its owner only, or ""
+    while there is none. Read on each request, so it is made or changed without a restart (and without root, which a
+    setting in the service's environment would need)."""
+    try:
+        with open(os.path.join(os.path.dirname(db_path()), "admin-token"), encoding="utf-8") as file:
+            return file.read().strip()
+    except FileNotFoundError:
+        return ""
+
+
 def is_admin_request():
     """The request is for the admin API: its path, or the route it matched, is under /admin/."""
     return request.path.startswith("/admin/") or (request.url_rule is not None and
@@ -782,17 +793,17 @@ def is_admin_request():
 
 def admin_refusal():
     """Why this request may not use the admin API, as the response to send, or None when it may. The admin API is for
-    the Discord bot on this machine: it is off until COLLECTOR_ADMIN_TOKEN is set (MIN_ADMIN_TOKEN characters or more),
+    the Discord bot on this machine: it is off until there is a token (admin_token, MIN_ADMIN_TOKEN characters or more),
     answers only requests made on this machine (nginx adds X-Real-IP to everything it passes on from the internet),
     and needs that token, compared in constant time. An install's key never opens it."""
     if (request.remote_addr not in ("127.0.0.1", "::1") or "X-Real-IP" in request.headers
             or "X-Forwarded-For" in request.headers):
         return fail(403, "the admin API answers only on this machine")
-    token = os.environ.get("COLLECTOR_ADMIN_TOKEN", "")
+    token = admin_token()
     if not token:
-        return fail(503, "the admin API is off: COLLECTOR_ADMIN_TOKEN is not set")
+        return fail(503, "the admin API is off: there is no admin-token file")
     if len(token) < MIN_ADMIN_TOKEN:
-        return fail(503, "the admin API is off: COLLECTOR_ADMIN_TOKEN is shorter than %d characters" % MIN_ADMIN_TOKEN)
+        return fail(503, "the admin API is off: its token is shorter than %d characters" % MIN_ADMIN_TOKEN)
     header = request.headers.get("Authorization", "")
     given = header[7:] if header.startswith("Bearer ") else ""
     if not hmac.compare_digest(given.encode(), token.encode()):
