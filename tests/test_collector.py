@@ -3357,8 +3357,25 @@ class WindowShown(CollectorCase):
         self.assertGreater(seen["matches"], 0)
         self.assertTrue(os.path.isfile(seen["told"]["report"]))
 
+    def windows_chinese(self):
+        """Measure Chinese as Windows draws it (chinese_shapes: 12 units a mark, its punctuation trimmed to about 6),
+        not as the question marks it is off Windows, so the widths checked are the ones helpers see."""
+        saved = dict(collector.chinese)
+
+        def restore():
+            collector.chinese.clear()
+            collector.chinese.update(saved)
+            collector.text_mask.cache_clear()
+        self.addCleanup(restore)
+        self.addCleanup(setattr, collector, "chinese_shapes", collector.chinese_shapes)
+        collector.chinese_shapes = lambda text, faces=None: {
+            mark: [[True] * (6 if mark in "，。：？“”" else 12) for _ in range(12)] for mark in text}
+        collector.chinese.clear()
+        collector.text_mask.cache_clear()
+
     def test_the_demo_shows_every_state_and_needs_no_client_and_no_server(self):
         # Why: admin, the pictures and the release check use it; it must never read a League client or reach ArenaSweats.
+        self.windows_chinese()
         for name in ("request_url", "lockfile_paths", "game_running"):
             self.addCleanup(setattr, collector, name, getattr(collector, name))
             setattr(collector, name, lambda *args, name=name, **kwargs: self.fail("the demo used %s" % name))

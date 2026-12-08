@@ -4729,7 +4729,7 @@ STATES = {
     "retrying": ("wait", "death", "TRYING AGAIN", "", "稍后重试", ""),
     "stopped": ("act", "death", "STOPPED", "RESTART REQUIRED", "已停止", "需要重新启动"),
     "failed": ("act", "death", "STOPPED", "SEE THE LOG", "已停止", "请查看日志"),
-    "test_done": ("act", "death", "TEST DONE", "SEND US THE FILE", "测试完成", "请把文件发给我们"),
+    "test_done": ("act", "death", "TEST DONE", "SEND US THE FILE", "测试完成", "把文件发给我们"),
 }
 NEWS = {"en": "SEE THE LOG", "zh": "请查看日志"}     # the line when there is something to read (call_attention)
 WANTS_READING = ("failed", "stopped", "test_done")   # the states in which the log says what to do (its key is red)
@@ -4747,7 +4747,7 @@ QUESTIONS = {
 # and loading are named as Window.messages_said says. ({...}: filled in where they are used.)
 WORDS = {
     "en": {"title": "ArenaSweats collector", "collected": "COLLECTED", "in": "MATCHES IN", "all": "ALL TIME",
-           "best": "BEST DAY", "rate": "/MIN", "dancer": "DANCER", "switch": "中文",
+           "best": "BEST DAY", "rate": "/MIN", "dancer": "DANCER", "switch": "中",
            "yes": "YES", "no": "NO", "help": "HELP", "back": "BACK", "log": "LOG >", "log_title": "LOG",
            "copy": "COPY", "copied": "COPIED", "message": "MESSAGE ARENASWEATS", "message_us": "MESSAGE US",
            "replies": ("1 NEW REPLY", "%d NEW REPLIES"), "messages": "MESSAGES", "send": "SEND",
