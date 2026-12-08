@@ -2399,13 +2399,13 @@ class WindowFacts(CollectorCase):
         for given, unread, line in ((facts(matches=1), False, ""), (facts(matches=1), True, collector.NEWS["en"]),
                                     (facts(state="client_failing", failures=3, matches=1), True, collector.NEWS["en"]),
                                     (facts(state="waiting_for_client", matches=1, note="admin", **away), True,
-                                     "CLOSE, REOPEN, CLICK YES")):
+                                     "REOPEN, CLICK YES")):
             window.told, window.unread = given, unread
             window.state = window.current()
             self.assertEqual(window.status()[2], line)
 
     def test_what_arenasweats_says_and_what_cannot_be_saved_is_pointed_out(self):
-        # Why: both are only in the details; a helper who is asked something, or whose key cannot be saved, must know
+        # Why: both are only in the log; a helper who is asked something, or whose key cannot be saved, must know
         # that there is something to read.
         with unittest.mock.patch.object(collector, "window", NoTk()) as window:
             self.quietly(self.collector().apply_policy, {"message": "Please update"})
@@ -2423,6 +2423,85 @@ class WindowFacts(CollectorCase):
         self.assertEqual(collector.read_me({"total": 900}), (900, None))
         for bad in (None, [], {}, {"total": -1, "best_day": "70"}, {"total": True, "best_day": 1.5}):
             self.assertEqual(collector.read_me(bad), (None, None), bad)
+
+    def test_messages_reach_arenasweats_and_only_replies_not_seen_count_as_new(self):
+        # Why: messages are how a stuck helper reaches us and hears back; a message that never arrives, or replies that
+        # are never pointed out (or again after every restart), would leave them stuck without anyone knowing.
+        import gzip
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        now, got, answers = int(time.time()), [], {"post": [(200, {"id": 10, "at": 1765100000})]}
+        conversation = [{"id": 3, "at": now - 900, "from": "you", "text": "It says OFFLINE."},
+                        {"id": 8, "at": now - 600, "from": "us", "text": "Old reply."},
+                        {"id": 9, "at": now - 300, "from": "us", "text": "New reply."}]
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def answer(self, status, data):
+                body = json.dumps(data).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                got.append(("GET", self.path, self.headers.get("Authorization"), None))
+                self.answer(200, {"total": 5, "best_day": 2, "newest_from_us": 9} if self.path == "/v1/me" else
+                            {"messages": conversation})
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                got.append(("POST", self.path, self.headers.get("Authorization"), json.loads(gzip.decompress(raw))))
+                self.answer(*answers["post"].pop(0))
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        key = "as_" + "k" * 30
+        server = collector.Server("http://127.0.0.1:%d" % httpd.server_port, key)
+        answers["post"].append((429, {"error": "too many"}))
+        self.assertEqual(server.send_message("Hello", "the end of the log"), (200, {"id": 10, "at": 1765100000}))
+        self.assertEqual(server.send_message("Again")[0], 429)
+        self.assertEqual([one[1:] for one in got], [("/v1/messages", "Bearer " + key, {"text": "Hello", "log": "the end of the log"}),
+                                                    ("/v1/messages", "Bearer " + key, {"text": "Again"})])
+        self.assertEqual(collector.read_messages(server.messages()[1])[-1], collector.Message(9, now - 300, "us", "New reply."))
+        for bad in ({}, {"messages": [{"id": 1, "at": 1, "from": "them", "text": "x"}]},
+                    {"messages": [{"id": "1", "at": 1, "from": "us", "text": "x"}]}):
+            self.assertRaises(ValueError, collector.read_messages, bad)
+        self.assertEqual([collector.read_newest(one) for one in ({"newest_from_us": 4}, {}, {"newest_from_us": -1})],
+                         [4, None, None])
+
+        # The window asks how many are new only when ArenaSweats tells of a newer one than the helper has seen.
+        saved = []
+        for seen, unseen, asked in ((8, 1, True), (9, 0, False)):
+            window, made = NoTk(config={"messages_seen": seen}), argparse.Namespace(
+                beside=threading.Lock(), ended=False, state="collecting")
+            window.refresh, window.visible = (lambda: None), True
+            del got[:]
+            with unittest.mock.patch.multiple(collector, ME_SECONDS=0, ME_LOOK_SECONDS=0.01):
+                worker = threading.Thread(target=window.ask_numbers, args=(made, server), daemon=True)
+                worker.start()
+                end = time.monotonic() + 5
+                while sum(one[1] == "/v1/me" for one in got) < 3:
+                    self.assertLess(time.monotonic(), end)
+                    time.sleep(0.01)
+                window.closed = True
+                worker.join(5)
+            window.take_answers()
+            self.assertEqual((window.unseen(), "/v1/messages" in [one[1] for one in got]), (unseen, asked))
+            self.assertEqual(got.count(("GET", "/v1/messages", "Bearer " + key, None)), 1 if asked else 0)
+            if asked:                       # once they are shown, they count as seen, also after a restart
+                with unittest.mock.patch.object(collector, "save_config", lambda **values: saved.append(values)):
+                    window.mark_seen()
+                self.assertEqual((window.unseen(), saved), (0, [{"careful": True, "messages_seen": 9}]))
+        # What happened to a message is said; one that arrived joins the conversation.
+        for status, data, said in ((429, None, ("limit", {"most": 10})), (0, None, ("offline", {})),
+                                   (403, None, ("refused", {"status": 403})), (200, {"id": 12, "at": now}, ("sent", {}))):
+            window.posting = True
+            window.post_answer(status, data, "Thanks!")
+            self.assertEqual((window.said, window.posting), (said, False))
+        self.assertEqual(window.conversation[-1], collector.Message(12, now, "you", "Thanks!"))
 
 
 class ChartRates(unittest.TestCase):
@@ -3101,28 +3180,39 @@ class WindowShown(CollectorCase):
         self.assertEqual((window.rates.matches, window.drawn["main"][0]), (made.stats["matches"], made.stats["matches"]))
         self.assertGreater(made.stats["matches"], 0)
 
-    def test_the_details_hold_what_was_printed_and_what_was_missed_counts_as_read(self):
+    def test_the_log_holds_what_was_printed_and_what_was_missed_counts_as_read(self):
         # Why: everything a helper may have to do is explained there, and only there.
         window = self.window()
         window.hear("19:01:12 before\n")
         window.unread = True
-        self.assertEqual(window.status()[2], collector.NEWS["en"])
-        window.open_details()
+        self.assertEqual((window.status()[2], window.log_look()), (collector.NEWS["en"], "red"))
+        wide = window.base.w
+        window.toggle_log()                                             # (it slides out to the right)
+        self.assertEqual((window.base.w, window.log_look()), (wide + collector.DRAWER * window.unit, "gold"))
         window.hear("19:01:13 " + collector.both("after", "之后") + "\n")
-        window.write_details()
-        self.assertTrue(window.box.log_text.get("1.0", "end").startswith("19:01:12 before\n19:01:13 after\n之后\n"))
+        window.write_log()
+        self.assertTrue(window.log_text.get("1.0", "end").startswith("19:01:12 before\n19:01:13 after\n之后\n"))
         self.assertFalse(window.unread)
-        window.switch_language()                                        # (it is opened again, in the other language)
-        self.assertIn("19:01:13 after", window.box.log_text.get("1.0", "end"))
+        window.switch_language()                                        # (it is drawn again, in the other language)
+        self.assertIn("19:01:13 after", window.log_text.get("1.0", "end"))
         for number in range(2500):
             window.hear("line %d\n" % number)
-            window.write_details()
-        text = window.box.log_text.get("1.0", "end")
+            window.write_log()
+        text = window.log_text.get("1.0", "end")
         self.assertTrue(text.rstrip().endswith("line 2499") and len(text) < 120000)
+        window.copy_log()
+        self.assertEqual(window.root.clipboard_get(), window.text)
+        window.toggle_log()
+        window.hear("19:01:14 more\n")
+        call_attention = collector.call_attention
+        with unittest.mock.patch.object(collector, "window", window):
+            call_attention()
+        window.write_log()
+        self.assertEqual((window.base.w, window.log_text, window.unread), (wide, None, True))   # (unread while it is in)
 
-    def test_after_an_error_the_details_open_once_the_window_is_used_and_only_then(self):
-        # Why: they say what went wrong and what to do; but a run can end while its helper plays, and a window that
-        # opened by itself then could come in front of the game.
+    def test_after_an_error_the_log_comes_out_once_the_window_is_used_and_only_then(self):
+        # Why: it says what went wrong and what to do; but a run can end while its helper plays, and a window that
+        # grew by itself then could come in front of the game.
         for code, used, opened in ((1, False, False), (1, True, True), (0, True, False)):
             window = self.window()
             window.hear("The collector is already running on this computer.\n")
@@ -3130,14 +3220,39 @@ class WindowShown(CollectorCase):
             with unittest.mock.patch.object(window.root, "focus_displayof", lambda: window.root if used else None):
                 window.tick()
                 window.tick()
-            self.assertEqual(bool(window.box), opened, (code, used))
+            self.assertEqual(window.log_out, opened, (code, used))
             if opened:
-                self.assertIn("already running", window.box.log_text.get("1.0", "end"))
-                window.box.close()
+                self.assertIn("already running", window.log_text.get("1.0", "end"))
+                window.toggle_log()
                 with unittest.mock.patch.object(window.root, "focus_displayof", lambda: window.root):
                     window.tick()
-                self.assertTrue(window.box.closed)                  # (closed by its reader: it stays closed)
+                self.assertFalse(window.log_out)                    # (put back by its reader: it stays in)
             window.close()
+
+    def test_a_page_never_hides_or_answers_a_start_up_question(self):
+        # Why: the administrator question decides whether the Chinese client can be read at all; a page over it, or a
+        # "y" typed into a message taken as its answer, would hide it or answer it for the helper.
+        window = self.window()
+        window.toggle_log()
+        wide = window.base.w
+        window.show_page("help")
+        self.assertEqual((window.base.w, sorted(window.hots)), (collector.Window.WIDE * window.unit, ["back"]))
+        window.root.focus_force()
+        window.root.update()
+        window.root.event_generate("<Escape>")
+        self.assertEqual((window.page, window.base.w), (None, wide))       # (the log is out again)
+        window.show_page("messages")
+        self.assertEqual(sorted(window.hots), ["attach", "back", "send"])
+        window.writing.focus_force()
+        question = window.question = ("admin", time.monotonic() + 30, queue.Queue())
+        for key in ("y", "Return"):
+            window.writing.event_generate("<KeyPress-%s>" % key)
+        self.assertEqual((window.question, question[2].empty()), (question, True))
+        window.tick()                                                   # (the window itself comes back, with it)
+        self.assertEqual((window.page, window.draft), (None, "y\n"))
+        self.pump(window, lambda: "yes" in window.hots)
+        window.answer("n")
+        self.assertEqual(question[2].get_nowait(), "n")
 
     def test_a_mistake_that_happens_again_and_again_is_said_once(self):
         # Why: the window looks twice a second; a mistake there would push everything else out of the log within hours.
@@ -3198,31 +3313,32 @@ class WindowShown(CollectorCase):
             self.key(window, "<ButtonRelease-1>", "close")
         self.assertEqual((window.closed, told, question[2].empty()), (True, [2], True))
 
-    def test_the_window_and_its_details_can_never_be_lost(self):
+    def test_the_window_can_never_be_lost_with_its_log_out_or_not(self):
         # Why: without a title bar, only its keys minimise and close it, and only its body moves it: off the screen, or
         # on one that is unplugged, nobody could ever get it back.
         made = self.window(demo="no_league")
         self.pump(made, lambda: made.visible)
-        made.open_details()
-        self.pump(made, lambda: made.box.root.winfo_ismapped())
 
-        def is_inside(body):
-            x, y = body.root.winfo_rootx(), body.root.winfo_rooty()
-            return body.inside(x, y, body.middle()) == (x, y)
-        for body in (made, made.box):
-            self.assertTrue(is_inside(body))
-            for x, y in ((-9000, -9000), (30000, 200), (200, 30000)):
-                body.root.geometry("+%d+%d" % (x, y))           # (as when its screen is gone)
-                self.pump(made, lambda: not is_inside(body))
-                self.pump(made, lambda: is_inside(body))        # (it comes back by itself)
-            body.canvas.event_generate("<ButtonPress-1>", x=body.base.w // 2, y=3 * body.unit)
-            for x, y in ((-9000, 50), (30000, 30000), (60, -9000)):
-                with unittest.mock.patch.object(body.root, "winfo_pointerxy", lambda: (x, y)):
-                    body.canvas.event_generate("<Motion>", x=5, y=5, state=0x100)
-                made.root.update()
-                self.assertTrue(is_inside(body), (x, y))
-            body.canvas.event_generate("<ButtonRelease-1>", x=5, y=5)
-            self.assertIsNone(body.held)
+        def is_inside():
+            x, y = made.root.winfo_rootx(), made.root.winfo_rooty()
+            return made.inside(x, y, made.middle()) == (x, y)
+        left, top, right, bottom = made.work_area(made.middle())
+        made.put(right - made.base.w, top, made.middle())               # (at the right of the screen, the log comes
+        made.toggle_log()                                               # out to the left)
+        made.root.update()
+        self.assertTrue(is_inside())
+        for x, y in ((-9000, -9000), (30000, 200), (200, 30000)):
+            made.root.geometry("+%d+%d" % (x, y))               # (as when its screen is gone)
+            self.pump(made, lambda: not is_inside())
+            self.pump(made, is_inside)                          # (it comes back by itself)
+        made.canvas.event_generate("<ButtonPress-1>", x=made.base.w // 2, y=3 * made.unit)
+        for x, y in ((-9000, 50), (30000, 30000), (60, -9000)):
+            with unittest.mock.patch.object(made.root, "winfo_pointerxy", lambda: (x, y)):
+                made.canvas.event_generate("<Motion>", x=5, y=5, state=0x100)
+            made.root.update()
+            self.assertTrue(is_inside(), (x, y))
+        made.canvas.event_generate("<ButtonRelease-1>", x=5, y=5)
+        self.assertIsNone(made.held)
 
     def test_a_whole_test_run_in_the_window(self):
         # Why: this is the program as people use it, from its start to the file a test run leaves.
@@ -3256,7 +3372,8 @@ class WindowShown(CollectorCase):
                 _, words, line = window.status()
                 bold = lang == "en" and collector.text_mask(words, True).w <= window.ROOM
                 self.assertLessEqual(collector.text_mask(words, bold).w, 85, words)             # (they fit beside the keys)
-                self.assertLessEqual(collector.text_mask(line).w if line else 0, 130, line)     # (and below them)
+                if line:                                    # (and below them, left of the LOG key: see draw_status)
+                    self.assertLess(54 + collector.text_mask(line).w, window.hots["log"][0], line)
             (x, _, wide, _, _), language = window.hots["dancer"], window.hots["language"]
             for text in collector.WORDS[lang]["click"]:         # (between the dancer's box and the language key)
                 self.assertLess(x + wide + 4 + collector.text_mask(text).w, language[0] - 1, text)

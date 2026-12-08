@@ -70,6 +70,9 @@ window. While it runs it keeps your PC from going to sleep; the screen can still
 Tick "Dancer" in the window, and a champion dances in a corner of your desktop while it collects, but never over
 a game. Click it to change it, or drag it to move it. It is off by default.
 
+LOG shows what it has done; ? shows help. Click MESSAGE ARENASWEATS to write to us, and our replies show up there.
+A message takes the log along only if you tick "Attach my log".
+
 When a new version is out, it asks whether to update before it starts, counting down
 10 seconds; with no answer, it updates. Then it asks whether to turn on fast mode, again
 counting down 10 seconds; pressing Enter, or no answer, keeps it off. So it still starts by itself when nobody is at

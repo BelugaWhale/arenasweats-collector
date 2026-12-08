@@ -2502,17 +2502,34 @@ class Server:
         wait = int(retry) if retry and re.fullmatch(r"[0-9]{1,5}", retry) else 0
         return status, parse_json(raw), min(3600, wait)
 
-    def me(self):
-        """This install's own numbers, for the window (GET /v1/me): (status, parsed JSON or None); status 0 = no answer.
-        It runs beside the collector, so it leaves `told`, `problem` and the pace numbers to `call`, and says again what
-        `call` said last: ArenaSweats hears of a change when it would without the window."""
+    def window_call(self, method, path, payload=None, limit=65536):
+        """A request of the window's own: (status, parsed JSON or None); status 0 = no answer. It runs beside the
+        collector, so it leaves `told`, `problem` and the pace numbers to `call`, and says again what `call` said last:
+        ArenaSweats hears of a change when it would without the window."""
+        headers, body = self.headers(self.told or (self.state, self.detail)), None
+        if payload is not None:
+            body = gzip.compress(json.dumps(payload, separators=(",", ":")).encode())
+            headers.update({"Content-Type": "application/json", "Content-Encoding": "gzip"})
         try:
-            status, raw, _ = request_url(self.url + "/v1/me", timeout=15,
-                                         headers=self.headers(self.told or (self.state, self.detail)))
+            status, raw, _ = request_url(self.url + path, body, headers, method, timeout=15, limit=limit)
         except NoAnswer as error:
-            log.info("GET /v1/me got no answer: %s", error)
+            log.info("%s %s got no answer: %s", method, path, error)
             return 0, None
         return status, parse_json(raw)
+
+    def me(self):
+        """This install's own numbers, for the window (GET /v1/me): see window_call."""
+        return self.window_call("GET", "/v1/me")
+
+    def messages(self):
+        """The conversation with ArenaSweats, for the window (GET /v1/messages): see window_call."""
+        return self.window_call("GET", "/v1/messages", limit=MAX_MESSAGES_BYTES)
+
+    def send_message(self, text, log_text=None):
+        """A message the helper wrote to ArenaSweats, with the end of the log when they chose to (POST /v1/messages):
+        see window_call."""
+        payload = {"text": text} if log_text is None else {"text": text, "log": log_text}
+        return self.window_call("POST", "/v1/messages", payload)
 
 
 # ---------------------------------------------------------------------------
@@ -4679,8 +4696,15 @@ KEPT_MINUTES = CHART_MINUTES + 60   # (an hour more is kept: the oldest points n
 AVERAGE_MINUTES = 15    # what the chart and its number show: the average of the last ones in which it collected
 SCALES = (10, 20, 50, 100, 200, 500, 1000, 2000, 5000)     # the chart's heights, in matches a minute
 KEEP_CHART_SECONDS = 300    # how often (at most) the chart's minutes are kept in the data folder, and as it closes
-LEVELS = (0, 100, 1000, 5000)   # matches collected in this run from which each of FACES is shown
-FACES = ("smile", "fire", "cool", "stars")
+# The face on the LCD: a new one comes after so many hours of collecting on this PC, over all runs, and never goes.
+FACES = ("smile", "grin", "cool", "fire", "stars", "hearts", "party", "crown", "diamond", "goat")
+FACE_HOURS = (0, 1, 6, 24, 72, 168, 336, 720, 1440, 3000)   # from which each of FACES is shown
+FAST_COUNTS = 3         # a second of collecting in fast mode counts as this many
+DRAWER = 222            # the window is this much wider (in units) while the log is out (Window.toggle_log)
+COPIED_SECONDS = 2      # the log's COPY key says COPIED for this long
+MESSAGE_CHARACTERS = 1000   # the longest message to ArenaSweats
+MESSAGE_LOG = 60000     # the most of the log a message takes along: its last this many characters
+MAX_MESSAGES_BYTES = 1024 * 1024    # the most of GET /v1/messages that is read (50 of 1,000 Chinese characters: 300 KB)
 
 # What the window says. For each state: its light ("go": it collects; "wait": it waits by itself, and nothing needs
 # doing; "act": you have to do something), what the dancer does ("dance", "death" again and again, None: it is not
@@ -4693,21 +4717,22 @@ STATES = {
     "collecting": ("go", "dance", "COLLECTING", "", "采集中", ""),
     "fast": ("go", "dance", "FAST MODE", "", "快速采集中", ""),
     "paused": ("wait", None, "PAUSED", "", "已暂停", ""),
-    "paused_back": ("act", None, "PAUSED", "GO BACK TO THE LOBBY", "已暂停", "请回到房间或主页"),
+    "paused_back": ("act", None, "PAUSED", "BACK TO THE LOBBY", "已暂停", "请回到房间"),
     "not_ready": ("wait", None, "LEAGUE LOADING", "", "客户端未就绪", ""),
     "no_league": ("act", "death", "OPEN LEAGUE", "", "请打开英雄联盟", ""),
     "login": ("act", "death", "LOG IN", "", "请登录", ""),
     "no_client": ("wait", None, "FINDING LEAGUE", "", "正在连接客户端", ""),
-    "admin": ("act", "death", "NEEDS ADMIN", "CLOSE, REOPEN, CLICK YES", "需要管理员", "关闭后重新打开，选“是”"),
+    "admin": ("act", "death", "NEEDS ADMIN", "REOPEN, CLICK YES", "需要管理员", "重新打开，选“是”"),
     "failing": ("wait", "death", "NO REPLY YET", "", "客户端无响应", ""),
     "offline": ("wait", "death", "OFFLINE", "", "离线", ""),
     "switched_off": ("wait", None, "ON A BREAK", "", "暂时停用", ""),
     "retrying": ("wait", "death", "TRYING AGAIN", "", "稍后重试", ""),
-    "stopped": ("act", "death", "STOPPED", "START ME AGAIN", "已停止", "请重新启动采集器"),
-    "failed": ("act", "death", "STOPPED", "SEE ? FOR WHY", "已停止", "原因见“?”"),
-    "test_done": ("act", "death", "TEST DONE", "SEND THE FILE: SEE ?", "测试完成", "请发回文件，见“?”"),
+    "stopped": ("act", "death", "STOPPED", "RESTART REQUIRED", "已停止", "需要重新启动"),
+    "failed": ("act", "death", "STOPPED", "SEE THE LOG", "已停止", "请查看日志"),
+    "test_done": ("act", "death", "TEST DONE", "SEND US THE FILE", "测试完成", "请把文件发给我们"),
 }
-NEWS = {"en": "NEW MESSAGE: SEE ?", "zh": "有新消息，见“?”"}     # the line when there is something to read (call_attention)
+NEWS = {"en": "SEE THE LOG", "zh": "请查看日志"}     # the line when there is something to read (call_attention)
+WANTS_READING = ("failed", "stopped", "test_done")   # the states in which the log says what to do (its key is red)
 # The start-up questions: what Enter answers (as in the console), then in each language the title and up to three lines.
 # (The update's is which version it is and which comes.)
 QUESTIONS = {
@@ -4718,19 +4743,53 @@ QUESTIONS = {
                           "MIND LOSING. NOT YOUR MAIN!"),       # (FAST_WARNING, shortened to fit)
                    "zh": ("开快速模式？", "快 %s 倍。实验性功能！" % FAST_SPEEDUP, "只用于可以接受丢失的小号，",
                           "切勿用于重要账号！")})}
+# What the window says, in the pixel letters (in capitals) and on its pages. The messages page's lines about sending
+# and loading are named as Window.messages_said says. ({...}: filled in where they are used.)
 WORDS = {
     "en": {"title": "ArenaSweats collector", "collected": "COLLECTED", "in": "MATCHES IN", "all": "ALL TIME",
            "best": "BEST DAY", "rate": "/MIN", "dancer": "DANCER", "switch": "中文",
-           "yes": "YES", "no": "NO", "details": "DETAILS",
+           "yes": "YES", "no": "NO", "help": "HELP", "back": "BACK", "log": "LOG >", "log_title": "LOG",
+           "copy": "COPY", "copied": "COPIED", "message": "MESSAGE ARENASWEATS", "message_us": "MESSAGE US",
+           "replies": ("1 NEW REPLY", "%d NEW REPLIES"), "messages": "MESSAGES", "send": "SEND",
            "hint": "Click the dancer to change it. Drag to move it.", "click": ("CLICK TO SWAP", "DRAG TO MOVE"),
            "about": "Reads Arena match history from your own League client, read-only, and shares it with ArenaSweats.\n"
-                    "Open source, MIT licence: "},
+                    "Open source, MIT licence: ",
+           "faces": "Faces: you have collected for {hours} hours (fast mode counts {fast} times). The next face comes "
+                    "at {next} hours.",
+           "last_face": "Faces: you have collected for {hours} hours (fast mode counts {fast} times). You have every "
+                        "face.",
+           "trouble": "Something wrong? Click MESSAGE ARENASWEATS and tick Attach my log, or click LOG, then COPY, and "
+                      "paste it to us.",
+           "first": "Write to us about anything: a problem, a question, an idea. We read every message and reply here.",
+           "attach": "Attach my log (helps us fix problems)", "you": "You", "us": "ArenaSweats",
+           "sending": "Sending...", "sent": "Sent. We will reply here.", "empty": "Write something first.",
+           "too_long": "Too long: {count} characters. At most {most}.",
+           "limit": "You can send up to {most} messages a day. Please try again tomorrow.",
+           "offline": "Can't reach ArenaSweats right now. Please try again later.",
+           "not_yet": "Not connected to ArenaSweats yet. Please try again in a minute.",
+           "refused": "ArenaSweats did not take it (error {status}). Please try again later.",
+           "demo": "This is a demo: nothing is sent.", "loading": "Loading...",
+           "unloaded": "Can't load the messages right now. They come once ArenaSweats can be reached."},
     "zh": {"title": "ArenaSweats 采集器", "collected": "采集场数", "in": "用时", "all": "总计", "best": "单日最高",
-           "rate": "场/分", "dancer": "小人", "switch": "EN", "yes": "是", "no": "否",
-           "details": "详情", "hint": "点击小人可以更换，拖动可以移动。",
+           "rate": "场/分", "dancer": "小人", "switch": "EN", "yes": "是", "no": "否", "help": "帮助", "back": "返回",
+           "log": "日志 >", "log_title": "日志", "copy": "复制", "copied": "已复制", "message": "给 ARENASWEATS 留言",
+           "message_us": "留言", "replies": ("1 条新回复", "%d 条新回复"), "messages": "留言", "send": "发送",
+           "hint": "点击小人可以更换，拖动可以移动。",
            "click": ("点击切换",),
            "about": "从你自己的英雄联盟客户端读取斗魂竞技场的对局记录（只读不改），并分享给 ArenaSweats。\n"
-                    "开源，MIT 许可证："}}
+                    "开源，MIT 许可证：",
+           "faces": "表情：你已经采集了 {hours} 小时（快速模式按 {fast} 倍计算）。采集满 {next} 小时会出现下一个表情。",
+           "last_face": "表情：你已经采集了 {hours} 小时（快速模式按 {fast} 倍计算）。你已经拥有全部表情。",
+           "trouble": "遇到问题？点击“给 ARENASWEATS 留言”并勾选“附上我的日志”；或者点击“日志”，再点“复制”，"
+                      "然后粘贴发给我们。",
+           "first": "有什么都可以写给我们：遇到的问题、疑问或想法。每条留言我们都会看，并在这里回复。",
+           "attach": "附上我的日志（帮助我们解决问题）", "you": "你", "us": "ArenaSweats",
+           "sending": "正在发送……", "sent": "已发送。我们会在这里回复。", "empty": "请先写点内容。",
+           "too_long": "太长了：{count} 个字，最多 {most} 个字。", "limit": "每天最多发送 {most} 条留言，请明天再试。",
+           "offline": "暂时连不上 ArenaSweats，请稍后再试。", "not_yet": "还没有连接到 ArenaSweats，请过一会儿再试。",
+           "refused": "ArenaSweats 没有收下这条留言（错误 {status}），请稍后再试。", "demo": "这是演示：不会发送任何内容。",
+           "loading": "正在加载……", "unloaded": "暂时无法加载留言，连上 ArenaSweats 后就会显示。"}}
+MESSAGES_A_DAY = 10     # ArenaSweats takes at most this many messages a day from one collector (then it answers 429)
 RIOT_NOTICE = (
     "ArenaSweats isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone "
     "officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are "
@@ -4778,7 +4837,7 @@ def asking(kind):
 
 
 def call_attention():
-    """There is something to read in the details: the window, if there is one, says so until they are opened."""
+    """There is something to read in the log: the window, if there is one, says so until it is read (Window.unread)."""
     if window:
         window.unread = True
 
@@ -4799,24 +4858,56 @@ def read_me(data):
                  for value in (as_dict(data).get("total"), as_dict(data).get("best_day")))
 
 
+def read_newest(data):
+    """The id of the newest message from ArenaSweats to this install (0: there is none) from GET /v1/me. None from an
+    older ArenaSweats, or when it cannot be right."""
+    value = as_dict(data).get("newest_from_us")
+    return value if is_whole(value, 0, 2 ** 53) else None
+
+
+Message = namedtuple("Message", "id at sender text")    # in the conversation with ArenaSweats; sender: "you" or "us"
+
+
+def read_messages(data):
+    """[Message], oldest first, from GET /v1/messages. Raises ValueError when it is not such a list."""
+    items = as_dict(data).get("messages")
+    if not isinstance(items, list) or len(items) > 1000:
+        raise ValueError("it holds no list of messages")
+    messages = [Message(*(as_dict(item).get(name) for name in ("id", "at", "from", "text"))) for item in items]
+    for one in messages:
+        if not (is_whole(one.id, 1, 2 ** 53) and is_whole(one.at, 0, 2 ** 34) and one.sender in ("you", "us")
+                and isinstance(one.text, str) and len(one.text) <= 100000):
+            raise ValueError("a message that cannot be right: %.200r" % (one,))
+    return sorted(messages, key=lambda one: one.id)
+
+
+def face_level(seconds):
+    """Which of FACES is shown after this much collecting (seconds, fast mode counted FAST_COUNTS times)."""
+    return max(number for number, hours in enumerate(FACE_HOURS) if seconds >= hours * 3600)
+
+
 class Rates:
     """The run's length and matches, and the chart: each whole minute's matches, or None (a gap) when it collected for
     less than half of it, for the last CHART_MINUTES, also from before a restart (load). A helper's matches come in
     bursts, so the chart and the number beside it show the average of the last AVERAGE_MINUTES in which it collected
-    (gaps are left out: after a game it goes on from before it)."""
+    (gaps are left out: after a game it goes on from before it). And how long it has collected on this PC over all runs
+    (`lifetime`, for the face: see FACE_HOURS), which is kept with the chart."""
 
     def __init__(self):
         self.minutes = deque(maxlen=KEPT_MINUTES)
         self.whole = 0                  # whole minutes that were ever in it (each column stays where it is till it goes)
         self.ended = None               # when the last whole minute ended (time.time())
         self.matches = self.seconds = self.collected_for = 0    # (seconds: pauses included)
+        self.lifetime = 0               # seconds it collected on this PC, ever (a second in fast mode: FAST_COUNTS)
         self.part = self.part_on = self.part_matches = 0        # the minute that is not whole yet: how much of it has
                                                                 # passed, how much of that it collected, its matches
         self.top, self.low_since = SCALES[0], None              # the chart's height, and since when the line stays low
 
-    def step(self, passed, matches, collecting):
-        """`passed` seconds have gone by. There are `matches` now, and it is collecting or not."""
+    def step(self, passed, matches, collecting, fast=False):
+        """`passed` seconds have gone by. There are `matches` now, and it is collecting or not (`fast`: in fast mode)."""
         collecting = collecting and passed < 120        # (after more than that, the PC has slept)
+        if collecting:
+            self.lifetime += passed * (FAST_COUNTS if fast else 1)
         new, self.matches = matches - self.matches, matches
         self.part_matches += new
         while passed > 0:
@@ -4878,17 +4969,24 @@ class Rates:
         return self.top
 
     def save(self, path):
-        """Keep the chart's minutes. Raises OSError."""
-        write_file(path, json.dumps({"version": 1, "ended": self.ended, "minutes": list(self.minutes)}).encode())
+        """Keep the chart's minutes, and how long it has collected. Raises OSError."""
+        write_file(path, json.dumps({"version": 1, "ended": self.ended, "minutes": list(self.minutes),
+                                     "collected": int(self.lifetime)}).encode())
 
     def load(self, path):
-        """The minutes that save kept, with the time since then as a gap. None when there are none, or they cannot be
-        right (also when the clock was put back)."""
+        """What save kept: how long it has collected (0 when that is not there, or cannot be right), and the minutes,
+        with the time since then as a gap. None of those when they are not there, or cannot be right (also when the clock
+        was put back)."""
         try:
             with open(path, "rb") as handle:
                 data = json.loads(handle.read(64 * 1024))
+        except (OSError, ValueError):
+            return
+        collected = as_dict(data).get("collected")
+        self.lifetime = collected if is_whole(collected, 0, 10 ** 12) else 0
+        try:
             minutes, since = data["minutes"], (time.time() - data["ended"]) / 60
-        except (OSError, ValueError, KeyError, TypeError):
+        except (KeyError, TypeError):
             return
         if data.get("version") != 1 or not isinstance(minutes, list) or len(minutes) > KEPT_MINUTES or not all(
                 count is None or is_whole(count, 0, 100000) for count in minutes) or not 0 <= since < CHART_MINUTES:
@@ -5726,6 +5824,8 @@ GLASS, DARK = (206, 170, 98), (30, 14, 12)      # the LCD, and what it shows,
 SHADOW, UNLIT = (160, 126, 64), (192, 156, 86)  # ... its shadow on the glass, and shapes that are not lit
 SHELL = [(0, (186, 66, 58)), (0.16, (160, 52, 47)), (0.55, (128, 38, 36)), (1, (106, 29, 29))]
 EDGE, DEEP = (98, 22, 24), (90, 22, 24)         # the dark sides of its edge, clearly red: the window ends there
+LIT_RED = ((255, 112, 92), (222, 48, 40))       # a red key's face (the X's under the mouse)
+LINE, LINE_SHADOW = (255, 214, 132), (60, 12, 14)   # the line under the status, on the shell
 LCD = (18, 58, 168, 140)                        # the LCD's place, width and height, in units
 
 
@@ -5803,7 +5903,7 @@ DIGITS = read_letters("""
 , .. .. .. .. .. .. .. ## ## .# #.
 - .... .... .... .... #### #### .... .... ....
 """)
-# The faces the LCD shows, 32 x 32 units: a row in 8 hexadecimal digits. ("shut": the smile blinks.)
+# The faces the LCD shows (FACES), 32 x 32 units: a row in 8 hexadecimal digits. ("shut": the smile blinks.)
 FACE_ROWS = {
     "smile": "000ff00000781e0000c00300030000c0060000600c000030180000181000000820000004602004064030060240100202c0f81f03"
              "80781e0180700e0180700e01800000018000000180000001c180018341c0038241e0078260f00f06207ffe04103ffc08181ff818"
@@ -5819,7 +5919,25 @@ FACE_ROWS = {
             "0c00c03006000060030000c000c0030000781e00000ff000",
     "stars": "000ff00000781e0000c00300030000c0060000600c000030184002181040020820e0070460e007065ffffffa47fe7fe2c3f81fc3"
              "81f00f8181f81f8183b81dc1831818c18000000180000001c30000c3438001c243e007c261ffff8621ffff8410ffff0818781e18"
-             "0c300c30061c38600303c0c000c0030000781e00000ff000"}
+             "0c300c30061c38600303c0c000c0030000781e00000ff000",
+    "grin": "000ff00000781e0000c00300030000c0060000600c000030180000181000000820300c0460781e0640781e0240781e02c0781e0380"
+            "300c01800000018000000187ffffe18400002184000021c7ffffe343ffffc243ffffc261ffff8620f00f0410700e08181ff8180c00"
+            "003006000060030000c000c0030000781e00000ff000",
+    "hearts": "000ff00000781e0000c00300030000c0060000600c00003018000018100000082000000461b00d8643f81fc243f81fc2c1f00f83"
+              "80e007018040020180000001800000018000000180000001c180018341c0038241e0078260f00f06207ffe04103ffc08181ff818"
+              "0c01803006000060030000c000c0030000781e00000ff000",
+    "party": "000180001803c080000180400083c0000083c0000004200c400ff000203ffc0000e81704019ff984033ffcc006000060040000208"
+             "c00003048600610189009181000000810000008100000081000000a1000000c107ffe08187ffe18083ffc100c1ff8300407e02006"
+             "000060030000c00180018000e0070000381c00000ff000",
+    "crown": "0001800000c3c30000c1830000e3c70000f7ef0000ffff0000ffff0000fcff0000ffff0001800180030000c006000060040000200"
+             "c300c3008381c1018381c18100000081000000810000008100000081060018810700388183c0f18080ff0100c0000300400002006"
+             "000060030000c00180018000e0070000381c00000ff000",
+    "diamond": "00000010000000100000006c0000001000000010007ffe0000c1830001e3c78002e3c74005f7efa009f7ef9013ffffc83ffffff"
+               "c100810080808101008042010040420200204204001042080010420800084210000424200082244001422440008124800000a50"
+               "00000660000005a0000003c000000180000000000000000000",
+    "goat": "0000000000000fe000003ff800007ffc0000f83e0001e00f0003c00700038002000780000007f000000ff800001ff800007ffc0000"
+            "fffff001e7fff807e7fffe0fffffff1fffff0017ffff003fffff003ffffe0000fffe001ffffc0007fffc0003fe000001f8000001f8"
+            "000000f8000000f8000000f000000070000000700000"}
 # The website's icon (its favicon, made 128 pixels wide with 128 colours): the only picture.
 ICON = """
 iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAMAAAD04JH5AAABgFBMVEXatGjWr2HWq1nPq2LUpk/PplXKpVzOok7NoEvMoE7JoVPFoFjJnkvInEnG
@@ -6214,12 +6332,12 @@ def window_calls():
 
 
 def only_body(root, wide, high, corner, owner=None):
-    """Cut a Tk window that is not shown yet down to its body: a box of this size with cut corners. Its title bar, its
-    frame and those corners are then no part of it, for the eye and for the mouse, and Windows draws no shadow, edge or
-    round corners for a window that is cut. It keeps the styles Tk gave it. So to Windows it is like any other window:
-    in the taskbar and in Alt+Tab, to be minimised, restored and closed. With an `owner`, it stays above that one, is
-    minimised with it, and is in neither. (With Tk's own `transient` it would be a new window, with its frame, whenever
-    the owner is restored.) Returns where the body is in the whole window."""
+    """Cut a Tk window down to its body: a box of this size with cut corners (before it is shown, and again when its
+    size has changed). Its title bar, its frame and those corners are then no part of it, for the eye and for the mouse,
+    and Windows draws no shadow, edge or round corners for a window that is cut. It keeps the styles Tk gave it. So to
+    Windows it is like any other window: in the taskbar and in Alt+Tab, to be minimised, restored and closed. With an
+    `owner`, it stays above that one, is minimised with it, and is in neither. (With Tk's own `transient` it would be a
+    new window, with its frame, whenever the owner is restored.) Returns where the body is in the whole window."""
     if os.name != "nt":
         return 0, 0
     root.update_idletasks()
@@ -6242,7 +6360,7 @@ def only_body(root, wide, high, corner, owner=None):
 
 
 class WindowOutput(io.TextIOBase):
-    """What the program prints, for the window's details."""
+    """What the program prints, for the window's log."""
 
     def __init__(self, hear):
         super().__init__()
@@ -6281,11 +6399,13 @@ class Body:
             self.canvas.bind(event, action)
 
     def draw_shell(self, wide, high):
-        """The body itself, of this size in pixels: `base`, which everything else is drawn on."""
+        """The body itself, of this size in pixels: `base`, which everything else is drawn on. (Again: in place of the
+        one there was.)"""
         unit, cut = self.unit, self.CUT * self.unit
         self.canvas.configure(width=wide, height=high)
+        self.canvas.delete("shell")
         self.screen = self.tkinter.PhotoImage(master=self.root, width=wide, height=high)
-        self.canvas.create_image(0, 0, anchor="nw", image=self.screen)
+        self.canvas.create_image(0, 0, anchor="nw", image=self.screen, tags="shell")
         base = self.base = Picture(wide, high, SHELL[1][1])
         base.octagon(0, 0, wide, high, cut, lambda at: fade(SHELL, at))
         dice = random.Random(2)                         # flecks in the red
@@ -6297,12 +6417,17 @@ class Body:
 
     def appear(self, middle, owner=None):
         """Show the window, with its middle at this point of the screen."""
+        self.cut(owner)
+        self.put(middle[0] - self.base.w // 2, middle[1] - self.base.h // 2, middle)
+        self.root.deiconify()
+
+    def cut(self, owner=None):
+        """Cut the window down to its body (only_body), as it is now: as it opens, and when it has become wider or
+        narrower."""
         try:
             self.inner = only_body(self.root, self.base.w, self.base.h, self.CUT * self.unit, owner)
         except Exception as error:          # (then it has its frame, but everything in it works)
             log.warning("the window keeps its frame: %s: %s", type(error).__name__, error)
-        self.put(middle[0] - self.base.w // 2, middle[1] - self.base.h // 2, middle)
-        self.root.deiconify()
 
     # -- where it is -----------------------------------------------------------------------------------------------
     def middle(self):
@@ -6361,16 +6486,17 @@ class Body:
         part.mask(mask, left, top, unit, colour)
         return wide / size
 
-    def key(self, part, name, x, y, wide, high, action, gold=False, lit=None):
-        """A key standing out of the shell, which can be clicked; returns how far it is pushed in. `lit`: its face under
-        the mouse (otherwise it only gets lighter)."""
+    def key(self, part, name, x, y, wide, high, action, gold=False, lit=None, red=False):
+        """A key standing out of the shell, which can be clicked; returns how far it is pushed in. Gold, red (something
+        waits behind it) or dark. `lit`: its face under the mouse (otherwise it only gets lighter)."""
         unit = self.unit
         self.hots[name] = (x, y, wide, high + 2, action)
         over = self.over == name
         down = 2 if over and self.pressed == name else 0
         part.octagon((x - 1) * unit, (y - 1) * unit, (wide + 2) * unit, (high + 4) * unit, 3 * unit, (40, 6, 10), unit)
-        part.octagon(x * unit, (y + 2) * unit, wide * unit, high * unit, 2 * unit, (96, 62, 24) if gold else (6, 4, 6), unit)
-        face = ((248, 212, 124), (206, 156, 72)) if gold else ((66, 52, 52), (30, 22, 24))
+        side = (96, 62, 24) if gold else (110, 16, 14) if red else (6, 4, 6)
+        part.octagon(x * unit, (y + 2) * unit, wide * unit, high * unit, 2 * unit, side, unit)
+        face = ((248, 212, 124), (206, 156, 72)) if gold else LIT_RED if red else ((66, 52, 52), (30, 22, 24))
         if over:
             face = lit or tuple(mix(colour, WHITE, 0.2) for colour in face)
         part.octagon(x * unit, (y + down) * unit, wide * unit, high * unit, 2 * unit, lambda at: mix(*face, at), unit)
@@ -6378,7 +6504,7 @@ class Body:
         return down
 
     def close_key(self, part, x, y):
-        down = self.key(part, "close", x, y, 14, 12, self.close, lit=((255, 112, 92), (222, 48, 40)))
+        down = self.key(part, "close", x, y, 14, 12, self.close, lit=LIT_RED)
         for step in range(7):
             for place in (step, 6 - step):
                 part.rect((x + 3 + place) * self.unit, (y + 2 + step + down) * self.unit, 2 * self.unit, 2 * self.unit, WHITE)
@@ -6418,52 +6544,6 @@ class Body:
             self.refresh()
 
 
-class Details(Body):
-    """A second body, over the window: what the program printed (the collector's own lines), how to use the dancer, and
-    About with Riot's notice."""
-
-    def __init__(self, window):
-        tk, words, unit, back = window.tkinter, WORDS[window.lang], window.unit, "#0b0808"
-        self.prepare(tk, tk.Toplevel(window.root), unit)
-        self.root.title(words["title"])
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
-        self.root.bind("<Escape>", lambda event: self.close())
-        box = tk.Frame(self.canvas, bg=back, padx=5 * unit, pady=4 * unit)
-
-        def label(text, size, colour, gap):
-            tk.Label(box, text=text, bg=back, fg="#%02x%02x%02x" % colour, wraplength=196 * unit, justify="left",
-                     font=("Microsoft YaHei UI", -size * unit // 2), anchor="w").pack(fill="x", pady=(0, gap * unit))
-        label("%s %s" % (words["title"], VERSION), 13, GOLD, 1)
-        label(words["about"] + "github.com/BelugaWhale/arenasweats-collector", 12, WHITE, 4)
-        label(words["hint"], 12, GOLD, 4)
-        log_text = self.log_text = tk.Text(
-            box, bg="black", fg="#b9a67c", font=("Consolas", -6 * unit), height=12, width=1, wrap="word", relief="flat",
-            highlightthickness=1, highlightbackground="#5a3c18", padx=3 * unit, pady=2 * unit, state="disabled")
-        log_text.bind("<Button-1>", lambda event: log_text.focus_set())     # (so that it can be copied with Ctrl+C)
-        log_text.pack(fill="x", pady=(0, 4 * unit))
-        for notice in RIOT_NOTICE:
-            label(notice, 12, (150, 138, 124), 2)
-        box.update_idletasks()
-        wide, high = -(-box.winfo_reqwidth() // unit), -(-box.winfo_reqheight() // unit)        # in units
-        self.across = wide + 20
-        self.draw_shell(self.across * unit, (high + 36) * unit)
-        self.base.octagon(8 * unit, 23 * unit, (wide + 4) * unit, (high + 5) * unit, 3 * unit, (206, 88, 76), unit)
-        self.base.octagon(8 * unit, 23 * unit, (wide + 4) * unit, (high + 4) * unit, 3 * unit, (11, 8, 8), unit)
-        self.words(self.base, words["details"], 14, 10, WHITE, window.lang == "en", (60, 12, 14))
-        self.show(self.base)
-        self.canvas.create_window(10 * unit, 25 * unit, anchor="nw", window=box, width=wide * unit, height=high * unit)
-        self.refresh()
-
-    def refresh(self):
-        part = self.part(self.across - 29, 5, 19, 19)
-        self.close_key(part, self.across - 28, 7)
-        self.show(part)
-
-    def close(self):
-        self.closed = True
-        self.root.destroy()
-
-
 class Window(Body):
     """The collector's window, which is the program for most people: a red pocket toy with a gold LCD, in English or
     Simplified Chinese.
@@ -6472,8 +6552,10 @@ class Window(Body):
     collector never waits for the window, also when it is hidden or hangs, except for the answer to a start-up question,
     and for that no longer than the question waits for a person. The window never comes to the front or takes the
     keyboard by itself, except as it opens.
-    A part of it is only drawn when what it shows has changed (refresh), and nothing is while it is minimised."""
-    WIDE, HIGH = 204, 240                   # in units
+    A part of it is only drawn when what it shows has changed (refresh), and nothing is while it is minimised.
+    Its log slides out to the right (toggle_log), and a page can take the whole window: help, or the messages to and
+    from ArenaSweats (show_page). Collecting goes on meanwhile."""
+    WIDE, HIGH = 204, 266                   # in units (without the log)
     ROOM = 84                               # for the status' words, in units: bold ones where they fit
 
     def __init__(self, opts):
@@ -6486,8 +6568,8 @@ class Window(Body):
         self.made = self.told = None        # the Collector, once start() has made it (attach), and its latest facts()
         self.begins = "starting"            # before that: what it does (starts_with)
         self.text, self.heard, self.hearing = "", 0, threading.Lock()   # what it printed last, and how much in all
-        self.unread = self.explained = False    # there is something to read in the details (call_attention); they have
-                                            # opened by themselves after an error that ended the run
+        self.unread = self.explained = False    # there is something to read in the log (call_attention); it has come
+                                            # out by itself after an error that ended the run
         self.question = None                # the start-up question on screen: (its kind, when it ends, a queue for the answer)
         self.offered = ""                   # the newer version that the update question is about
         self.me = (None, None)              # ArenaSweats' numbers: read_me. None: not known
@@ -6516,10 +6598,27 @@ class Window(Body):
         self.chart_file = None if opts.demo else os.path.join(data_folder(opts), "chart.json")
         if self.chart_file:
             self.rates.load(self.chart_file)
-        self.chart_kept, self.chart_saved = self.rates.whole, time.monotonic()
+        self.chart_saved = time.monotonic()
         self.asked, self.beat, self.visible = None, 0, False
         self.mistake = None                 # the last one in its own code (window_failed)
-        self.box = None                     # the details, once they have been opened (Details)
+        self.level = face_level(self.rates.lifetime)
+        self.chart_kept = self.rates.whole, int(self.rates.lifetime)
+        # How it is laid out: a page in place of everything else ("help", "messages" or None), and whether the log is
+        # out. `built`: (page, log out) as it is drawn now (arrange); `parts`: the Tk widgets on it then.
+        self.page, self.log_out, self.built, self.parts = None, False, (None, False), []
+        self.log_text = self.talk = self.writing = self.said_label = None   # (some of those widgets)
+        self.written = 0                    # how much of what was printed is in the log (write_log)
+        self.copied = float("-inf")         # when the log was last copied (time.monotonic())
+        # The messages to and from ArenaSweats. `seen`: the newest one the helper has seen ("messages_seen").
+        seen = config.get("messages_seen")
+        self.seen = seen if is_whole(seen, 0, 2 ** 53) else 0
+        self.conversation = None            # [Message] as last read (read_messages); None: not read yet
+        self.newest = self.counted = 0      # the newest from ArenaSweats that GET /v1/me told of; the newest for which
+                                            # the conversation was read (ask_numbers)
+        self.answers = queue.Queue()        # what those requests brought, for the window's thread (take_answers)
+        self.loading = self.posting = False     # the conversation, or a message, is on its way
+        self.said = None                    # the line on the messages page: (a key of WORDS, what goes in it) or None
+        self.draft, self.attaching = "", False  # what is in the box to write in, and whether the log goes along
         self.loops, self.waiting = [], {}
         self.shut = False                   # (the smile's eyes)
         self.ticked = time.monotonic()
@@ -6554,6 +6653,8 @@ class Window(Body):
         self.show(self.base)
         for key, answer in (("<Return>", None), ("<KP_Enter>", None), ("y", "y"), ("n", "n")):
             root.bind(key, lambda event, answer=answer: self.answer(answer))
+        root.bind("<Escape>", lambda event: self.show_page(None))
+        root.bind("<question>", lambda event: self.page != "messages" and self.show_page(None if self.page else "help"))
         root.bind("<Map>", lambda event: event.widget is root and self.shown(True))
         root.bind("<Unmap>", lambda event: event.widget is root and self.shown(False))
         self.refresh()
@@ -6570,10 +6671,16 @@ class Window(Body):
 
     # -- pictures ------------------------------------------------------------------------------------------------
     def draw_base(self):
-        """Everything that never changes: the shell, the icon, the LCD's glass and the status' slot."""
-        unit, (x, y, across, down) = self.unit, LCD
-        self.draw_shell(self.WIDE * unit, self.HIGH * unit)
+        """Everything that never changes: the shell, the icon, the LCD's glass and the status' slot, and the log's frame
+        when it is out. Or a page's frame."""
+        unit, (x, y, across, down), (page, log_out) = self.unit, LCD, self.built
+        self.draw_shell((self.WIDE + (DRAWER if log_out else 0)) * unit, self.HIGH * unit)
         base = self.base
+        if page:
+            self.draw_frame(base, 8, self.WIDE - 16, self.HIGH - 31)
+            self.words(base, WORDS[self.lang]["help" if page == "help" else "messages"], 14, 10, WHITE, True,
+                       LINE_SHADOW)
+            return
         # the LCD's frame, sunk into the shell
         base.octagon((x - 6) * unit, (y - 6) * unit, (across + 12) * unit, (down + 13) * unit, 8 * unit, (206, 88, 76))
         base.octagon((x - 6) * unit, (y - 6) * unit, (across + 12) * unit, (down + 11) * unit, 8 * unit, (60, 18, 20))
@@ -6610,6 +6717,18 @@ class Window(Body):
         base.octagon(53 * unit, 6 * unit, 101 * unit, 17 * unit, 2 * unit, (206, 88, 76), unit)
         base.octagon(53 * unit, 6 * unit, 101 * unit, 16 * unit, 2 * unit, (46, 8, 12), unit)
         base.octagon(54 * unit, 7 * unit, 99 * unit, 14 * unit, unit, (12, 6, 8), unit)
+        if log_out:                         # the seam it slides out of, and its frame
+            left = self.WIDE
+            base.rect((left - 2) * unit, 14 * unit, unit, (self.HIGH - 28) * unit, (70, 14, 16))
+            base.rect((left - 1) * unit, 14 * unit, unit, (self.HIGH - 28) * unit, (214, 104, 88))
+            self.words(base, WORDS[self.lang]["log_title"], left + 8, 10, WHITE, True, LINE_SHADOW)
+            self.draw_frame(base, left + 4, DRAWER - 16, self.HIGH - 33)
+
+    def draw_frame(self, base, x, wide, high):
+        """A dark panel sunk into the shell, from 23 units down, for what Tk draws: the log, or a page's words."""
+        unit = self.unit
+        base.octagon(x * unit, 23 * unit, wide * unit, high * unit, 3 * unit, (206, 88, 76), unit)
+        base.octagon(x * unit, 23 * unit, wide * unit, (high - 1) * unit, 3 * unit, (11, 8, 8), unit)
 
     def ink(self, part, mask, x, y):
         """Show a dark shape on the LCD, with its shadow on the glass behind it. It is faint while nothing is collected."""
@@ -6681,34 +6800,42 @@ class Window(Body):
         status = self.status()
         self.live = rates.now() if working else None
         shown = None if self.live is None else round(self.live)         # (what the number shows)
-        level = max(number for number, start in enumerate(LEVELS) if rates.matches >= start)
+        level = face_level(rates.lifetime)
         if level != self.level:
             self.level = level
-            if self.visible and not question:
+            if self.visible and not question and not self.page:
                 self.flash(6)
+        hand = self.over, self.pressed
+        if self.page:
+            seen = lang, self.attaching, hand
+            if self.drawn.get("page") != seen:
+                self.drawn["page"] = seen
+                self.draw_page()
+            return
         asking = question and (question, self.seconds_left(), self.over, self.pressed)
         beat = self.beat % 2
-        for name, seen in (("status", (status, beat if status[0] == "act" else 0)),
+        copied = time.monotonic() - self.copied < COPIED_SECONDS
+        for name, seen in (("status", (status, beat if status[0] == "act" else 0, self.log_look(), hand)),
                            ("question", (lang, asking)),
                            ("main", (rates.matches, run_time(rates.seconds, lang), lang, working)),
                            ("totals", (self.me, lang, working)),
                            ("chart", (rates.whole, shown, lang, working)),
                            ("head", (rates.whole, shown, lang, working, beat if working else 0)),
-                           ("corner", (self.over, self.pressed)),
-                           ("controls", (lang, self.dancer_on, self.over, self.pressed))):
-            if (name == "question" and not asking) or (name in ("main", "totals", "chart", "head") and asking):
+                           ("corner", hand),
+                           ("controls", (lang, self.dancer_on, hand)),
+                           ("talk", (lang, self.unseen(), hand)),
+                           ("copy", (lang, copied, hand))):
+            if (name == "question" and not asking) or (name in ("main", "totals", "chart", "head") and asking) or (
+                    name == "copy" and not self.built[1]):
                 continue
             if self.drawn.get(name) != seen:
                 self.drawn[name] = seen
                 getattr(self, "draw_" + name)()
 
-    def redraw(self):
-        self.drawn.clear()
-        self.refresh()
-
     def draw_status(self):
+        """The light and the words of what it does, the line under them when there is one, and the LOG key."""
         light, text, line = self.status()
-        unit, part, below = self.unit, self.part(52, 5, 103, 19), self.part(52, 24, 142, 17)
+        unit, part, below = self.unit, self.part(52, 5, 103, 19), self.part(52, 24, 142, 20)
         colour = {"go": (124, 226, 104), "wait": (246, 186, 74), "act": (255, 70, 56)}[light]
         if light == "act" and self.beat % 2:
             colour = mix(colour, BLACK, 0.65)
@@ -6716,14 +6843,30 @@ class Window(Body):
         part.octagon(58 * unit, 11 * unit, 5 * unit, 5 * unit, unit, colour, unit)
         part.rect(59 * unit, 12 * unit, unit, unit, mix(colour, WHITE, 0.8))
         self.words(part, text, 68, 10, WHITE, self.lang == "en" and text_mask(text, True).w <= self.ROOM)
-        if line:
-            wide = text_mask(line).w + 8
-            left = 190 - wide if wide > 130 else 60
-            below.octagon(left * unit, 26 * unit, wide * unit, 15 * unit, 2 * unit, (46, 8, 12), unit)
-            below.octagon(left * unit, 25 * unit, wide * unit, 15 * unit, 2 * unit, (250, 222, 150), unit)
-            self.words(below, line, left + 4, 29, (70, 10, 12))
+        if line:                            # (plain words on the shell, which fit left of the LOG key)
+            self.words(below, line, 54, 29, LINE, False, LINE_SHADOW)
+        look = self.log_look()
+        self.label_key(below, "log", WORDS[self.lang]["log"], 190, 26, 11, self.toggle_log, gold=look == "gold",
+                       red=look == "red")
         self.show(part)
         self.show(below)
+
+    def log_look(self):
+        """The LOG key: "gold" while the log is out, "red" when something in it waits to be read, else ""."""
+        if self.log_out:
+            return "gold"
+        return "red" if self.unread or self.state in WANTS_READING else ""
+
+    def label_key(self, part, name, text, right, y, high, action, wide=None, **look):
+        """A key with words in its middle, which ends at `right` (in units): as wide as the words and 7 more, or `wide`.
+        Chinese, which is taller, makes it at least 13 high. `look`: as Body.key."""
+        mask = text_mask(text)
+        width = mask.w - (0 if mask.h == 12 and ord(text[-1]) > 255 else 1)
+        wide, high = wide or width + 7, max(high, mask.h + 1)
+        x = right - wide
+        down = self.key(part, name, x, y, wide, high, action, **look)
+        self.words(part, text, x + wide // 2, y + (high - mask.h + 1) // 2 + (3 if mask.h == 12 else 0) + down,
+                   (72, 10, 12) if look.get("gold") else WHITE, middle=True)
 
     def draw_corner(self):
         """The keys that minimise and close it."""
@@ -6810,10 +6953,53 @@ class Window(Body):
             self.words(part, text, x + 23 + wide + 5, y + (1 + 9 * row if english else 5),
                        (255, 214, 132) if self.dancer_on else (164, 88, 78))
         right, size = 190, text_mask(words["switch"]).w + (6 if english else 8)     # (size: the language key's width)
-        down = self.key(part, "details", right - 13, y, 13, 17, self.open_details)
+        down = self.key(part, "help", right - 13, y, 13, 17, lambda: self.show_page("help"))
         self.words(part, "?", right - 13 + 4, y + 5 + down, WHITE)
         down = self.key(part, "language", right - 17 - size, y, size, 17, self.switch_language)
         self.words(part, words["switch"], right - 17 - size + (3 if english else 4), y + 5 + down, WHITE)
+        self.show(part)
+
+    def draw_talk(self):
+        """The row at the bottom, which opens the messages page: one key, or two when there are replies to read."""
+        part, words, y = self.part(12, 234, 182, 28), WORDS[self.lang], 237
+        unseen, talk = self.unseen(), lambda: self.show_page("messages")
+        if unseen:
+            down = self.key(part, "talk", 14, y, 86, 17, talk)
+            self.words(part, words["message_us"], 14 + 43, y + 5 + down, WHITE, middle=True)
+            down = self.key(part, "replies", 104, y, 86, 17, talk, red=True)
+            one, more = words["replies"]
+            self.words(part, one if unseen == 1 else more % unseen, 104 + 43, y + 5 + down, WHITE, middle=True)
+        else:
+            self.hots.pop("replies", None)
+            down = self.key(part, "talk", 14, y, 176, 17, talk)
+            self.words(part, words["message"], 14 + 88, y + 5 + down, WHITE, middle=True)
+        self.show(part)
+
+    def draw_copy(self):
+        """The log's COPY key, which says COPIED for a moment once it has been clicked."""
+        words, right = WORDS[self.lang], self.WIDE + DRAWER - 14
+        copied = time.monotonic() - self.copied < COPIED_SECONDS
+        wide = max(text_mask(words[name]).w for name in ("copy", "copied")) + 7
+        part = self.part(right - wide - 2, 5, wide + 4, 21)
+        self.label_key(part, "copy", words["copied" if copied else "copy"], right, 7, 12, self.copy_log, wide, gold=True)
+        self.show(part)
+
+    def draw_page(self):
+        """A page's keys: BACK, and on the messages page the tick for the log and SEND."""
+        unit, words = self.unit, WORDS[self.lang]
+        part = self.part(self.WIDE - 60, 5, 56, 21)
+        self.label_key(part, "back", words["back"], 190, 7, 12, lambda: self.show_page(None))
+        self.show(part)
+        if self.page != "messages":
+            return
+        y = self.HIGH - 30
+        part = self.part(10, y - 2, self.WIDE - 20, 22)
+        down = self.key(part, "attach", 12, y + 1, 13, 12, self.toggle_attach, gold=self.attaching)
+        if self.attaching:                  # a tick
+            for step in range(8):
+                part.rect((14 + step) * unit, (y + 5 + down + (step if step < 3 else 5 - step)) * unit, 2 * unit,
+                          2 * unit, (72, 10, 12))
+        self.label_key(part, "send", words["send"], 190, y, 14, self.send_message, gold=True)
         self.show(part)
 
     def draw_question(self):
@@ -6870,7 +7056,7 @@ class Window(Body):
 
     def blink(self):
         """The smile shuts its eyes for a moment."""
-        if FACES[self.level] == "smile" and not self.asked:
+        if FACES[self.level] == "smile" and not self.asked and not self.page:
             self.shut = True
             self.draw_face_alone()
             self.root.after(170, self.open_eyes)
@@ -6880,7 +7066,7 @@ class Window(Body):
         self.draw_face_alone()
 
     def draw_face_alone(self, there=True):
-        if not self.asked:
+        if not self.asked and not self.page:
             part = self.part(LCD[0] + 132, LCD[1] + 16, 33, 33)
             if there:
                 self.draw_face(part)
@@ -6902,11 +7088,7 @@ class Window(Body):
         self.lang, self.over = "en" if self.lang == "zh" else "zh", None
         save_config(careful=True, lang=self.lang)
         self.root.title(WORDS[self.lang]["title"])
-        if self.box and not self.box.closed:
-            middle = self.box.middle()
-            self.box.close()
-            self.open_details(middle)
-        self.redraw()
+        self.arrange(again=True)
 
     def toggle_dancer(self):
         self.dancer_on = not self.dancer_on
@@ -6919,18 +7101,340 @@ class Window(Body):
         self.guide_dancer()
         self.refresh()
 
-    def open_details(self, middle=None):
-        if self.box and not self.box.closed:
-            return self.box.root.lift()
-        self.box, self.written = Details(self), 0
-        self.write_details()
-        self.box.appear(middle or self.middle(), self.root)
+    def toggle_log(self):
+        """Slide the log out to the right (the window becomes DRAWER units wider), or back in."""
+        self.log_out = not self.log_out
+        self.arrange()
 
-    def write_details(self):
-        """Add what was printed since to the details, when they are open. They then count as read."""
-        if not self.box or self.box.closed:
+    def show_page(self, page):
+        """Show a page ("help" or "messages") in place of everything else, or (None) the window itself again."""
+        if page != self.page:
+            self.page = page
+            self.arrange()
+
+    def arrange(self, again=False):
+        """Draw the window anew when what it shows has changed (or `again`: its language has): a page, or the window
+        itself, with the log out or not. As it becomes wider or narrower, it is cut again (Body.cut), and all of it stays
+        on the screen, where its left side was."""
+        shown = self.page, self.log_out and not self.page
+        if shown == self.built and not again:
             return
-        self.unread, log_text = False, self.box.log_text
+        x, y, at, wider = self.root.winfo_rootx(), self.root.winfo_rooty(), self.middle(), shown[1] != self.built[1]
+        if self.writing:                    # (what is being written stays, for when the page is open again)
+            self.draft = self.writing.get("1.0", "end-1c")
+        for widget in self.parts:
+            widget.destroy()
+        self.canvas.delete("parts")
+        self.parts, self.log_text, self.talk, self.writing, self.said_label = [], None, None, None, None
+        self.built, self.over, self.pressed = shown, None, None
+        self.hots.clear()
+        self.drawn.clear()
+        self.canvas.configure(cursor="")
+        self.draw_base()
+        self.show(self.base)
+        if shown[0] == "help":
+            self.make_help()
+        elif shown[0] == "messages":
+            self.make_messages()
+        elif shown[1]:
+            self.make_log()
+        if wider:
+            self.cut()
+            self.put(x, y, at)
+        self.refresh()
+
+    def embed(self, widget, x, y, wide, high):
+        """Put a Tk widget on the window at (x, y), of this size (in units). It goes as the window changes (arrange)."""
+        unit = self.unit
+        self.canvas.create_window(x * unit, y * unit, anchor="nw", window=widget, width=wide * unit, height=high * unit,
+                                  tags="parts")
+        self.parts.append(widget)
+
+    def font(self, size, bold=False):
+        return ("Microsoft YaHei UI", -size * self.unit // 2) + (("bold",) if bold else ())
+
+    def make_log(self):
+        """The log, out to the right: what the program printed (the collector's own lines), which can be selected."""
+        unit = self.unit
+        log_text = self.log_text = self.tkinter.Text(
+            self.canvas, bg="black", fg="#b9a67c", font=("Consolas", -6 * unit), height=1, width=1, wrap="word",
+            relief="flat", highlightthickness=1, highlightbackground="#5a3c18", padx=3 * unit, pady=2 * unit,
+            state="disabled")
+        log_text.bind("<Button-1>", lambda event: log_text.focus_set())     # (so that it can be copied with Ctrl+C)
+        self.embed(log_text, self.WIDE + 6, 25, DRAWER - 20, self.HIGH - 37)
+        self.written = 0
+        self.write_log()
+
+    def copy_log(self):
+        """Put the whole log on the clipboard."""
+        with self.hearing:
+            text = self.text
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.copied = time.monotonic()
+        self.root.after(int(COPIED_SECONDS * 1000) + 50, self.refresh)
+
+    def make_help(self):
+        """The help page: what this is, how to use the dancer, the faces, what to do when something is wrong, and
+        Riot's notice."""
+        tk, words, unit, back = self.tkinter, WORDS[self.lang], self.unit, "#0b0808"
+        box = tk.Frame(self.canvas, bg=back, padx=5 * unit, pady=4 * unit)
+
+        def label(text, size, colour, gap, bold=False):
+            tk.Label(box, text=text, bg=back, fg="#%02x%02x%02x" % colour, wraplength=(self.WIDE - 32) * unit,
+                     justify="left", font=self.font(size, bold), anchor="w").pack(fill="x", pady=(0, gap * unit))
+        label("%s %s" % (words["title"], VERSION), 14, GOLD, 2, True)
+        label(words["about"] + "github.com/BelugaWhale/arenasweats-collector", 12, WHITE, 5)
+        label(words["hint"], 12, GOLD, 5, True)
+        label(self.faces_line(), 12, WHITE, 5)
+        label(words["trouble"], 12, GOLD, 6, True)
+        for notice in RIOT_NOTICE:
+            label(notice, 11, (150, 138, 124), 2)
+        self.embed(box, 10, 25, self.WIDE - 20, self.HIGH - 35)
+
+    def faces_line(self):
+        """For the help page: how long this PC has collected, and when the next face comes."""
+        level, words = face_level(self.rates.lifetime), WORDS[self.lang]
+        values = {"hours": "{:,}".format(int(self.rates.lifetime // 3600)), "fast": FAST_COUNTS}
+        if level + 1 == len(FACES):
+            return words["last_face"].format(**values)
+        return words["faces"].format(next="{:,}".format(FACE_HOURS[level + 1]), **values)
+
+    # -- the messages to and from ArenaSweats --------------------------------------------------------------------------
+    def make_messages(self):
+        """The messages page: the conversation (or, before there is one, what to write about), the box to write in, and
+        a line on what happened to what was sent. Below them, the tick for the log and SEND (draw_page)."""
+        tk, words, unit, back = self.tkinter, WORDS[self.lang], self.unit, "#0b0808"
+        page = tk.Frame(self.canvas, bg=back)
+        page.columnconfigure(0, weight=1)
+        talk = self.talk = tk.Text(page, bg=back, fg="#968a7c", font=self.font(12), height=3, width=1, wrap="word",
+                                   relief="flat", highlightthickness=0, bd=0, padx=2 * unit, cursor="arrow",
+                                   takefocus=0, state="disabled")
+        for name, side in (("you", "right"), ("us", "left")):
+            talk.tag_configure(name, justify=side, spacing3=4 * unit)
+        talk.grid(row=0, column=0, sticky="nsew", pady=(0, 3 * unit))
+        writing = self.writing = tk.Text(
+            page, bg="black", fg="#%02x%02x%02x" % WHITE, insertbackground="#%02x%02x%02x" % WHITE, font=self.font(12),
+            height=1, width=1, wrap="word", relief="flat", highlightthickness=1, highlightbackground="#5a3c18",
+            highlightcolor="#8a6428", padx=3 * unit, pady=2 * unit, undo=True)
+        writing.insert("1.0", self.draft)
+        writing.grid(row=1, column=0, sticky="nsew")
+        self.said_label = tk.Label(page, bg=back, font=self.font(12), anchor="w", justify="left",
+                                   wraplength=(self.WIDE - 24) * unit)
+        self.said_label.grid(row=2, column=0, sticky="ew", pady=(2 * unit, 0))
+        self.embed(page, 10, 25, self.WIDE - 20, self.HIGH - 57)
+        attach = tk.Label(self.canvas, text=words["attach"], bg=back, fg="#%02x%02x%02x" % WHITE, font=self.font(12),
+                          anchor="w", cursor="hand2")
+        attach.bind("<Button-1>", lambda event: self.toggle_attach())
+        self.embed(attach, 28, self.HIGH - 30, self.WIDE - 74, 14)
+        self.said = None
+        self.fill_talk()
+        writing.focus_set()
+        self.load_messages()
+
+    def fill_talk(self):
+        """Show the conversation as it is now, newest at the bottom (it then counts as seen), or what to write about."""
+        talk, words = self.talk, WORDS[self.lang]
+        page = talk.master
+        for widget in talk.window_names():
+            talk.nametowidget(widget).destroy()
+        talk.configure(state="normal")
+        talk.delete("1.0", "end")
+        if self.conversation:
+            for one in self.conversation:
+                self.bubble(one)
+            talk.configure(height=1)
+            self.writing.configure(height=5)
+            page.rowconfigure(0, weight=1)
+            page.rowconfigure(1, weight=0)
+            self.mark_seen()
+        else:
+            talk.insert("end", words["first"])
+            talk.configure(height=3)
+            page.rowconfigure(0, weight=0)
+            page.rowconfigure(1, weight=1)
+        talk.configure(state="disabled")
+        talk.update_idletasks()
+        talk.yview_moveto(1.0)
+
+    def bubble(self, one):
+        """A message in the conversation: ours on the left, in gold; the helper's own on the right."""
+        tk, talk, unit, ours = self.tkinter, self.talk, self.unit, one.sender == "us"
+        fill, edge, ink = ((52, 38, 14), (120, 88, 30), GOLD) if ours else ((30, 26, 26), (70, 60, 56), (150, 138, 124))
+        colour = "#%02x%02x%02x"
+        box = tk.Frame(talk, bg=colour % fill, highlightthickness=1, highlightbackground=colour % edge, padx=4 * unit,
+                       pady=2 * unit)
+        who = "%s%s%s" % (WORDS[self.lang]["us" if ours else "you"], ", " if self.lang == "en" else "，", self.when(one.at))
+        text = "".join(mark for mark in one.text if mark.isprintable() or mark == "\n")
+        for words, font, size in ((who, self.font(11), ink), (text, self.font(12), WHITE)):
+            tk.Label(box, text=words, bg=colour % fill, fg=colour % size, font=font, justify="left", anchor="w",
+                     wraplength=(self.WIDE - 70) * unit).pack(anchor="w")
+        for widget in (box,) + tuple(box.winfo_children()):     # (the wheel scrolls the conversation over them too)
+            widget.bind("<MouseWheel>", lambda event: talk.yview_scroll(-1 if event.delta > 0 else 1, "units"))
+            widget.bind("<Button-4>", lambda event: talk.yview_scroll(-1, "units"))
+            widget.bind("<Button-5>", lambda event: talk.yview_scroll(1, "units"))
+        start = talk.index("end-1c")
+        talk.window_create("end", window=box)
+        talk.insert("end", "\n")
+        talk.tag_add("us" if ours else "you", start, "end-1c")
+
+    def when(self, at):
+        """When a message was sent, in the PC's own time: 7 Dec 21:14, 12月7日 21:14."""
+        moment = time.localtime(at)
+        if self.lang == "zh":
+            return "%d月%d日 %02d:%02d" % (moment.tm_mon, moment.tm_mday, moment.tm_hour, moment.tm_min)
+        return "%d %s %02d:%02d" % (moment.tm_mday, ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
+                                                     "Nov", "Dec")[moment.tm_mon - 1], moment.tm_hour, moment.tm_min)
+
+    def unseen(self):
+        """How many messages from ArenaSweats the helper has not seen yet."""
+        return sum(one.sender == "us" and one.id > self.seen for one in self.conversation or ())
+
+    def mark_seen(self):
+        """The conversation has been shown: keep the newest message's id, so that a restart shows nothing as new."""
+        newest = max(one.id for one in self.conversation)
+        if newest > self.seen:
+            self.seen = newest
+            if not self.opts.demo:
+                save_config(careful=True, messages_seen=newest)
+
+    def toggle_attach(self):
+        self.attaching = not self.attaching
+        self.refresh()
+
+    def say_on_page(self, key, **values):
+        """Say on the messages page what happened (a key of WORDS, with what goes in it), or nothing (None)."""
+        self.said = key and (key, values)
+        label = self.said_label
+        if label:
+            key, values = self.said or ("", {})
+            good = key in ("sending", "sent", "loading")
+            label.configure(text=WORDS[self.lang][key].format(**values) if key else "",
+                            fg="#%02x%02x%02x" % (GOLD if good else (255, 140, 120)))
+
+    def server_now(self):
+        """The upload address with its key, through which messages go, or None: not yet (or a test run, or the demo)."""
+        server = self.made and self.made.server
+        return server if server and server.key and not self.opts.demo else None
+
+    def send_message(self):
+        """SEND: the message in the box goes to ArenaSweats in a thread of its own (post), with the log when it is
+        ticked. Not while one is on its way. The page says what happened (take_answers)."""
+        text = self.writing.get("1.0", "end-1c").strip() if self.writing else ""
+        if self.posting:
+            return
+        if not text:
+            return self.say_on_page("empty")
+        if len(text) > MESSAGE_CHARACTERS:
+            return self.say_on_page("too_long", count="{:,}".format(len(text)), most="{:,}".format(MESSAGE_CHARACTERS))
+        if self.opts.demo:
+            return self.say_on_page("demo")
+        server = self.server_now()
+        if not server:
+            return self.say_on_page("not_yet")
+        with self.hearing:
+            log_text = self.text[-MESSAGE_LOG:] if self.attaching else ""
+        self.posting = True
+        self.say_on_page("sending")
+        threading.Thread(target=self.post, args=(self.made, server, text, log_text or None), daemon=True).start()
+
+    def post(self, made, server, text, log_text):
+        """In a thread of its own: send a message (see send_message)."""
+        status, data = None, None
+        try:
+            with made.beside:               # (see Collector.tell)
+                status, data = server.send_message(text, log_text)
+        finally:
+            self.answers.put(("posted", status, data, text))
+
+    def load_messages(self):
+        """Have the conversation read again, in a thread of its own; the messages page shows it once it is there."""
+        server = self.server_now()
+        if not server:
+            if self.conversation is None and not self.opts.demo:
+                self.say_on_page("not_yet")
+            return
+        if self.loading:
+            return
+        self.loading = True
+        if self.conversation is None:
+            self.say_on_page("loading")
+        threading.Thread(target=self.get_messages, args=(self.made, server, True), daemon=True).start()
+
+    def get_messages(self, made, server, asked=False):
+        """In a thread that is not the window's: read the conversation with ArenaSweats (`asked`: for the messages page,
+        see load_messages). Returns whether it could."""
+        messages = None
+        try:
+            with made.beside:               # (see Collector.tell)
+                status, data = server.messages()
+            if status == 200:
+                messages = read_messages(data)
+            elif status:
+                log.warning("GET /v1/messages answered %s", status)
+        except ValueError as error:
+            log.warning("GET /v1/messages answered what cannot be right: %s", error)
+        finally:
+            self.answers.put(("read", messages, asked))
+        return messages is not None
+
+    def take_answers(self):
+        """In the window's thread: what the requests about messages brought (get_messages, post)."""
+        while True:
+            try:
+                kind, *answer = self.answers.get_nowait()
+            except queue.Empty:
+                return
+            if kind == "read":
+                self.read_answer(*answer)
+            else:
+                self.post_answer(*answer)
+
+    def read_answer(self, messages, asked):
+        if asked:
+            self.loading = False
+        loading = self.said and self.said[0] == "loading"
+        if messages is None:
+            if loading or (self.page == "messages" and self.conversation is None and not self.said):
+                self.say_on_page("unloaded")
+            return
+        changed, self.conversation = messages != self.conversation, messages
+        if loading:
+            self.say_on_page(None)
+        if self.page == "messages" and changed:
+            self.fill_talk()
+        self.refresh()
+
+    def post_answer(self, status, data, text):
+        self.posting = False
+        if status == 200:
+            message = Message(as_dict(data).get("id"), as_dict(data).get("at"), "you", text)
+            self.draft, self.attaching = "", False
+            if self.writing and self.writing.get("1.0", "end-1c").strip() == text:
+                self.writing.delete("1.0", "end")
+            self.say_on_page("sent")
+            if is_whole(message.id, 1, 2 ** 53) and is_whole(message.at, 0, 2 ** 34):
+                self.conversation = (self.conversation or []) + [message]
+                if self.page == "messages":
+                    self.fill_talk()
+            else:
+                log.warning("POST /v1/messages answered 200 with %.200r", data)
+                if self.page == "messages":
+                    self.load_messages()    # (it shows the message as ArenaSweats has it)
+        elif status == 429:
+            self.say_on_page("limit", most=MESSAGES_A_DAY)
+        elif status == 0:
+            self.say_on_page("offline")
+        else:
+            log.warning("POST /v1/messages answered %s", status)
+            self.say_on_page("refused", status=status)
+        self.refresh()
+
+    def write_log(self):
+        """Add what was printed since to the log, while it is out. It then counts as read."""
+        if not self.log_text:
+            return
+        self.unread, log_text = False, self.log_text
         with self.hearing:
             text, new, self.written = self.text, self.heard - self.written, self.heard
         if new:
@@ -6944,8 +7448,9 @@ class Window(Body):
                 log_text.see("end")
 
     def answer(self, answer):
-        """The user answers the question on screen, if there is one (None: Enter, which takes its default)."""
-        if self.question:
+        """The user answers the question on screen, if there is one (None: Enter, which takes its default). Not from a
+        page: what is typed there is no answer (a question closes the page: see tick)."""
+        if self.question and not self.page:
             self.settle(self.question, answer or QUESTIONS[self.question[0]][0])
             self.refresh()
 
@@ -6994,7 +7499,8 @@ class Window(Body):
     def ask_numbers(self, made, server):
         """In a thread of its own: this install's numbers from ArenaSweats, at most once a minute, once it has its key.
         Once there are any, not while you play or while the window is minimised. Not after the collector has ended, as
-        ArenaSweats would take it for running."""
+        ArenaSweats would take it for running. When they tell of a newer message from ArenaSweats than the helper has
+        seen, the conversation is read, so the window can say how many there are (unseen)."""
         asked = float("-inf")
         while not self.closed and self.code is None:
             wanted = self.me == (None, None) or (self.visible and made.state != "paused")
@@ -7004,6 +7510,9 @@ class Window(Body):
                     status, data = (0, None) if made.ended else server.me()
                 if status == 200:
                     self.me = read_me(data)
+                    self.newest = read_newest(data) or self.newest
+                if self.newest > max(self.seen, self.counted) and not made.ended and self.get_messages(made, server):
+                    self.counted = self.newest
             time.sleep(ME_LOOK_SECONDS)
 
     def work(self):
@@ -7026,24 +7535,28 @@ class Window(Body):
         if self.opts.demo:
             self.demo_step(passed)
         elif facts:
-            self.rates.step(passed if code is None else 0, facts["matches"], STATES[self.current()][1] == "dance")
+            now_state = self.current()
+            self.rates.step(passed if code is None else 0, facts["matches"], STATES[now_state][1] == "dance",
+                            now_state == "fast")
         if code is not None and self.opts.handed_over:      # another copy runs now (as administrator, or the update)
             return self.close()
         if self.dancer and self.dancer.asked_to_close:      # Windows asked the dancer's window to close: as the X does
             return self.close()
         self.state = self.current()
+        if self.question and self.page:
+            self.show_page(None)                # (a start-up question must be seen)
         self.guide_dancer()
         if code and not self.explained and self.root.focus_displayof():
-            self.explained = True               # (only once the window is used: by themselves, the details never come in
-            self.open_details()                 # front of anything else, such as a game)
-        self.write_details()
+            self.explained = True               # (only once the window is used: by itself, the window never becomes
+            if not self.log_out:                # wider over anything else, such as a game. On a page, it is out once
+                self.toggle_log()               # the window itself is back.)
+        self.take_answers()
+        self.write_log()
         if self.chart_file and now - self.chart_saved >= KEEP_CHART_SECONDS:
             self.keep_chart()
         if self.visible:
             self.refresh()
             self.stay()
-            if self.box and not self.box.closed:
-                self.box.stay()
 
     # -- the dancer --------------------------------------------------------------------------------------------------
     def keep(self, **choices):
@@ -7317,10 +7830,11 @@ class Window(Body):
             self.keep(dancer=self.choice, dancer_bag=list(self.bag))
 
     def keep_chart(self):
-        """Keep the chart's minutes in the data folder, when there is something new."""
+        """Keep the chart's minutes and how long it has collected in the data folder, when there is something new."""
         self.chart_saved = time.monotonic()
-        if self.chart_file and self.rates.whole != self.chart_kept:
-            self.chart_kept = self.rates.whole
+        kept = self.rates.whole, int(self.rates.lifetime)
+        if self.chart_file and kept != self.chart_kept:
+            self.chart_kept = kept
             try:
                 self.rates.save(self.chart_file)
             except OSError as error:
@@ -7405,7 +7919,8 @@ class Window(Body):
         self.demo_show(DEMO_STATES[number % len(DEMO_STATES)])
 
     def demo_show(self, name):
-        """Show a state, with the numbers of a run that has lasted for 6 hours (or has just begun)."""
+        """Show a state, with the numbers of a run that has lasted for 6 hours (or has just begun), on a PC that has
+        collected for 37 hours."""
         asks = name[4:] if name.startswith("ask_") else None
         self.question = (asks, time.monotonic() + (ADMIN_SECONDS if asks == "admin" else ANSWER_SECONDS),
                          queue.Queue()) if asks else None
@@ -7415,6 +7930,7 @@ class Window(Body):
             for minute in range(CHART_MINUTES):
                 count = self.demo.next() if minute < CHART_MINUTES - 8 or STATES[name][1] == "dance" else None
                 self.rates.step(60, self.rates.matches + (count or 0), count is not None)
+        self.rates.lifetime = 37 * 3600
         self.demo_rate = self.demo.next(games=False)
         self.refresh()
 
@@ -7434,7 +7950,7 @@ class Window(Body):
             if sped_up:                         # (sped up, there is a game now and then, as in real use)
                 self.state = "collecting" if self.demo_rate is not None else "paused"
         if self.state not in ("starting", "updating", "asking"):
-            self.rates.step(passed, self.rates.matches + new, working)
+            self.rates.step(passed, self.rates.matches + new, working, self.state == "fast")
             self.me = (self.me[0] + new, self.me[1])
 
 
