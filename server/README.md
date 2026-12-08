@@ -713,7 +713,7 @@ LeagueClient within 24 hours. They change nothing for any collector.
 | `total` | All the matches this install has sent. |
 | `server` | The server it last asked for work on, a platform code such as `"HN1"`; `null` until it has asked. |
 | `season_start` | The season's first day, `"2026-10-09"`. |
-| `server_held` | Matches held of that server played since the season began, from every install. |
+| `server_held` | Arena matches (queue 1750) held of that server played since the season began, from every install. Arena Bravery's are held but not counted (see "How much of the season is held"). |
 | `server_held_share_estimate` | The best estimate, from 0 to 1, of the share held of that server's Arena matches since the season began (see "How much of the season is held" below). `null` while there are too few matches, and outside China. |
 | `server_helpers` | Installs that sent matches of that server in the last 24 hours (this one included). |
 | `servers` | China's eight servers, the fewest helpers first: `{"server": "GZ100", "helpers": 0}`, helpers as in `server_helpers`. Platform codes only; the collector names them. |
@@ -763,6 +763,17 @@ dashboard agree. Every game on a server, of any mode, takes the next match id. S
 went up on a day, times Arena's share of that day's games, is about how many Arena matches were
 played. The share held is the matches held divided by the sum of those days, since the season began.
 
+- **Only Arena's queue (1750) counts as held.** Arena's shares were measured when no other queue was
+  collected, and from 0.3.17 (7 Dec 2026) collectors also send Arena Bravery's matches (queue 1740, also
+  game mode CHERRY). Those, and any record that names no queue, are listed in `other_queues` as they
+  arrive and left out of the count (`held_since`); they still show where the ids stood. The website
+  does the same since 8 Dec 2026 (ArenaSweats-webapp 0d80baed: `uniqExactIf(m.game_id, m.queue_id =
+  1750)`). The shares, their version and fingerprint did not change. `ingest.py queues` lists them
+  per server and queue, and adds the ones that arrived before this version from the records still
+  held here (a record is emptied 3 days after the rankings server confirmed it). On 8 Dec 2026 the
+  rankings server held 1,305,813 collector records, received 12 Nov to 8 Dec 01:43 UTC, every one of
+  queue 1750, so none from before needs adding unless Bravery arrived before this version was live.
+
 - **Arena's share of games** differs by server and patch. It was measured only for HN1 and HN10
   (30 Nov 2026). China's other servers are assumed to be between the two, so their estimate is rough.
   The table here is a copy of the website's `backend/china_arena_shares.py`. Change both together,
@@ -807,6 +818,7 @@ python server/ingest.py policy --repeat-trial on   # the trial of repeat reads (
 python server/ingest.py repeats               # how clients answered lists they had read before, and the trial (read-only)
 python server/ingest.py policy --on --delay 3 --message "thanks!"
 python server/ingest.py stats                 # per server: matches held, still to fetch, players to read
+python server/ingest.py queues                # held matches of other queues than Arena's (not counted as held)
 python server/ingest.py pace                  # the newest pace numbers installs sent (pace NAME --last 50: one install's)
 python server/ingest.py pcs --days 2          # memory, processor time and League's endings on helpers' PCs, with warnings
 python server/ingest.py direct --days 7       # the latest test of the game's match-history server of each install and server
