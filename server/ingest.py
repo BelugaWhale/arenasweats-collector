@@ -19,9 +19,11 @@ import base64
 import bisect
 import calendar
 import contextlib
+import functools
 import gzip
 import hashlib
 import heapq
+import hmac
 import json
 import math
 import os
@@ -70,6 +72,15 @@ HISTORY_PER_INSTALL = 100        # an install's latest changes of state kept (se
 HISTORY_DAYS = 30                # ... for this long
 COLLECTING_HOURS = 1             # newcomers: an install still collecting this long after it began did not give up early
 NEWCOMER_DAYS = 7                # ... of the installs that signed up in this many days (relay status; newcomers --days)
+
+# ---- messages between helpers and ArenaSweats (see /v1/messages and the admin API)
+MAX_MESSAGE_CHARS = 1000         # a helper's message, after the spaces at either end are taken off
+MAX_LOG_CHARS = 60000            # the collector's log sent with it ("Attach my log")
+MESSAGES_PER_DAY = 10            # a helper's messages a day (UTC), per install
+MESSAGES_SHOWN = 50              # GET /v1/messages: the newest this many, oldest first
+MAX_REPLY_CHARS = 4000           # a reply or an announcement (the longest message Discord takes)
+ADMIN_BATCH = 100                # GET /admin/v1/messages: at most this many at a time
+MIN_ADMIN_TOKEN = 32             # the admin API stays off while COLLECTOR_ADMIN_TOKEN is shorter than this
 
 # ---- what `ingest.py pcs` warns about (it changes nothing)
 WARN_PC_LEFT_MB = 3072           # less than this was left of the memory all programs on the PC together may take
@@ -406,6 +417,13 @@ CREATE TABLE IF NOT EXISTS urgent_players(
     platform TEXT NOT NULL, game_id INTEGER NOT NULL, puuid TEXT NOT NULL,
     handed_at INTEGER NOT NULL DEFAULT 0,      -- their list was last handed out to be read from the top
     PRIMARY KEY(platform, game_id, puuid));
+-- Messages between helpers and ArenaSweats: a helper's message (from_us 0, with the collector's log when they attached
+-- it), a reply to one install (from_us 1), or an announcement to every install (from_us 1, contributor_id NULL). One
+-- sequence of ids for all of them, never reused, so the newest from us is one number (/v1/me newest_from_us).
+CREATE TABLE IF NOT EXISTS messages(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, contributor_id INTEGER, at INTEGER NOT NULL, from_us INTEGER NOT NULL,
+    text TEXT NOT NULL, log TEXT);
+CREATE INDEX IF NOT EXISTS messages_by_install ON messages(contributor_id, id);
 """
 
 
@@ -748,13 +766,56 @@ def fail(status, message, **headers):
     return response
 
 
+def is_admin_request():
+    """The request is for the admin API: its path, or the route it matched, is under /admin/."""
+    return request.path.startswith("/admin/") or (request.url_rule is not None and
+                                                  request.url_rule.rule.startswith("/admin/"))
+
+
+def admin_refusal():
+    """Why this request may not use the admin API, as the response to send, or None when it may. The admin API is for
+    the Discord bot on this machine: it is off until COLLECTOR_ADMIN_TOKEN is set (MIN_ADMIN_TOKEN characters or more),
+    answers only requests made on this machine (nginx adds X-Real-IP to everything it passes on from the internet),
+    and needs that token, compared in constant time. An install's key never opens it."""
+    if (request.remote_addr not in ("127.0.0.1", "::1") or "X-Real-IP" in request.headers
+            or "X-Forwarded-For" in request.headers):
+        return fail(403, "the admin API answers only on this machine")
+    token = os.environ.get("COLLECTOR_ADMIN_TOKEN", "")
+    if not token:
+        return fail(503, "the admin API is off: COLLECTOR_ADMIN_TOKEN is not set")
+    if len(token) < MIN_ADMIN_TOKEN:
+        return fail(503, "the admin API is off: COLLECTOR_ADMIN_TOKEN is shorter than %d characters" % MIN_ADMIN_TOKEN)
+    header = request.headers.get("Authorization", "")
+    given = header[7:] if header.startswith("Bearer ") else ""
+    if not hmac.compare_digest(given.encode(), token.encode()):
+        return fail(401, "unknown admin token")
+    return None
+
+
+def admin_only(view):
+    """An admin API view. It runs only for a request check_key let through as admin (see admin_refusal)."""
+    @functools.wraps(view)
+    def guarded(*args, **kwargs):
+        if g.get("admin") is not True:
+            return fail(403, "admin only")
+        return view(*args, **kwargs)
+    return guarded
+
+
 @app.before_request
 def check_key():
-    """Every request except the health check needs a valid key. Runs before any body is read."""
+    """Every request except the health check needs a valid key: an install's, or for the admin API (/admin/...) the
+    admin token and nothing else. Runs before any body is read."""
     if request.path in ("/healthz", "/check", "/latest", "/download/" + PROGRAM):
         return None
     if request.path == "/v1/register":       # a new install asking for its own key
         g.db = connect()
+        return None
+    if is_admin_request():
+        refusal = admin_refusal()
+        if refusal:
+            return refusal
+        g.db, g.admin = connect(), True
         return None
     header = request.headers.get("Authorization", "")
     key = header[7:] if header.startswith("Bearer ") else ""
@@ -1136,8 +1197,8 @@ def me():
     oldest first, and in all; its server (the last it asked for work on), that server's matches held of this season,
     the best estimate of the share of the season held there (see season_held; null when there is none), and how many
     installs sent matches of it in the last day; and China's servers by how many installs sent matches of each in the
-    last day, the fewest first. Nothing about any other install. Cheap enough to be asked once a minute by every
-    install."""
+    last day, the fewest first; and the id of the newest message from us it can see (see newest_from_us). Nothing about
+    any other install. Cheap enough to be asked once a minute by every install."""
     db, now = g.db, int(clock())
     rules = get_policy(db)
     first = utc_day(now - (ME_DAYS - 1) * 86400)
@@ -1145,7 +1206,8 @@ def me():
                            (g.contributor, first)))
     total = db.execute("SELECT COALESCE(SUM(matches), 0) FROM contributor_days WHERE contributor_id = ?",
                        (g.contributor,)).fetchone()[0]
-    server = db.execute("SELECT platform FROM contributors WHERE id = ?", (g.contributor,)).fetchone()[0] or None
+    server, created = db.execute("SELECT platform, created_at FROM contributors WHERE id = ?", (g.contributor,)).fetchone()
+    server = server or None
     helpers = server_now(db, None, now, rules["season_start"])
     held, estimate = server_now(db, server, now, rules["season_start"]) if server else (0, None)
     return jsonify({
@@ -1155,7 +1217,147 @@ def me():
         "server_held": held, "server_held_share_estimate": estimate["best"] if estimate else None,
         "server_helpers": helpers.get(server, 0),
         "servers": sorted(({"server": platform, "helpers": helpers.get(platform, 0)} for platform in CHINA_SERVERS),
-                          key=lambda entry: entry["helpers"])})
+                          key=lambda entry: entry["helpers"]),
+        "newest_from_us": newest_from_us(db, g.contributor, created)})
+
+
+# ---------------------------------------------------------------------------
+# Messages between helpers and ArenaSweats. A helper writes from the collector's window (POST /v1/messages); the
+# Discord bot on this machine relays it to the admin (GET /admin/v1/messages) and sends back the admin's replies and
+# announcements (POST /admin/v1/replies, /admin/v1/announcements). The collector sees that there is something new
+# in /v1/me (newest_from_us) and reads it with GET /v1/messages.
+# ---------------------------------------------------------------------------
+def message_text(value, most):
+    """`value` with the spaces at either end taken off, when it is text of 1 to `most` characters that can be stored
+    (no lone surrogates); otherwise None."""
+    if not isinstance(value, str) or not 1 <= len(value.strip()) <= most:
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return value.strip()
+
+
+def newest_from_us(db, contributor, created):
+    """The highest id among the replies to this install and the announcements made since it was created (`created`,
+    s): those are the messages from us it can see. 0 with none."""
+    return db.execute("SELECT MAX((SELECT COALESCE(MAX(id), 0) FROM messages WHERE contributor_id = ? AND from_us = 1), "
+                      "(SELECT COALESCE(MAX(id), 0) FROM messages WHERE contributor_id IS NULL AND at >= ?))",
+                      (contributor, created)).fetchone()[0]
+
+
+@app.post("/v1/messages")
+def send_message():
+    """A helper's message to ArenaSweats, {"text", "log" (optional: the collector's log, when they ticked "Attach my
+    log")}: at most MESSAGES_PER_DAY a day (UTC) from one install. Answers {"id", "at"}."""
+    body, error = read_body()
+    if error:
+        return error
+    text, log = message_text(body.get("text"), MAX_MESSAGE_CHARS), body.get("log")
+    if text is None:
+        return fail(400, "text must be 1 to %d characters" % MAX_MESSAGE_CHARS)
+    if isinstance(log, str) and not log.strip():
+        log = None                      # an empty log (a new install's may be) is no log
+    if log is not None:
+        log = message_text(log, MAX_LOG_CHARS)
+        if log is None:
+            return fail(400, "log must be text of at most %d characters, or left out" % MAX_LOG_CHARS)
+    now, db = int(clock()), g.db
+    midnight = now - now % 86400
+    db.execute("BEGIN IMMEDIATE")       # so two messages at once cannot both pass the day's limit
+    with db:
+        sent = db.execute("SELECT COUNT(*) FROM messages WHERE contributor_id = ? AND from_us = 0 AND at >= ?",
+                          (g.contributor, midnight)).fetchone()[0]
+        if sent >= MESSAGES_PER_DAY:
+            return fail(429, "at most %d messages a day" % MESSAGES_PER_DAY,
+                        **{"Retry-After": str(midnight + 86400 - now)})
+        message_id = db.execute("INSERT INTO messages(contributor_id, at, from_us, text, log) VALUES(?, ?, 0, ?, ?)",
+                                (g.contributor, now, text, log)).lastrowid
+    return jsonify({"id": message_id, "at": now})
+
+
+@app.get("/v1/messages")
+def install_messages():
+    """This install's messages and the messages from us it can see (see newest_from_us), oldest first: the newest
+    MESSAGES_SHOWN. Each {"id", "at", "from": "you" or "us", "text"}; never a log."""
+    db = g.db
+    created = db.execute("SELECT created_at FROM contributors WHERE id = ?", (g.contributor,)).fetchone()[0]
+    rows = db.execute("SELECT id, at, from_us, text FROM messages WHERE contributor_id = ? OR "
+                      "(contributor_id IS NULL AND at >= ?) ORDER BY id DESC LIMIT ?",
+                      (g.contributor, created, MESSAGES_SHOWN)).fetchall()
+    return jsonify({"messages": [{"id": message_id, "at": at, "from": "us" if from_us else "you", "text": text}
+                                 for message_id, at, from_us, text in reversed(rows)]})
+
+
+@app.get("/admin/v1/messages")
+@admin_only
+def admin_messages():
+    """Helpers' messages with ids above `after` (0 when left out), oldest first, at most ADMIN_BATCH: {"id", "at",
+    "install" (the contributor's id), "name", "server" (the server it last asked for work on), "version" and "state"
+    (what it said last), "text", "has_log"}. Fields not known are null."""
+    after = request.args.get("after", "0")
+    if not re.fullmatch(r"[0-9]{1,18}", after):
+        return fail(400, "after must be a message id (a whole number)")
+    rows = g.db.execute(
+        "SELECT m.id, m.at, m.contributor_id, c.name, c.platform, s.version, s.state, m.text, m.log IS NOT NULL "
+        "FROM messages m LEFT JOIN contributors c ON c.id = m.contributor_id "
+        "LEFT JOIN contributor_seen s ON s.contributor_id = m.contributor_id "
+        "WHERE m.from_us = 0 AND m.id > ? ORDER BY m.id LIMIT ?", (int(after), ADMIN_BATCH)).fetchall()
+    return jsonify({"messages": [
+        {"id": message_id, "at": at, "install": install, "name": name, "server": platform or None,
+         "version": version or None, "state": state or None, "text": text, "has_log": bool(has_log)}
+        for message_id, at, install, name, platform, version, state, text, has_log in rows]})
+
+
+@app.get("/admin/v1/messages/<int:message_id>/log")
+@admin_only
+def admin_message_log(message_id):
+    """The log a helper sent with a message, as plain text (UTF-8)."""
+    row = g.db.execute("SELECT log FROM messages WHERE id = ? AND from_us = 0", (message_id,)).fetchone()
+    if row is None or row[0] is None:
+        return fail(404, "no such message, or it has no log")
+    return app.response_class(row[0], mimetype="text/plain")
+
+
+def keep_from_us(install, text):
+    """Keep a message from us: to one install, or with `install` None to every install (an announcement). Answers
+    {"id", "at"}."""
+    now, db = int(clock()), g.db
+    with db:
+        message_id = db.execute("INSERT INTO messages(contributor_id, at, from_us, text) VALUES(?, ?, 1, ?)",
+                                (install, now, text)).lastrowid
+    return jsonify({"id": message_id, "at": now})
+
+
+@app.post("/admin/v1/replies")
+@admin_only
+def admin_reply():
+    """A reply to one install, {"install", "text"}: it shows in that install's collector."""
+    body, error = read_body()
+    if error:
+        return error
+    install, text = body.get("install"), message_text(body.get("text"), MAX_REPLY_CHARS)
+    if not is_int(install, 1, 2 ** 62):
+        return fail(400, "install must be an install's id (a whole number)")
+    if text is None:
+        return fail(400, "text must be 1 to %d characters" % MAX_REPLY_CHARS)
+    if g.db.execute("SELECT 1 FROM contributors WHERE id = ?", (install,)).fetchone() is None:
+        return fail(404, "no such install")
+    return keep_from_us(install, text)
+
+
+@app.post("/admin/v1/announcements")
+@admin_only
+def admin_announce():
+    """An announcement, {"text"}: it shows in every collector installed before now, and in none installed later."""
+    body, error = read_body()
+    if error:
+        return error
+    text = message_text(body.get("text"), MAX_REPLY_CHARS)
+    if text is None:
+        return fail(400, "text must be 1 to %d characters" % MAX_REPLY_CHARS)
+    return keep_from_us(None, text)
 
 
 def backlog_full(db):

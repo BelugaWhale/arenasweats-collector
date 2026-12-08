@@ -700,6 +700,9 @@ LeagueClient within 24 hours. They change nothing for any collector.
 | `POST /v1/games` | `{"games": [...]}`, gzip allowed. Answers with accepted / duplicates / skipped / rejected. |
 | `GET /v1/me` | What this install has done, for the collector's own window (below). |
 | `POST /v1/direct` | Fast mode's test of the game's match-history server (above). |
+| `POST /v1/messages` | A helper's message to ArenaSweats, with their log if they attached it (see "Messages" below). |
+| `GET /v1/messages` | This install's messages and the replies and announcements it can see (below). |
+| `/admin/v1/...` | The admin API, for the Discord bot on this machine only, with `COLLECTOR_ADMIN_TOKEN` (below). |
 | `GET /healthz` | No key needed. |
 
 `GET /v1/me` answers, about the install whose key it carries and nobody else's:
@@ -714,9 +717,43 @@ LeagueClient within 24 hours. They change nothing for any collector.
 | `server_held_share_estimate` | The best estimate, from 0 to 1, of the share held of that server's Arena matches since the season began (see "How much of the season is held" below). `null` while there are too few matches, and outside China. |
 | `server_helpers` | Installs that sent matches of that server in the last 24 hours (this one included). |
 | `servers` | China's eight servers, the fewest helpers first: `{"server": "GZ100", "helpers": 0}`, helpers as in `server_helpers`. Platform codes only; the collector names them. |
+| `newest_from_us` | The highest id among the replies to this install and the announcements made since it was installed; 0 with none. When it is above the newest the collector has shown, there is something new to read with `GET /v1/messages` (below). |
 
 The install's own numbers come from a count kept as matches arrive (`contributor_days`); the server's
 are worked out again every 5 minutes. It may be asked once a minute.
+
+### Messages
+
+Helpers write to ArenaSweats from the collector's window (MESSAGE ARENASWEATS, up to 1,000 characters, with
+"Attach my log"). The ArenaSweats Discord bot, on this machine, posts each message in a private channel only the
+admin sees, one thread per install, and sends back what the admin writes in that thread (a reply) or in a second
+private channel (an announcement to every collector). All three are rows of `messages`, with ids from one sequence
+that is never reused. The bot's side is `systems/collector_messages.py` in ArenaSweats-discord.
+
+For installs, with their own key:
+
+| | |
+| --- | --- |
+| `POST /v1/messages` | `{"text", "log"}`. `text`: 1 to 1,000 characters once the spaces at either end are taken off (it is kept that way). `log` (optional): at most 60,000 characters; left out, `null` or only spaces means no log. 200 `{"id", "at"}` (`at`: Unix seconds). 400 `{"error"}` for text or a log out of those bounds or not text. At most 10 messages an install a day (UTC): the 11th gets 429 `{"error"}`, with `Retry-After` the seconds to midnight UTC. |
+| `GET /v1/messages` | `{"messages": [{"id", "at", "from": "you" or "us", "text"}]}`, oldest first, the newest 50: this install's own messages, the replies to it, and the announcements made since it was installed (its key's `created_at`). Never a log. |
+
+`GET /v1/me` gives `newest_from_us` (above), so a collector asks for `GET /v1/messages` only when that is new.
+
+The admin API is for the Discord bot only. It is off (503 `{"error"}`, which says why) until `COLLECTOR_ADMIN_TOKEN`
+is set in the service's environment, 32 characters or more (see Deployment). It answers only requests made on
+this machine: a request that came through nginx (which adds `X-Real-IP`), or from another address, gets 403. Each
+request needs `Authorization: Bearer <COLLECTOR_ADMIN_TOKEN>`, compared in constant time; anything else, an install's
+key included, gets 401. An install's key opens nothing under `/admin/`, and the admin token opens nothing else.
+
+| | |
+| --- | --- |
+| `GET /admin/v1/messages?after=ID` | Helpers' messages with ids above `ID` (0 when left out), oldest first, at most 100: `{"messages": [{"id", "at", "install" (the contributor's id), "name" (the key's name, for `keys --history`), "server" (the server it last asked for work on), "version", "state" (what it said last: `contributor_seen`), "text", "has_log"}]}`; fields not known are `null`. Replies and announcements are never in it. |
+| `GET /admin/v1/messages/ID/log` | That message's log, `text/plain; charset=utf-8`. 404 when there is no such helper's message or it has no log. |
+| `POST /admin/v1/replies` | `{"install", "text"}`, text 1 to 4,000 characters: shown in that install's collector. 200 `{"id", "at"}`; 400 for a bad install id or text; 404 for an install that does not exist. |
+| `POST /admin/v1/announcements` | `{"text"}`, 1 to 4,000 characters: shown in every collector installed before it, none installed later. 200 `{"id", "at"}`. |
+
+Nothing is ever deleted from `messages`. At its limits one install adds at most about 2 MB a day (10 logs of
+60,000 characters, up to 3 bytes each).
 
 ### How much of the season is held
 
@@ -809,6 +846,26 @@ Updating: `git pull --ff-only` in `~/arenasweats-collector`, then
 restarts the service, reloads nginx, and puts the nginx files back if nginx rejects them).
 
 Collectors send to `https://arenasweats.lol/collector` unless their `config.json` says otherwise.
+
+The admin API (see "Messages") stays off until the service has `COLLECTOR_ADMIN_TOKEN`. The service file is
+reinstalled by `update.sh`, so the token goes in a drop-in that update leaves alone, read from a file only the
+normal user and root can read. Once, as the normal user (it never shows the token):
+
+```
+umask 077
+python3 -c 'import secrets; print("COLLECTOR_ADMIN_TOKEN=" + secrets.token_urlsafe(32))' > ~/arenasweats-collector-data/admin-token.env
+```
+
+then as root:
+
+```
+mkdir -p /etc/systemd/system/arenasweats-collector.service.d
+printf '[Service]\nEnvironmentFile=/home/admin-website-vps1/arenasweats-collector-data/admin-token.env\n' \
+  > /etc/systemd/system/arenasweats-collector.service.d/admin-token.conf
+systemctl daemon-reload && systemctl restart arenasweats-collector
+```
+
+The Discord bot needs the same line in its own `.env`. Without the token the rest works as before.
 
 The per-key request limit is counted per gunicorn worker, so the nginx limit is the real ceiling.
 
