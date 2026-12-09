@@ -597,7 +597,7 @@ class TestRun(CollectorCase):
         self.assertIn("test run", output.getvalue())
         with open(os.path.join(self.data_dir, "collector.log"), encoding="utf-8") as handle:
             text = handle.read()
-        self.assertIn("first Arena match this run: platform=OC1", text)
+        self.assertIn("first Arena match this run: platform=WT1", text)
         self.assertIn("subteamPlacement=yes", text)
         self.assertNotIn(self.fake.token, text)
         target = os.path.join(self.tmp.name, "out.jsonl")
@@ -2375,6 +2375,7 @@ class WindowFacts(CollectorCase):
                  (facts(state="client_unreachable", note="login", **away), "login", "death"),
                  (facts(state="client_unreachable", note="admin", **away), "admin", "death"),
                  (facts(state="client_unreachable", **away), "no_client", None),
+                 (facts(state="not_china", **away), "not_china", "death"),         # (a client on another server)
                  (facts(state="retrying", detail="error.keyerror.step.work_round.2431", note="admin", **away), "retrying", "death"),
                  (facts(state="starting", reachable=None, **away), "starting", None),
                  (facts(state="starting", reachable=False, **away), "offline", "death")]

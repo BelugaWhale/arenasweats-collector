@@ -88,7 +88,7 @@ class ServerCase(unittest.TestCase):
         return self.send("/v1/games", {"games": games}, **kwargs)
 
     def work(self, reports=(), key=None, **extra):
-        return self.send("/v1/work", dict({"platform": "OC1", "reports": list(reports)}, **extra), key=key).get_json()
+        return self.send("/v1/work", dict({"platform": "WT1", "reports": list(reports)}, **extra), key=key).get_json()
 
     def report(self, item, ids, complete=True, read_to=None, following=0):
         """A collector's report on a stretch of a list it was handed (`item`), or on any list (a player id)."""
@@ -99,7 +99,7 @@ class ServerCase(unittest.TestCase):
     def handed(self, puuid, key=None, **extra):
         """Ask for work with only `puuid`'s list waiting (the others are held back for this one request), and
         return its hand-out."""
-        self.db.execute("INSERT OR IGNORE INTO players(platform, puuid, due_at) VALUES('OC1', ?, 0)", (puuid,))
+        self.db.execute("INSERT OR IGNORE INTO players(platform, puuid, due_at) VALUES('WT1', ?, 0)", (puuid,))
         self.db.execute("UPDATE players SET due_at = 0, leased_until = 0 WHERE puuid = ?", (puuid,))
         others = self.db.execute("SELECT puuid FROM players WHERE puuid != ? AND leased_until < ?",
                                  (puuid, int(self.now))).fetchall()
@@ -496,9 +496,9 @@ class Relay(ServerCase):
     def test_status_counts_what_arrived(self):
         self.post(self.games)
         status = json.loads(self.relay("status"))
-        self.assertEqual((status["waiting"], status["platforms"]["OC1"]["held"]), (12, 12))
+        self.assertEqual((status["waiting"], status["platforms"]["WT1"]["held"]), (12, 12))
         self.assertEqual(status["season_start"], self.season)
-        self.assertEqual(status["platforms"]["OC1"]["hourly_newest_first"][0], 12)
+        self.assertEqual(status["platforms"]["WT1"]["hourly_newest_first"][0], 12)
 
     def test_unknown_requests_are_refused(self):
         with unittest.mock.patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "rm -rf /"}):
@@ -547,7 +547,7 @@ class Uploads(ServerCase):
     def test_export_writes_the_held_matches(self):
         self.post(self.games)
         target = os.path.join(self.tmp.name, "out.jsonl.gz")
-        self.assertIn("Wrote 12 matches", self.admin("export", target, "--platform", "OC1"))
+        self.assertIn("Wrote 12 matches", self.admin("export", target, "--platform", "WT1"))
         with gzip.open(target, "rt") as handle:
             self.assertEqual(sorted(json.loads(line)["gameId"] for line in handle),
                              [game["gameId"] for game in self.games])
@@ -593,9 +593,9 @@ class Uploads(ServerCase):
 
     def test_junk_never_causes_a_server_error(self):
         junk = [b"", b"{", b"[]", b"null", b'{"games": 5}', b'{"games": {"a": 1}}', b"\xff\xfe", b"[" * 100000,
-                b'{"platform": 5}', b'{"platform": "OC1", "reports": 7}', b'{"platform": "OC1", "reports": [1, null, {}]}',
-                b'{"platform": "OC1", "reports": [{"puuid": "' + b"a" * 36 + b'", "ids": ["x", 1e400, -1]}]}',
-                b'{"platform": "OC1", "reports": [{"puuid": "' + b"a" * 36 + b'", "ids": [1], "newest": "soon", "next": -4}]}',
+                b'{"platform": 5}', b'{"platform": "WT1", "reports": 7}', b'{"platform": "WT1", "reports": [1, null, {}]}',
+                b'{"platform": "WT1", "reports": [{"puuid": "' + b"a" * 36 + b'", "ids": ["x", 1e400, -1]}]}',
+                b'{"platform": "WT1", "reports": [{"puuid": "' + b"a" * 36 + b'", "ids": [1], "newest": "soon", "next": -4}]}',
                 json.dumps({"games": [{"participants": [{"participantId": []}], "participantIdentities": [[]]}]}).encode(),
                 json.dumps({"games": [dict(self.games[0], participants=[{"participantId": {}, "stats": 1}] * 16)]}).encode()]
         for path in ("/v1/games", "/v1/work"):
@@ -666,7 +666,7 @@ class Work(ServerCase):
 
     def test_of_players_in_equally_many_matches_the_latest_found_is_read_first(self):
         for name in "abc":
-            self.db.execute("INSERT INTO players(platform, puuid, games, due_at) VALUES('OC1', ?, 2, 0)", (name * 36,))
+            self.db.execute("INSERT INTO players(platform, puuid, games, due_at) VALUES('WT1', ?, 2, 0)", (name * 36,))
         self.db.commit()
         self.assertEqual([item["puuid"][0] for item in self.work()["players"]], ["c", "b", "a"])
 
@@ -675,7 +675,7 @@ class Work(ServerCase):
         counts = dict(self.db.execute("SELECT puuid, games FROM players"))
         rest = ingest.PLAYERS_PER_ROUND - 1
         regulars = ["regular-%028d" % n for n in range(rest + 3)]         # lists read before, all due again
-        self.db.executemany("INSERT INTO players(platform, puuid, checked_at, due_at) VALUES('OC1', ?, 1, ?)",
+        self.db.executemany("INSERT INTO players(platform, puuid, checked_at, due_at) VALUES('WT1', ?, 1, ?)",
                             [(puuid, 100 + n) for n, puuid in enumerate(regulars)])
         self.db.commit()
         first = [item["puuid"] for item in self.work()["players"]]
@@ -856,7 +856,7 @@ class Work(ServerCase):
                          [(1, 20, 3, 1, 6, 3, 2)])
         self.assertEqual(self.db.execute("SELECT played, seen, held FROM seen_days ORDER BY played").fetchall(),
                          [(utc_date(self.now - 5 * day), 3, 1), (utc_date(self.now - 3 * day), 1, 1)])
-        reads = json.loads(self.relay("status"))["reads"]["OC1"]
+        reads = json.loads(self.relay("status"))["reads"]["WT1"]
         self.assertEqual({name: reads["days"][0][name] for name in ("day", "pages", "lists", "failed", "seen", "held", "new")},
                          {"day": today, "pages": 1, "lists": 3, "failed": 1, "seen": 6, "held": 3, "new": 2})
         self.assertEqual(reads["played"][0], {"day": utc_date(self.now - 5 * day), "seen": 3, "held": 1})
@@ -868,22 +868,22 @@ class Work(ServerCase):
         # Work is handed out while holding the database's only write lock, with 300,000 players on one server:
         # a search or a sort through all of them would stall every upload.
         for sql in (ingest.DUE_AGAIN, ingest.NEVER_READ, ingest.DUE_TOP, ingest.FIRST_READS, ingest.FIRST_READS_OF):
-            plan = " | ".join(row[3] for row in self.db.execute("EXPLAIN QUERY PLAN " + sql, ("OC1",) + (0,) * (sql.count("?") - 1)))
+            plan = " | ".join(row[3] for row in self.db.execute("EXPLAIN QUERY PLAN " + sql, ("WT1",) + (0,) * (sql.count("?") - 1)))
             self.assertRegex(plan, r"^SEARCH players USING INDEX players_(again|never|top|back) \(platform=\?")
             self.assertNotIn("B-TREE", plan)                              # nothing is sorted
         self.assertIn("(platform=? AND games=?)", " ".join(row[3] for row in self.db.execute(
-            "EXPLAIN QUERY PLAN " + ingest.FIRST_READS_OF, ("OC1",) + (0,) * 6)))     # (one number of held matches)
+            "EXPLAIN QUERY PLAN " + ingest.FIRST_READS_OF, ("WT1",) + (0,) * 6)))     # (one number of held matches)
         for sql in ("SELECT platform, games, pace FROM players INDEXED BY players_paced WHERE pace > 0",
-                    "SELECT games, COUNT(*) FROM players INDEXED BY players_back WHERE platform = 'OC1' AND back = 0 "
+                    "SELECT games, COUNT(*) FROM players INDEXED BY players_back WHERE platform = 'WT1' AND back = 0 "
                     "GROUP BY games",
                     "SELECT deep_key, COUNT(*), AVG(deep_pace), AVG(games) FROM players INDEXED BY players_deep "
-                    "WHERE platform = 'OC1' AND deep > 0 GROUP BY deep_key"):
+                    "WHERE platform = 'WT1' AND deep > 0 GROUP BY deep_key"):
             plan = " ".join(row[3] for row in self.db.execute("EXPLAIN QUERY PLAN " + sql))
             self.assertRegex(plan, "COVERING INDEX players_(paced|back|deep)")    # (judging which lists are worth most
             self.assertNotIn("B-TREE", plan)                              # reads only an index, outside the write lock)
         # A deeper window: one window key's players, each checked against the installs holding a copy of its list.
         plan = " | ".join(row[3] for row in self.db.execute("EXPLAIN QUERY PLAN " + ingest.DEEPER_OF,
-                                                             ("OC1",) + (0,) * (ingest.DEEPER_OF.count("?") - 1)))
+                                                             ("WT1",) + (0,) * (ingest.DEEPER_OF.count("?") - 1)))
         self.assertRegex(plan, r"^SEARCH players USING INDEX players_deep \(platform=\? AND deep_key=\?\)")
         self.assertIn("SEARCH c USING INDEX sqlite_autoindex_copies_1 (platform=? AND puuid=? AND contributor_id=?)", plan)
         self.assertNotIn("SCAN", plan)
@@ -909,9 +909,9 @@ class Work(ServerCase):
         # and overdue; one read and not due yet; one in the middle of a read.
         self.db.execute("UPDATE players SET due_at = ? - games * 21600", (int(self.now) - 9 * 86400,))
         self.db.execute("INSERT INTO players(platform, puuid, checked_at, due_at, resume, resume_floor) "
-                        "VALUES('OC1', 'overdue-000000000000000000', 5, 10, 80, 1)")
+                        "VALUES('WT1', 'overdue-000000000000000000', 5, 10, 80, 1)")
         self.db.execute("INSERT INTO players(platform, puuid, checked_at, due_at, resume) "
-                        "VALUES('OC1', 'not-due-000000000000000000', 5, ?, 20)", (int(self.now) + 86400,))
+                        "VALUES('WT1', 'not-due-000000000000000000', 5, ?, 20)", (int(self.now) + 86400,))
         self.db.execute("UPDATE players SET leased_until = ?, job = 'old-token', walk_new = 3 WHERE puuid = ?",
                         (int(self.now) + 600, reader))
         self.db.commit()
@@ -1016,7 +1016,7 @@ class ListsInOneRequest(ServerCase):
     def first(self, puuid=None, games=10, block=200):
         """The hand-out of a first read to a collector that reads a list in one request, for a player in `games`
         held matches."""
-        self.db.execute("INSERT INTO players(platform, puuid, games, due_at) VALUES('OC1', ?, ?, 0)",
+        self.db.execute("INSERT INTO players(platform, puuid, games, due_at) VALUES('WT1', ?, ?, 0)",
                         (puuid or self.PLAYER, games))
         self.db.commit()
         return self.handed(puuid or self.PLAYER, block=block)
@@ -1104,11 +1104,11 @@ class ListsInOneRequest(ServerCase):
         checked = int(self.now) - 3600
         alice = self.db.execute("SELECT id FROM contributors WHERE name = 'alice'").fetchone()[0]
         self.db.executemany("INSERT INTO players(platform, puuid, back, depth, pace, games, checked_at, due_at, want, "
-                            "reader, reader_at) VALUES('OC1', ?, 3, ?, 4320, 80, ?, ?, 40, ?, ?)",
+                            "reader, reader_at) VALUES('WT1', ?, 3, ?, 4320, 80, ?, ?, 40, ?, ?)",
                             [(puuid, depth, checked, checked + 86400, alice, checked)
                              for puuid, depth in (("a" * 36, 200), ("b" * 36, 120))])
         self.db.execute("INSERT INTO players(platform, puuid, back, depth, pace, games, checked_at, due_at) "
-                        "VALUES('OC1', ?, 2, 200, 4320, 90, ?, ?)", ("c" * 36, checked, checked + 86400))
+                        "VALUES('WT1', ?, 2, 200, 4320, 90, ?, ?)", ("c" * 36, checked, checked + 86400))
         self.db.commit()
         ingest.prepared.clear()
         ingest.connect().close()
@@ -1129,7 +1129,7 @@ class ListsInOneRequest(ServerCase):
         # for 60 that went on 4 days back, and one never read.
         checked = int(self.now) - 3600
         self.db.executemany("INSERT INTO players(platform, puuid, back, depth, pace, games, checked_at, due_at) "
-                            "VALUES('OC1', ?, ?, ?, ?, ?, ?, ?)",
+                            "VALUES('WT1', ?, ?, ?, ?, ?, ?, ?)",
                             [("a" * 36, 1, 200, 8640, 50, checked, checked), ("b" * 36, 2, 200, 4320, 80, checked, checked),
                              ("c" * 36, 2, 60, 5760, 6, checked, checked + 86400), ("d" * 36, 0, 0, 0, 3, 0, 0)])
         self.db.commit()
@@ -1150,17 +1150,17 @@ class ListsInOneRequest(ServerCase):
         ingest.DEFAULT_RATE = 4.0
         players = [(1, 200, 0, 50), (1, 200, 0, 40), (2, 200, 8640, 30), (0, 0, 0, 25), (0, 0, 0, 3)]
         self.db.executemany("INSERT INTO players(platform, puuid, back, depth, pace, games, checked_at, due_at) "
-                            "VALUES('OC1', ?, ?, ?, ?, ?, ?, ?)", [("p%035d" % n, back, depth, pace, games, 1 if back else 0,
+                            "VALUES('WT1', ?, ?, ?, ?, ?, ?, ?)", [("p%035d" % n, back, depth, pace, games, 1 if back else 0,
                                                                      int(self.now) + 86400)
                                                                     for n, (back, depth, pace, games) in enumerate(players)])
         today = utc_date(self.now)
-        self.db.execute("INSERT INTO size_days(day, platform, asked, fresh, listed, took_ms) VALUES(?, 'OC1', 200, 5, 1000, "
+        self.db.execute("INSERT INTO size_days(day, platform, asked, fresh, listed, took_ms) VALUES(?, 'WT1', 200, 5, 1000, "
                         "80000)", (today,))
-        self.db.execute("INSERT INTO read_days(platform, day, lists) VALUES('OC1', ?, 5)", (today,))
-        self.db.execute("INSERT INTO seen_days(day, platform, played, seen, held) VALUES(?, 'OC1', '2026-10-10', 100, 53)",
+        self.db.execute("INSERT INTO read_days(platform, day, lists) VALUES('WT1', ?, 5)", (today,))
+        self.db.execute("INSERT INTO seen_days(day, platform, played, seen, held) VALUES(?, 'WT1', '2026-10-10', 100, 53)",
                         (today,))
         self.db.commit()
-        state = ingest.progress(self.db, "OC1", int(self.now))
+        state = ingest.progress(self.db, "WT1", int(self.now))
         self.assertEqual({name: state[name] for name in ("reached", "as_far", "not_back", "not_back_regulars")},
                          {"reached": 2, "as_far": 1, "not_back": 2, "not_back_regulars": 1})
         self.assertEqual((state["places_left"], state["places_left_regulars"]), (400, 200))   # one read of 200 each
@@ -1172,7 +1172,7 @@ class ListsInOneRequest(ServerCase):
         worth = lambda games: min(games / (0.53 * self.days), 0.8 * 4) * 0.47 * min(50, self.days)
         self.assertAlmostEqual(state["worth_next"], (worth(25) + worth(3)) / 2, delta=0.1)
         self.assertAlmostEqual(state["worth_left"], worth(25) + worth(3), delta=1)
-        self.assertEqual(json.loads(self.relay("status"))["reads"]["OC1"]["progress"], state)
+        self.assertEqual(json.loads(self.relay("status"))["reads"]["WT1"]["progress"], state)
         stats = self.admin("stats")
         self.assertIn("lists read in one request: 2 back to the season's start, 1 as far back as one request goes (a "
                       "client lists 200 at most); 2 not read in one request yet (1 of them of players in 20 or more held "
@@ -1190,20 +1190,20 @@ class ListsInOneRequest(ServerCase):
         ingest.FIT_MIN = 3
         today = utc_date(self.now)
         days = int(self.days)
-        self.db.executemany("INSERT INTO seen_days(day, platform, played, seen, held) VALUES(?, 'OC1', ?, 100, ?)",
+        self.db.executemany("INSERT INTO seen_days(day, platform, played, seen, held) VALUES(?, 'WT1', ?, 100, ?)",
                             [(today, utc_date(self.now - back * self.DAY), 100 if back <= 20 else 10)
                              for back in range(2, days)])         # the last 20 days held, the ones before 10%
         # Lists read before (not due): of players in 256-511 held matches, 20 matches a day; in 32-63, 4 a day.
         self.db.executemany("INSERT INTO players(platform, puuid, games, pace, checked_at, back, depth, due_at) "
-                            "VALUES('OC1', ?, ?, ?, 1, 2, 200, ?)",
+                            "VALUES('WT1', ?, ?, ?, 1, 2, 200, ?)",
                             [("%s%035d" % (name, n), games, 86400 // rate, int(self.now) + 86400)
                              for name, games, rate in (("x", 300, 20), ("y", 40, 4)) for n in range(3)])
         for puuid, games in (("h" * 36, 300), ("m" * 36, 40), ("l" * 36, 2), ("z" * 36, 0)):
-            self.db.execute("INSERT INTO players(platform, puuid, games, due_at) VALUES('OC1', ?, ?, 0)", (puuid, games))
+            self.db.execute("INSERT INTO players(platform, puuid, games, due_at) VALUES('WT1', ?, ?, 0)", (puuid, games))
         self.db.commit()
         # The heavy player's 200 reach back 10 days, all held: nothing to find. The one in 40 reaches back 50 days, 30
         # of them 90% not held; the one in 2 as far (the nearest band judged), with fewer Arena matches.
-        order = ingest.worths(self.db, "OC1", int(self.now))["order"]
+        order = ingest.worths(self.db, "WT1", int(self.now))["order"]
         self.assertEqual([games for _, games, _ in order], [40, 2, 300, 0])
         held = 20 + self.days % 1                                         # (today, as far as it has gone, is held too)
         self.assertAlmostEqual(order[0][0], min(40 / (held + 0.1 * (self.days - held)), 3.2) * 0.9 * (min(50, self.days) - held),
@@ -1211,7 +1211,7 @@ class ListsInOneRequest(ServerCase):
         self.assertEqual(order[2][0], 0)
         self.assertEqual([item["puuid"][0] for item in self.work(block=200)["players"]], ["m", "l", "h", "z"])
         # A player in a number of held matches not judged yet (that is judged every 10 minutes) is still read, after.
-        self.db.execute("INSERT INTO players(platform, puuid, games, due_at) VALUES('OC1', ?, 41, 0)", ("n" * 36,))
+        self.db.execute("INSERT INTO players(platform, puuid, games, due_at) VALUES('WT1', ?, 41, 0)", ("n" * 36,))
         self.db.commit()
         self.assertEqual([item["puuid"][0] for item in self.work(key=self.add_key("bob"), block=200)["players"]], ["n"])
 
@@ -1219,20 +1219,20 @@ class ListsInOneRequest(ServerCase):
         # How far back a player's 200 matches reach decides which lists are read first (see the test above).
         self.addCleanup(setattr, ingest, "FIT_MIN", ingest.FIT_MIN)
         ingest.FIT_MIN = 3
-        rows = [("OC1", "h%035d" % n, 100, 86400 // rate) for n, rate in enumerate((2, 4, 6, 8, 10))]   # 64-127 held
-        rows += [("OC1", "l%035d" % n, 5, 86400 // rate) for n, rate in enumerate((1, 2, 3))]            # 4-7 held
+        rows = [("WT1", "h%035d" % n, 100, 86400 // rate) for n, rate in enumerate((2, 4, 6, 8, 10))]   # 64-127 held
+        rows += [("WT1", "l%035d" % n, 5, 86400 // rate) for n, rate in enumerate((1, 2, 3))]            # 4-7 held
         rows += [("KR", "k%035d" % n, 5, 86400 // rate) for n, rate in enumerate((20, 20, 20))]
         self.db.executemany("INSERT INTO players(platform, puuid, games, pace, checked_at, back, depth, due_at) "
                             "VALUES(?, ?, ?, ?, 1, 1, 200, ?)", [row + (int(self.now) + 86400,) for row in rows])
         self.db.commit()
-        rates = ingest.list_rates(self.db, "OC1", int(self.now))
+        rates = ingest.list_rates(self.db, "WT1", int(self.now))
         self.assertEqual((rates[7], rates[3]), (6, 2))                    # its band's middle,
         self.assertEqual((rates[1], rates[5], rates[6], rates[10]), (2, 2, 6, 6))    # else the nearest band's (the lighter)
         self.assertEqual(ingest.list_rates(self.db, "NJ100", int(self.now))[7], 6)    # a server with none: all servers'
         ingest.FIT_MIN = 30
         ingest.fits.clear()
         ingest.DEFAULT_RATE = 3.0
-        self.assertEqual(ingest.list_rates(self.db, "OC1", int(self.now))[7], 3.0)    # too few anywhere: DEFAULT_RATE
+        self.assertEqual(ingest.list_rates(self.db, "WT1", int(self.now))[7], 3.0)    # too few anywhere: DEFAULT_RATE
 
     def test_a_list_seen_back_to_the_start_is_read_again_only_for_what_is_new(self):
         self.read(self.first(), ids=[900, 901], listed=200, oldest_days=100)   # 200 matches in 100 days
@@ -1309,7 +1309,7 @@ class ListsInOneRequest(ServerCase):
         rows = self.db.execute("SELECT asked, handed, failed, saved, fresh, short, listed, reached, days_back, took_2, "
                                "took_20 FROM size_days WHERE day = ? ORDER BY asked", (today,)).fetchall()
         self.assertEqual(rows, [(60, 1, 0, 0, 1, 0, 60, 0, 6, 0, 0), (200, 5, 1, 1, 3, 1, 420, 1, 102, 1, 2)])
-        sizes = json.loads(self.relay("status"))["reads"]["OC1"]["sizes"]
+        sizes = json.loads(self.relay("status"))["reads"]["WT1"]["sizes"]
         self.assertEqual(sizes[1], {"asked": 200, "handed": 5, "failed": 1, "saved": 1, "fresh": 3, "new": 1, "short": 1,
                                     "listed": 420, "reached": 1, "days_back": 102, "seconds": 20})
         self.assertIn("lists of 200 places (3 days): 5 handed out, 1 failed, 1 from the client's saved copy, 3 fetched "
@@ -1320,7 +1320,7 @@ class ListsInOneRequest(ServerCase):
         self.read(self.first("t" * 36), listed=100, oldest_days=9, took=8.0)    # shows sizes together
         self.assertIn("lists of 60-100 places (3 days): 2 handed out, 0 failed, 0 from the client's saved copy, 2 fetched "
                       "afresh; those listed 80 matches each", self.admin("stats"))
-        self.assertEqual([size["asked"] for size in json.loads(self.relay("status"))["reads"]["OC1"]["sizes"]],
+        self.assertEqual([size["asked"] for size in json.loads(self.relay("status"))["reads"]["WT1"]["sizes"]],
                          [60, 100, 200])
 
     def test_a_collector_of_one_page_cannot_mark_a_list_read_with_nothing_new(self):
@@ -1382,7 +1382,7 @@ class DeeperWindows(ServerCase):
 
     def first(self, who="alice", puuid=None, games=10, **answer):
         """A first read in one request of a player's list by `who`, reported with `answer`."""
-        self.db.execute("INSERT INTO players(platform, puuid, games, due_at) VALUES('OC1', ?, ?, 0)",
+        self.db.execute("INSERT INTO players(platform, puuid, games, due_at) VALUES('WT1', ?, ?, 0)",
                         (puuid or self.PLAYER, games))
         self.db.commit()
         item = self.ask(who, puuid)
@@ -1506,16 +1506,16 @@ class DeeperWindows(ServerCase):
         # volunteers' clients a read for nothing until someone noticed; this stops it by itself and says so.
         self.first(listed=200, oldest_days=10)
         today = utc_date(self.now)
-        for platform, fresh, copied, ignored in (("OC1", 9, 6, 6), ("HN1", 1, 10, 8)):
+        for platform, fresh, copied, ignored in (("WT1", 9, 6, 6), ("HN1", 1, 10, 8)):
             self.db.execute("INSERT INTO deep_days(day, platform, begin, fresh, copied, ignored) VALUES(?, ?, 200, ?, ?, ?)",
                             (today, platform, fresh, copied, ignored))
         self.db.commit()
-        self.assertEqual(ingest.deeper_state(self.db, "OC1", int(self.now)), "stopped")    # 12 of 21: more than half
+        self.assertEqual(ingest.deeper_state(self.db, "WT1", int(self.now)), "stopped")    # 12 of 21: more than half
         self.assertEqual(ingest.deeper_state(self.db, "HN1", int(self.now)), "on")         # 18 of 19: too few to tell
         self.assertIsNone(self.ask("bob"))
         self.assertIn("deeper windows (the places of a list after what its first read listed): STOPPED on this server",
                       self.admin("stats"))
-        self.assertEqual(json.loads(self.relay("status"))["reads"]["OC1"]["deeper"]["state"], "stopped")
+        self.assertEqual(json.loads(self.relay("status"))["reads"]["WT1"]["deeper"]["state"], "stopped")
         self.now += 2 * self.DAY                                          # once those days have passed, they go out
         self.assertEqual(self.ask("bob")["begin"], 200)                   # again
         self.db.execute("UPDATE players SET leased_until = 0")
@@ -1532,24 +1532,24 @@ class DeeperWindows(ServerCase):
         self.addCleanup(setattr, ingest, "FIT_MIN", ingest.FIT_MIN)
         ingest.FIT_MIN = 3
         today = utc_date(self.now)
-        self.db.executemany("INSERT INTO seen_days(day, platform, played, seen, held) VALUES(?, 'OC1', ?, 100, ?)",
+        self.db.executemany("INSERT INTO seen_days(day, platform, played, seen, held) VALUES(?, 'WT1', ?, 100, ?)",
                             [(today, utc_date(self.now - back * self.DAY), 100 if back <= 20 else 10)
                              for back in range(2, int(self.days))])         # the last 20 days held, the ones before 10%
         # Lists read before (not due): of players in 256-511 held matches 20 matches a day, in 32-63 4 a day.
         self.db.executemany("INSERT INTO players(platform, puuid, games, pace, checked_at, back, depth, due_at) "
-                            "VALUES('OC1', ?, ?, ?, 1, 2, 200, ?)",
+                            "VALUES('WT1', ?, ?, ?, 1, 2, 200, ?)",
                             [("%s%035d" % (name, n), games, 86400 // rate, int(self.now) + self.DAY)
                              for name, games, rate in (("x", 300, 20), ("y", 40, 4)) for n in range(3)])
         for puuid, games in (("h" * 36, 300), ("m" * 36, 40)):          # first reads: 10 days back (held); 50 days
-            self.db.execute("INSERT INTO players(platform, puuid, games, due_at) VALUES('OC1', ?, ?, 0)", (puuid, games))
+            self.db.execute("INSERT INTO players(platform, puuid, games, due_at) VALUES('WT1', ?, ?, 0)", (puuid, games))
         # Windows of players in 300 held matches, 20 matches a day: from 25 days back (days not held), and from 12
         # days back (mostly held).
         for puuid, days_ago in (("d" * 36, 25), ("e" * 36, 12)):
             self.db.execute("INSERT INTO players(platform, puuid, games, pace, checked_at, back, depth, due_at, deep, "
-                            "deep_to, deep_pace, deep_key) VALUES('OC1', ?, 300, 4320, 1, 2, 200, ?, 200, ?, 4320, ?)",
+                            "deep_to, deep_pace, deep_key) VALUES('WT1', ?, 300, 4320, 1, 2, 200, ?, 200, ?, 4320, ?)",
                             (puuid, int(self.now) + self.DAY, self.ms(days_ago), ingest.deep_key(self.ms(days_ago), 4320, 300)))
         self.db.commit()
-        judged = ingest.worths(self.db, "OC1", int(self.now))
+        judged = ingest.worths(self.db, "WT1", int(self.now))
         held = 20 + self.days % 1 + 0.1 * (int(self.days) - 21)           # the days held, as the model counts them
         self.assertAlmostEqual(judged["deeper"][0][0], min(300 / held, 16) * 0.9 * 10, delta=0.5)   # 10 days not held
         handed = self.work(key=self.keys["bob"], block=1000, windows=1, lists=4)["players"]
@@ -1570,7 +1570,7 @@ class DeeperWindows(ServerCase):
         checked = int(self.now) - 3600
         alice = self.db.execute("SELECT id FROM contributors WHERE name = 'alice'").fetchone()[0]
         self.db.executemany("INSERT INTO players(platform, puuid, back, depth, pace, games, checked_at, due_at, reader, "
-                            "reader_at) VALUES('OC1', ?, ?, ?, ?, 80, ?, ?, ?, ?)",
+                            "reader_at) VALUES('WT1', ?, ?, ?, ?, 80, ?, ?, ?, ?)",
                             [(p * 36, back, depth, pace, checked, checked + self.DAY, alice, checked)
                              for p, back, depth, pace in (("a", 2, 200, 4320), ("b", 2, 137, 4320), ("c", 1, 200, 4320),
                                                           ("d", 0, 0, 0), ("e", 2, 200, 86400))])
@@ -1606,7 +1606,7 @@ class DeeperWindows(ServerCase):
                       "not the places asked for (0 of those two said they began there), 1 read; those listed 200 matches "
                       "each (0 fewer than asked: the list's end), back 25 days (0 to the season's start), with 2.0 new "
                       "Arena matches each, 17.5 s each", stats)
-        deeper = json.loads(self.relay("status"))["reads"]["OC1"]["deeper"]
+        deeper = json.loads(self.relay("status"))["reads"]["WT1"]["deeper"]
         self.assertEqual((deeper["state"], deeper["waiting"]), ("on", 1))
         self.assertEqual(deeper["windows"], [{"begin": 200, "handed": 2, "failed": 0, "copied": 1, "ignored": 0,
                                               "same_first": 0, "fresh": 1, "new": 2, "short": 0, "listed": 200,
@@ -1636,14 +1636,14 @@ class RepeatTrial(ServerCase):
         while True:
             self.made += 1
             puuid = "trial-player-%023d" % self.made
-            if ingest.TRIAL_WAITS[int(ingest.list_hash("OC1", puuid)[:8], 16) % 3] == wait:
+            if ingest.TRIAL_WAITS[int(ingest.list_hash("WT1", puuid)[:8], 16) % 3] == wait:
                 return puuid
 
     def ordinary(self, count=8, days_ago=20):
         """Deeper windows waiting (from `days_ago` back) that nobody's client holds a copy of."""
         key = ingest.deep_key(self.ms(days_ago), 4320, 40)
         self.db.executemany("INSERT INTO players(platform, puuid, games, pace, checked_at, back, depth, due_at, deep, "
-                            "deep_to, deep_pace, deep_key) VALUES('OC1', ?, 40, 4320, 1, 2, 200, ?, 200, ?, 4320, ?)",
+                            "deep_to, deep_pace, deep_key) VALUES('WT1', ?, 40, 4320, 1, 2, 200, ?, 200, ?, 4320, ?)",
                             [("ordinary-%027d" % (self.made + n), int(self.now) + self.DAY, self.ms(days_ago), key)
                              for n in range(count)])
         self.made += count
@@ -1652,7 +1652,7 @@ class RepeatTrial(ServerCase):
     def read_first(self, puuid, who="alice", **changes):
         """`who` reads the latest 200 matches of a player nobody has read; the next 200 are waiting after it."""
         self.db.execute("INSERT INTO players(platform, puuid, games, due_at, job, leased_until) "
-                        "VALUES('OC1', ?, 40, 0, ?, ?)", (puuid, "first-" + puuid, int(self.now) + 900))
+                        "VALUES('WT1', ?, 40, 0, ?, ?)", (puuid, "first-" + puuid, int(self.now) + 900))
         self.db.commit()
         self.send_report(who, self.answer(puuid, "first-" + puuid, 0, 200, 10, **changes))
 
@@ -1685,7 +1685,7 @@ class RepeatTrial(ServerCase):
         """Put reads of the trial that were handed out before in the database."""
         self.db.executemany("INSERT INTO repeat_trial(list, job, platform, contributor_id, wait, instead, earlier, "
                             "earlier_at, older_than, begin, handed_at, answered_at, outcome) "
-                            "VALUES(?, ?, 'OC1', ?, ?, '', 0, 0, 1, 200, ?, ?, ?)", [("%s-%d" % (outcome, self.made + n), "job-%d" % (self.made + n), self.ids[who],
+                            "VALUES(?, ?, 'WT1', ?, ?, '', 0, 0, 1, 200, ?, ?, ?)", [("%s-%d" % (outcome, self.made + n), "job-%d" % (self.made + n), self.ids[who],
                                           wait, int(self.now) - handed_ago, int(self.now) if outcome else None, outcome)
                                          for n in range(count)])
         self.made += count
@@ -1719,7 +1719,7 @@ class RepeatTrial(ServerCase):
         self.admin("policy", "--repeat-trial", "on")
         self.now += 6 * 60
         self.sql("DELETE FROM players WHERE puuid LIKE 'ordinary-%'")
-        self.sql("INSERT INTO players(platform, puuid, games, due_at) VALUES('OC1', 'never-read-0000000000000', 9, 0)")
+        self.sql("INSERT INTO players(platform, puuid, games, due_at) VALUES('WT1', 'never-read-0000000000000', 9, 0)")
         self.assertEqual([item["puuid"] for item in self.ask()], ["never-read-0000000000000"])
         self.assertEqual(self.trial_rows(), [])
 
@@ -1779,7 +1779,7 @@ class RepeatTrial(ServerCase):
         off = {item["puuid"] for item in self.ask("bob", lists=20)}       # (bob could have them all)
         handed = {item["puuid"] for item in self.ask(lists=2)}
         self.assertIn(mine, handed)
-        (instead,) = {puuid for puuid in off if ingest.list_hash("OC1", puuid) ==
+        (instead,) = {puuid for puuid in off if ingest.list_hash("WT1", puuid) ==
                       self.db.execute("SELECT instead FROM repeat_trial").fetchone()[0]}
         self.assertTrue(instead.startswith("ordinary-") and instead not in handed)
         job = self.db.execute("SELECT job FROM repeat_trial").fetchone()[0]
@@ -1835,10 +1835,10 @@ class RepeatTrial(ServerCase):
                     "INSERT INTO contributor_history VALUES(?, ?, 'waiting_for_client_fast', '', '')", alice, now - 60)),
                 ("it was tried before", lambda: sql(
                     "INSERT INTO repeat_trial(list, job, platform, contributor_id, wait, instead, earlier, earlier_at, "
-                    "older_than, begin, handed_at) VALUES(?, 'x', 'OC1', ?, 6, '', 0, 0, 0, 200, 0)",
-                    ingest.list_hash("OC1", puuid), bob)),
+                    "older_than, begin, handed_at) VALUES(?, 'x', 'WT1', ?, 6, '', 0, 0, 0, 200, 0)",
+                    ingest.list_hash("WT1", puuid), bob)),
                 ("windows have stopped on this server", lambda: sql(
-                    "INSERT INTO deep_days(day, platform, begin, copied) VALUES(?, 'OC1', 800, 30)", utc_date(self.now)))):
+                    "INSERT INTO deep_days(day, platform, begin, copied) VALUES(?, 'WT1', 800, 30)", utc_date(self.now)))):
             with self.subTest(name):
                 depth = ingest.MAX_DEPTH
                 change()
@@ -2023,7 +2023,7 @@ class RepeatTrial(ServerCase):
                   "handed = []\n"
                   "keys = %r\n"
                   "for key in keys[:1] * 12 + keys[1:] * 8:\n"           # (the first asks for far more than the others)
-                  "    answer = ingest.app.test_client().post('/v1/work', json={'platform': 'OC1', 'reports': [], "
+                  "    answer = ingest.app.test_client().post('/v1/work', json={'platform': 'WT1', 'reports': [], "
                   "'block': 200, 'windows': 1, 'lists': 2}, headers={'Authorization': 'Bearer ' + key}).get_json()\n"
                   "    handed.append([item['job'] for item in answer['players']])\n"
                   "print(json.dumps(handed))\n") % (os.path.join(ROOT, "server"), int(self.now) + 400,
@@ -2048,17 +2048,17 @@ class RepeatTrial(ServerCase):
         # writes `copies` rows without naming the columns, so one more column there would fail every report.
         self.assertEqual([row[1] for row in self.db.execute("PRAGMA table_info(copies)")],
                          ["platform", "puuid", "contributor_id", "at"])
-        self.sql("INSERT OR REPLACE INTO copies VALUES(?, ?, ?, ?)", "OC1", "x" * 36, 1, int(self.now))
+        self.sql("INSERT OR REPLACE INTO copies VALUES(?, ?, ?, ?)", "WT1", "x" * 36, 1, int(self.now))
         self.db.executescript("DROP TABLE copy_reads; DROP TABLE repeats; DROP TABLE repeat_trial;")    # its own database,
         before = self.db.execute("SELECT * FROM copies").fetchall()
         ingest.prepared.clear()
         ingest.connect().close()                                          # opened by this version:
         self.assertEqual(self.db.execute("SELECT * FROM copies").fetchall(), before)
         puuid = self.named(6)                                             # a copy it left says nothing of the read it
-        self.sql("INSERT INTO copies VALUES('OC1', ?, ?, ?)", puuid, self.ids["alice"], int(self.now) - 420)
+        self.sql("INSERT INTO copies VALUES('WT1', ?, ?, ?)", puuid, self.ids["alice"], int(self.now) - 420)
         self.ordinary()
         self.sql("INSERT INTO players(platform, puuid, due_at, deep, deep_to, back, checked_at) "
-                 "VALUES('OC1', ?, ?, 200, 7, 2, 5)", puuid, int(self.now) + self.DAY)
+                 "VALUES('WT1', ?, ?, 200, 7, 2, 5)", puuid, int(self.now) + self.DAY)
         self.admin("policy", "--repeat-trial", "on")                      # came from, so the trial leaves it alone
         self.assertEqual(self.tried(self.ask()), [])
         self.send_report("alice", self.answer(puuid, None, 0, 200, 3))
@@ -2076,7 +2076,7 @@ class RepeatTrial(ServerCase):
                  "first INTEGER, last INTEGER, cached INTEGER, took_ms INTEGER, listed INTEGER, failed INTEGER, new INTEGER, "
                  "restarted INTEGER)")
         before = ("INSERT INTO repeat_trial(list, job, platform, contributor_id, wait, earlier, earlier_at, older_than, begin, "
-                  "handed_at) VALUES(?, 'j', 'OC1', 1, 6, 0, 0, 0, 200, ?)")       # (as 767a027 writes it)
+                  "handed_at) VALUES(?, 'j', 'WT1', 1, 6, 0, 0, 0, 200, ?)")       # (as 767a027 writes it)
         self.sql(before, "a", int(self.now))
         for _ in range(2):                                                # (the second start finds the column there)
             ingest.prepared.clear()
@@ -2235,7 +2235,7 @@ class Urgent(ServerCase):
         # A full load of other matches to fetch, so no ordinary list goes out: only the urgent ones.
         self.work([self.report("f" * 36, list(range(5000, 5300)))], more=False)
 
-    def urgent(self, *games, platform="OC1"):
+    def urgent(self, *games, platform="WT1"):
         """Send the rankings server's list: (game_id, players) pairs."""
         body = {"games": [{"platform": platform, "game_id": game_id, "players": list(players)}
                           for game_id, players in games]}
@@ -2298,7 +2298,7 @@ class Urgent(ServerCase):
 
     def test_a_wanted_or_given_up_event_game_goes_out_once_without_counting_tries(self):
         self.work([self.report("p" * 36, [424242])], more=False)
-        self.db.execute("INSERT INTO given_up VALUES('OC1', 424243)")
+        self.db.execute("INSERT INTO given_up VALUES('WT1', 424243)")
         self.db.commit()
         tries = self.db.execute("SELECT tries FROM wanted WHERE game_id = 424242").fetchone()[0]
         self.urgent((424242, []), (424243, []))
@@ -2314,14 +2314,14 @@ class Urgent(ServerCase):
         self.assertEqual((answer["games"], [item["puuid"] for item in answer["players"]]), ([424242], self.PLAYERS[:1]))
 
     def test_collectors_cannot_name_event_games(self):
-        games = [{"platform": "OC1", "game_id": 424242, "players": self.PLAYERS}]
+        games = [{"platform": "WT1", "game_id": 424242, "players": self.PLAYERS}]
         self.work(urgent=games, games=games)
         self.assertEqual(self.send("/v1/urgent", {"games": games}).status_code, 404)
         self.assertEqual(self.count("urgent_games"), 0)
 
     def test_bad_lists_are_refused_and_change_nothing(self):
         self.urgent((424242, self.PLAYERS[:1]))
-        good = {"platform": "OC1", "game_id": 1, "players": []}
+        good = {"platform": "WT1", "game_id": 1, "players": []}
         for body in ("not json", "[]", {"games": None}, {"games": [dict(good, game_id="1")]},
                      {"games": [dict(good, platform="oc1")]}, {"games": [dict(good, game_id=0)]},
                      {"games": [dict(good, players=["x"])]}, {"games": [dict(good, players=["0" * 36])]},
@@ -2394,11 +2394,11 @@ class Me(ServerCase):
         # Why: when a new season begins, the old one's matches stay held; counting them would tell volunteers their
         # server is further along than it is.
         later = self.season + 30 * 86400 * 1000
-        rows = [("OC1", 100 + n, later - (5 - n) * 3600000, int(self.now), 1, b"") for n in range(5)]
-        rows += [("OC1", 200 + n, later + n * 3600000, int(self.now), 1, b"") for n in range(3)]
+        rows = [("WT1", 100 + n, later - (5 - n) * 3600000, int(self.now), 1, b"") for n in range(5)]
+        rows += [("WT1", 200 + n, later + n * 3600000, int(self.now), 1, b"") for n in range(3)]
         self.db.executemany("INSERT INTO games VALUES(?, ?, ?, ?, ?, ?)", rows)
         self.db.commit()
-        self.assertEqual([ingest.held_since(self.db, "OC1", season) for season in (self.season, later, later + 86400000)],
+        self.assertEqual([ingest.held_since(self.db, "WT1", season) for season in (self.season, later, later + 86400000)],
                          [8, 3, 0])
         self.assertEqual(ingest.held_since(self.db, "HN1", self.season), 0)
 
@@ -2439,7 +2439,7 @@ class SeasonHeld(ServerCase):
     def test_each_day_counts_with_the_share_of_its_own_patch(self):
         # Why: with another patch's share, or with matches from before the season, every volunteer would be told that
         # their server is fuller or emptier than it is.
-        for platform in ("HN1", "TJ100", "OC1"):
+        for platform in ("HN1", "TJ100", "WT1"):
             self.hold(platform, "2026-10-07", 18, 1000)             # to 24 Oct; the ids go up by 24,000 a day
         self.db.execute("INSERT INTO games VALUES('GZ100', 5, ?, 0, 1, x'')", (self.season + self.day,))
         held, a_day = 16 * 24, 24_000                                # 13 days of 16.20 and 3 of the next patch
@@ -2453,7 +2453,7 @@ class SeasonHeld(ServerCase):
         # Half a day after the last match: the ids went on as before, for half a day.
         later = ingest.season_held(self.db, "HN1", ingest.date_ms("2026-10-25") // 1000 + 43200, self.season, held)
         self.assertAlmostEqual(later["best"], held / (a_day * (13 * 0.529 + 3.5 * 0.347) / 100), places=4)
-        for platform in ("GZ100", "CQ100", "OC1"):                   # one match; none; not in China
+        for platform in ("GZ100", "CQ100", "WT1"):                   # one match; none; not in China
             self.assertIsNone(self.held(platform, "2026-10-25"))
 
     def test_a_new_patch_is_provisional_with_a_wider_range(self):
@@ -2542,7 +2542,7 @@ class Limits(ServerCase):
         self.work([self.report(self.handed("a" * 36), list(range(1, ingest.MAX_REPORT_IDS + 2)))], more=False)
         self.assertEqual((self.count("wanted"), self.player("a" * 36)[2]), (0, 0))
         too_many = [self.report("a" * 36, [])] * (ingest.MAX_REPORTS + 1)
-        self.assertEqual(self.send("/v1/work", {"platform": "OC1", "reports": too_many}).status_code, 400)
+        self.assertEqual(self.send("/v1/work", {"platform": "WT1", "reports": too_many}).status_code, 400)
 
     def test_request_rate_is_capped_per_key(self):
         statuses = [self.post([]).status_code for _ in range(ingest.REQUESTS_PER_MINUTE + 3)]
@@ -2703,6 +2703,27 @@ class Signups(ServerCase):
         self.assertEqual(self.register().status_code, 201)
 
 
+class ChinaOnly(ServerCase):
+    # Why: the collector is for China's servers only (admin, 9 Dec 2026). If the endpoint quietly took another server's
+    # matches, sign-ups or work, players on that server would be read and their matches kept against admin's decision.
+    def test_other_servers_are_refused(self):
+        elsewhere = [dict(game, platformId="OC1") for game in self.games[:2]]
+        answer = self.post(elsewhere).get_json()
+        self.assertEqual((answer["accepted"], [item["reason"] for item in answer["rejected"]]),
+                         (0, ["not a China server"] * 2))
+        self.assertFalse(answer["policy"]["enabled"])
+        work = self.send("/v1/work", {"platform": "OC1", "reports": [], "start": self.world.me}).get_json()
+        self.assertEqual((work["games"], work["players"], work["policy"]["enabled"]), ([], [], False))
+        self.assertIn("China's servers only", work["policy"]["message"])
+        self.assertEqual((self.count("games"), self.count("players")), (0, 0))
+        policy = self.client.get("/v1/policy", headers={"Authorization": "Bearer " + self.key}).get_json()
+        self.assertFalse(policy["enabled"])         # what an install that asked for OC1's work is told from then on
+        register = lambda region: self.client.post("/v1/register", json={"version": "0.4.1", "region": region},
+                                                   headers={"X-Real-IP": "203.0.113.5"}).status_code
+        self.assertEqual((register("OC1"), register("TENCENT")), (403, 201))
+        self.assertEqual(self.post(self.games[:1], key=self.add_key("bob")).get_json()["accepted"], 1)  # China's: kept
+
+
 class WithServer(CollectorCase):
     """The real collector, the fake League client and the real ingest application together."""
 
@@ -2780,7 +2801,7 @@ class EndToEnd(WithServer):
         self.clock.at(self.clock.now() + 600, switch)
         self.run_collector(minutes=90, server=self.server())
         held = lambda platform: {row[0] for row in self.db.execute("SELECT game_id FROM games WHERE platform = ?", (platform,))}
-        self.assertGreater(len(held("OC1")), 5)
+        self.assertGreater(len(held("WT1")), 5)
         self.assertEqual(held("HN1"), other.arena_ids())
         self.assertEqual([start for platform, start, _ in asked if platform == "HN1" and start], [other.me])
         for platform, _, players in asked:       # and no report counts for the other server
@@ -2992,6 +3013,19 @@ class EndToEnd(WithServer):
         self.assertTrue(self.server_ids())
         self.assertEqual({r[0] for r in self.db.execute("SELECT DISTINCT contributor_id FROM games")}, {row[0]})
 
+    def test_a_client_on_another_server_is_left_alone(self):
+        # Why: the collector is for China's servers only (admin, 9 Dec 2026): on another server it must not sign up,
+        # read a match or send anything, or that server's players would be read and their matches kept.
+        self.fake.close()
+        other = FakeClient(seed=8, platform="OC1", clock=self.clock)
+        self.addCleanup(other.close)
+        other.write_lockfile(self.league_dir)
+        made = self.run_collector(minutes=5, server=collector.Server(self.url, None))
+        self.assertEqual(made.state, "not_china")
+        self.assertIn("only works on China's League servers", self.output.getvalue())
+        self.assertEqual(self.db.execute("SELECT name FROM contributors").fetchall(), [("alice",)])     # no sign-up
+        self.assertEqual([path for _, path, _ in other.requests if "match-history" in path], [])
+
     def test_nothing_is_read_until_signed_up(self):
         self.run_collector(minutes=3, server=collector.Server("http://127.0.0.1:9", None))   # nothing listens there
         self.assertIn("Cannot reach ArenaSweats yet", self.output.getvalue())
@@ -3015,7 +3049,7 @@ class EndToEnd(WithServer):
         game_id = min(game for game in self.fake.arena_ids()
                       if self.fake.me not in collector.player_ids(self.fake.games[game]))
         players = [puuid for puuid in collector.player_ids(self.fake.games[game_id]) if puuid.strip("0-")][:3]
-        body = {"games": [{"platform": "OC1", "game_id": game_id, "players": players}]}
+        body = {"games": [{"platform": "WT1", "game_id": game_id, "players": players}]}
         with contextlib.redirect_stdout(io.StringIO()), unittest.mock.patch.object(sys, "stdin", io.StringIO(json.dumps(body))):
             ingest.main(["relay", "urgent"])
         self.run_collector(minutes=5, server=self.server())
@@ -3026,7 +3060,7 @@ class EndToEnd(WithServer):
         """The review's case: work taken on just before a game must not be done after someone else redid it."""
         ids = sorted(self.fake.arena_ids())
         client = ingest.app.test_client()
-        seed = gzip.compress(json.dumps({"platform": "OC1", "more": False, "reports": [
+        seed = gzip.compress(json.dumps({"platform": "WT1", "more": False, "reports": [
             {"puuid": self.fake.players[3], "ids": ids, "next": 0, "newest": 1}]}).encode())
         start = self.clock.now()
         calls, original = [], collector.Server.call
@@ -3240,13 +3274,13 @@ class EndToEnd(WithServer):
 
 class DirectWithServer(WithServer):
     """Fast mode's test of the game's match-history server, with the real collector, endpoint and fake League client.
-    Here it runs on the spot (collector.in_background), and FakeSgp stands in for the table's host for OC1."""
+    Here it runs on the spot (collector.in_background), and FakeSgp stands in for the table's host for WT1."""
 
     def setUp(self):
         super().setUp()
         self.sgp = FakeSgp(self.fake)
         self.addCleanup(self.sgp.close)
-        for name, value in (("Sgp", PlainSgp), ("SGP_HOSTS", {"OC1": "127.0.0.1"}), ("SGP_PORT", self.sgp.port),
+        for name, value in (("Sgp", PlainSgp), ("SGP_HOSTS", {"WT1": "127.0.0.1"}), ("SGP_PORT", self.sgp.port),
                             ("SGP_GAP", 0.0), ("in_background", lambda work: work())):
             self.addCleanup(setattr, collector, name, getattr(collector, name))
             setattr(collector, name, value)
@@ -3266,12 +3300,12 @@ class DirectWithServer(WithServer):
         self.assertTrue(self.server_ids())                      # collecting went on as before
         (report,) = [json.loads(row[0]) for row in self.db.execute("SELECT report FROM direct_tests")]
         self.assertTrue(1 <= len(report["requests"]) <= collector.PROBE_REQUESTS)
-        self.assertEqual(report["platform"], "OC1")
+        self.assertEqual(report["platform"], "WT1")
         self.assertEqual([entry["status"] for entry in report["requests"]], [200] * len(report["requests"]))
         self.assertEqual(report["other_privacy"], "PUBLIC")
         self.assertIn("other_arena", [entry["request"] for entry in report["requests"]])   # a list it was handed
         self.assertIn("Fast mode tested the game's match-history server", self.output.getvalue())
-        self.assertIn("OC1 (1 tests in 7 days)", self.admin("direct"))
+        self.assertIn("WT1 (1 tests in 7 days)", self.admin("direct"))
         for secret in (self.fake.access_token, "entitlements-" + self.fake.token, self.fake.token):
             for url, headers, body in self.sent:
                 self.assertNotIn(secret, url + headers)
@@ -4048,7 +4082,7 @@ class ShortOfMemory(SlowAnswers):
 
     def want_all(self):
         """Other collectors' lists showed every match of this world."""
-        self.db.executemany("INSERT OR IGNORE INTO wanted(platform, game_id) SELECT 'OC1', ? WHERE NOT EXISTS "
+        self.db.executemany("INSERT OR IGNORE INTO wanted(platform, game_id) SELECT 'WT1', ? WHERE NOT EXISTS "
                             "(SELECT 1 FROM games WHERE game_id = ?)", [(i, i) for i in self.fake.arena_ids()])
         self.db.commit()
 
@@ -4124,7 +4158,7 @@ class Night(ShortOfMemory):
         def more_matches():             # other helpers' lists show five new matches every 10 minutes
             players = self.fake.random.sample(self.fake.players, 16)
             new = [self.fake.add_game("CHERRY", 1700, players, age_seconds=7200) for _ in range(5)]
-            self.db.executemany("INSERT INTO wanted(platform, game_id) VALUES('OC1', ?)", [(i,) for i in new])
+            self.db.executemany("INSERT INTO wanted(platform, game_id) VALUES('WT1', ?)", [(i,) for i in new])
             self.db.commit()
         for number in range(60):
             self.clock.at(self.began + 600 * number + 300, more_matches)

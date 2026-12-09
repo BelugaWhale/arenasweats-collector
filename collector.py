@@ -286,6 +286,11 @@ ARENA_MODES = {"CHERRY"}          # Riot's internal name for Arena
 PUUID = r"[0-9A-Za-z_-]{20,100}"
 PUUID_RE = re.compile(PUUID)
 PLATFORM_RE = re.compile(r"[A-Z0-9_]{2,12}")        # a server name such as OC1 or HN1
+# The collector works on China's servers only (admin, 9 Dec 2026). A client on one of them says CHINA_REGION in
+# /riotclient/region-locale (all 70 fast-mode tests sent from 7 of them by 9 Dec 2026; OC1's says OC1), and its match
+# lists name servers as CHINA_PLATFORM_RE does: the servers ArenaSweats-database's collector_ingest.py takes matches from.
+CHINA_REGION = "TENCENT"
+CHINA_PLATFORM_RE = re.compile(r"(HN|TJ|NJ|GZ|CQ|WT|BGP)[0-9]{1,3}")
 
 # The ONLY addresses this program may ask the League client for. All are GET.
 LCU_ALLOWED = [re.compile(p) for p in (
@@ -2626,6 +2631,9 @@ class Collector:
         self.platform = None               # which server this account is on, learned from a match list
         self.reports, self.last_work, self.work_failures = [], float("-inf"), 0    # dealings with the upload server
         self.introduced = False
+        self.region = None                 # CHINA_REGION once a client on China's servers was found (sent at sign-up)
+        self.other_region = None           # the region a client not on China's servers named (see not_china)
+        self.joined = False                # signed up (if new) and checked in, once a client on China's servers was found
         self.next_ask = 0.0                # earliest time of the next request for work (later after a failed one)
         self.todo = deque()                # what ArenaSweats handed out and has still to be asked of the client
         self.flights, self.flying, self.flown = Flights(), {}, 0    # requests on their way: number -> what it reads
@@ -2816,14 +2824,6 @@ class Collector:
 
     # -- main loop -----------------------------------------------------------
     def run(self):
-        if self.server and not self.server.key:
-            try:
-                self.sign_up()
-            except Done:
-                self.say("Time limit reached.")
-                return
-        if self.server:
-            self.refresh_policy(first=True)     # a wrong key stops here, before anything is read
         try:
             while True:
                 code = None
@@ -2899,6 +2899,9 @@ class Collector:
                 if by_lockfile[-1] == "connected":
                     self.report_found(found_by.get(path, "typed"))
                     return
+            if "not_china" in by_lockfile:
+                self.not_china()
+                continue
             answered = any(result.startswith("login") for result in by_lockfile)
             if running and not answered:
                 by_command_line = []
@@ -2907,6 +2910,9 @@ class Collector:
                     if by_command_line[-1] == "connected":
                         self.report_found("cmdline")
                         return
+                if "not_china" in by_command_line:
+                    self.not_china()
+                    continue
                 answered = any(result.startswith("login") for result in by_command_line)
             # Why, for ArenaSweats: whether Windows lists the client's programs and says where they are, a program
             # that starts the client (WeGame, TCLS, Riot Client), and what the first lockfile and command line gave.
@@ -2944,8 +2950,20 @@ class Collector:
                 self.say(both("League is not open. Open League and log in: the collector starts by itself when "
                               "it sees League.",
                               "没有检测到英雄联盟客户端。请打开英雄联盟并登录，采集器检测到后会自动开始。"), once=True)
+            if self.server and not self.joined:     # (no client says which server it is on yet: see join)
+                self.join()
             self.heartbeat(state, ".".join(steps + ([self.admin_code] if self.admin_code else [])))
             self.sleep(10)
+
+    def not_china(self):
+        """The logged-in client is not on China's servers: nothing is read from it, nothing is sent to ArenaSweats (no
+        sign-up either), and it is looked at again in 10 seconds, in case another account or client is used."""
+        self.set_state("not_china")
+        self.say(both("The collector only works on China's League servers. This League client is on another server "
+                      "(region %s), so nothing is collected or sent." % self.other_region,
+                      "采集器只能在国服使用。这个英雄联盟客户端不在国服（%s），所以不会采集或发送任何数据。" % self.other_region),
+                 once=True)
+        self.sleep(10)
 
     def report_found(self, step):
         """Note which step of the search found the client in use, sent with the state while it collects (found_ and
@@ -2965,6 +2983,17 @@ class Collector:
             return failure_code(error)
         puuid = me.get("puuid") if isinstance(me, dict) else None
         if status == 200 and isinstance(puuid, str) and PUUID_RE.fullmatch(puuid):
+            status, region = lcu.get("/riotclient/region-locale")
+            if status != 200:
+                log.info("client via %s not ready: region-locale status %s", where, status)
+                return "region%d" % status
+            if as_dict(region).get("region") != CHINA_REGION and not self.test_run:    # (a test run sends nothing)
+                self.other_region = "%.20s" % as_dict(region).get("region")
+                return "not_china"
+            log.info("client via %s: account %s..., region-locale: %s", where, puuid[:8], region)
+            self.region = CHINA_REGION
+            if self.server and not self.joined:
+                self.join()             # (before it shows that it collects: a new install may not reach ArenaSweats yet)
             self.use_client(lcu, puuid, where)
             return "connected"
         log.info("client via %s not ready: status %s, player id %s", where, status,
@@ -2988,8 +3017,7 @@ class Collector:
             self.store = Store(os.path.join(self.data_dir, "collector-%s.db" % puuid[:8]))
             self.store.add_players([puuid], seen=0)
             self.store.retry_refused()       # offer matches the server refused before once more
-        status, region = lcu.get("/riotclient/region-locale")
-        log.info("connected via %s, account %s..., region-locale: %s %s", path, puuid[:8], status, region)
+        log.info("connected via %s, account %s...", path, puuid[:8])
         self.watch.describe_soon()
         place = " in " + os.path.dirname(path) if os.path.isabs(path) else ""
         self.say(both("Connected to the League client%s." % place, "已连接到英雄联盟客户端。"))
@@ -3106,6 +3134,11 @@ class Collector:
                 self.say("Could not tell yet which server this account is on. Trying again in a minute.", once=True)
                 self.sleep(60)
                 return
+            if not CHINA_PLATFORM_RE.fullmatch(self.platform) and not self.test_run:
+                raise Fatal(both("League says this client is on China's servers, but its match list is from server %s. "
+                                 "The collector stops: nothing was sent." % self.platform,
+                                 "英雄联盟客户端显示在国服，但对局列表来自服务器 %s。采集器已停止，没有发送任何数据。"
+                                 % self.platform, 0))
         with self.not_collecting():
             self.gate()     # nothing is read or taken on while you play (a pause hands in first: see hand_in)
         self.check_memory()     # (the one list above is read all the same: without a server, nothing can be uploaded)
@@ -3875,10 +3908,21 @@ class Collector:
         return Fatal(both("ArenaSweats did not accept the upload key. Check the key in config.json.",
                           "ArenaSweats 不接受这个上传密钥。请检查 config.json 中的密钥。", 0))
 
+    def join(self):
+        """A new install signs up, and every install checks in (a wrong key stops here, before anything is read): once a
+        client on China's servers is found (its region is CHINA_REGION), or while no client can be read yet, so that
+        ArenaSweats sees why an install that never finds one sends nothing. Never while the client found is another
+        server's (see not_china)."""
+        if not self.server.key:
+            self.sign_up()
+        self.refresh_policy(first=True)
+        self.joined = True
+
     def sign_up(self):
         """A new install asks ArenaSweats for its own upload key, once, and keeps it in config.json."""
         while True:
-            status, data, wait = self.server.call("POST", "/v1/register", {"version": VERSION})
+            status, data, wait = self.server.call("POST", "/v1/register", dict(
+                {"version": VERSION}, **({"region": self.region} if self.region else {})))
             key = as_dict(data).get("key")
             if status == 201 and isinstance(key, str) and KEY_RE.fullmatch(key):
                 self.server.key = key
@@ -3956,8 +4000,9 @@ class Collector:
 
     def tell(self, state, detail):
         """Tell ArenaSweats at once what the collector does now, and after an error (`detail` is its code) also the
-        numbers of pace_report up to now. If that fails, it only goes to the log: the error itself is there too."""
-        if not (self.server and self.server.key):
+        numbers of pace_report up to now. If that fails, it only goes to the log: the error itself is there too.
+        (Nothing while the client found is not on China's servers.)"""
+        if not (self.server and self.server.key) or self.state == "not_china":
             return
         self.set_state(state, detail)
         waiting = None                      # (a report that still waited for a request goes with the one after this)
@@ -4722,6 +4767,7 @@ STATES = {
     "no_league": ("act", "death", "OPEN LEAGUE", "", "请打开英雄联盟", ""),
     "login": ("act", "death", "LOG IN", "", "请登录", ""),
     "no_client": ("wait", None, "FINDING LEAGUE", "", "正在连接客户端", ""),
+    "not_china": ("act", "death", "CHINA ONLY", "NOTHING IS SENT", "仅限国服", "不会发送数据"),
     "admin": ("act", "death", "NEEDS ADMIN", "REOPEN, CLICK YES", "需要管理员", "重新打开，选“是”"),
     "failing": ("wait", "death", "NO REPLY YET", "", "客户端无响应", ""),
     "offline": ("wait", "death", "OFFLINE", "", "离线", ""),
@@ -4739,10 +4785,9 @@ QUESTIONS = {
     "admin": ("n", {"en": ("RUN AS ADMIN?", "LEAGUE IN CHINA NEEDS IT.", "YES IS REMEMBERED."),
                     "zh": ("管理员运行？", "国服英雄联盟需要。", "选“是”会被记住。")}),
     "update": ("y", {"en": ("UPDATE NOW?", "%s > %s", ""), "zh": ("现在更新？", "%s > %s", "")}),
-    "fast": ("n", {"en": ("FAST MODE?", FAST_SPEEDUP + "X FASTER. EXPERIMENTAL!", "ONLY ON AN ACCOUNT YOU DON'T",
-                          "MIND LOSING. NOT YOUR MAIN!"),       # (FAST_WARNING, shortened to fit)
-                   "zh": ("开快速模式？", "快 %s 倍。实验性功能！" % FAST_SPEEDUP, "只用于可以接受丢失的小号，",
-                          "切勿用于重要账号！")})}
+    "fast": ("n", {"en": ("FAST MODE?", "COLLECTS " + FAST_SPEEDUP + "X FASTER, BUT IT'S", "EXPERIMENTAL. USE A SPARE",
+                          "ACCOUNT, NOT YOUR MAIN."),           # (admin's pick, 9 Dec 2026; the console says FAST_WARNING)
+                   "zh": ("开快速模式？", "采集速度快 %s 倍，" % FAST_SPEEDUP, "但这是实验性功能。", "请用小号，不要用主号。")})}
 # What the window says, in the pixel letters (in capitals) and on its pages. The messages page's lines about sending
 # and loading are named as Window.messages_said says. ({...}: filled in where they are used.)
 WORDS = {
@@ -4809,9 +4854,10 @@ def situation(facts):
         if facts["note"] and state in ("waiting_for_client", "client_unreachable"):
             return facts["note"]
         if state == "starting" and facts["reachable"] is False:
-            return "offline"            # (it signs up with ArenaSweats before it looks for League)
+            return "offline"            # (up to 0.4.0 it signed up with ArenaSweats before it looked for League)
         # (no_client also as the client has just closed or stopped answering: it is looked for again within 10 seconds)
-        return {"starting": "starting", "retrying": "retrying", "waiting_for_client": "no_league"}.get(state, "no_client")
+        return {"starting": "starting", "retrying": "retrying", "waiting_for_client": "no_league",
+                "not_china": "not_china"}.get(state, "no_client")
     if state == "paused":
         if facts["resuming"] or detail in PASSING:
             return "paused"
@@ -7016,12 +7062,12 @@ class Window(Body):
         self.show(part)
         part = self.part(LCD[0] + 2, LCD[1] + 91, LCD[2] - 3, 48)
         for place, (name, answer) in enumerate((("yes", "y"), ("no", "n"))):
-            left, top, wide, high = x + 80 * place, y + 97, 78, 32
+            left, top, wide, high = x + 7 + 74 * place, y + 101, 70, 24     # (in the middle of the space below the text)
             main = answer == default
             down = self.key(part, name, left, top, wide, high, lambda answer=answer: self.answer(answer), gold=main)
             text = WORDS[self.lang][name] + (" %d" % self.seconds_left() if main else "")
-            self.words(part, text, left + wide // 2, top + 9 + down + (3 if self.lang == "zh" else 0),
-                       (60, 12, 12) if main else WHITE, middle=True, unit=2 * unit)
+            self.words(part, text, left + wide // 2, top + 7 + down, (60, 12, 12) if main else WHITE, middle=True,
+                       unit=3 * unit // 2)      # (letters 1.5 times the window's: whole pixels at every scaling)
         self.show(part)
 
     # -- small animations, only while the window is seen -----------------------------------------------------------
@@ -7924,7 +7970,7 @@ class Window(Body):
         asks = name[4:] if name.startswith("ask_") else None
         self.question = (asks, time.monotonic() + (ADMIN_SECONDS if asks == "admin" else ANSWER_SECONDS),
                          queue.Queue()) if asks else None
-        self.offered, self.me, self.rates, self.state = "9.9.9", (48918, 5230), Rates(), "asking" if asks else name
+        self.offered, self.me, self.rates, self.state = "9.9.9", (48918, 14862), Rates(), "asking" if asks else name
         self.demo, self.demo_part, self.demo_carry = DemoMinutes(random.Random()), 0.0, 0.0     # (see demo_step)
         if not (asks or name in ("starting", "updating", "first") or self.opts.demo == "sped_up"):
             for minute in range(CHART_MINUTES):

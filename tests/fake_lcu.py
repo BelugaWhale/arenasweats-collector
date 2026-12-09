@@ -15,6 +15,7 @@ import gzip
 import json
 import os
 import random
+import re
 import socket
 import threading
 import time
@@ -114,7 +115,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class FakeClient:
-    def __init__(self, players=24, arena=40, other=4, seed=7, platform="OC1", clock=None):
+    def __init__(self, players=24, arena=40, other=4, seed=7, platform="WT1", clock=None):
         self.random = random.Random(seed)
         self.clock = clock
         self.token = "fake-token"
@@ -302,7 +303,9 @@ class FakeClient:
                 summoner["privacy"] = "PRIVATE" if parts[4] in self.hidden else "PUBLIC"
             return self.reply(handler, 200, summoner)
         if url.path == "/riotclient/region-locale":
-            return self.reply(handler, 200, {"locale": "en_AU", "region": self.platform, "webRegion": "oce"})
+            # (every client on China's servers says TENCENT, whichever server it is on: see collector.CHINA_REGION)
+            region = "TENCENT" if re.fullmatch(r"(HN|TJ|NJ|GZ|CQ|WT|BGP)[0-9]{1,3}", self.platform) else self.platform
+            return self.reply(handler, 200, {"locale": "en_AU", "region": region, "webRegion": "oce"})
         if url.path == "/system/v1/builds":
             return self.reply(handler, 200, {"branch": "releases/16.23", "gameBranch": "16.23",
                                              "version": "16.23.843.1362+branch.releases-16-23.content.release"})

@@ -65,6 +65,11 @@ ME_DAYS = 30                     # /v1/me: an install's matches a day for this m
 ME_CACHE_SECONDS = 300           # ... and its server's numbers, worked out again this often (per worker)
 CHINA_SERVERS = ("HN1", "HN10", "NJ100", "GZ100", "CQ100", "TJ100", "TJ101", "BGP2")   # every current Tencent server, as
                                  # the website lists them (ArenaSweats-webapp backend/china_regions.py, 22 Nov 2026)
+CHINA_PLATFORM_RE = re.compile(r"(HN|TJ|NJ|GZ|CQ|WT|BGP)[0-9]{1,3}")    # China's servers, as ArenaSweats-database's
+                                 # collector_ingest.py takes them. Matches, work and sign-ups from any other server are
+                                 # refused (admin, 9 Dec 2026: the collector is for China's servers only)
+CHINA_ONLY = "ArenaSweats collects China's servers only: nothing is collected on %s"
+CHINA_REGION = "TENCENT"         # what a League client on China's servers names as its region (see collector.CHINA_REGION)
 MAX_DIRECT_BYTES = 32 * 1024     # one test of the game's match-history server (see `direct`): a full one is about 4 KB
 DIRECT_PER_INSTALL = 50          # ... an install's latest this many are kept,
 KEEP_DIRECT_DAYS = 30            # ... for this long
@@ -636,6 +641,8 @@ def validate_game(game, now):
         return "bad gameId"
     if not isinstance(game.get("platformId"), str) or not PLATFORM_RE.fullmatch(game["platformId"]):
         return "bad platformId"
+    if not CHINA_PLATFORM_RE.fullmatch(game["platformId"]):
+        return "not a China server"
     if not isinstance(game.get("gameMode"), str) or game["gameMode"] not in ARENA_MODES:
         return "not an Arena match"
     created = game.get("gameCreation")
@@ -1041,7 +1048,16 @@ def signups_open(db):
 def register():
     """A new install asks for its own upload key. No key is needed for this; it is limited per
     internet address and per day, and can be closed with: policy --signups off."""
+    body, error = read_body() if request.content_length else ({}, None)
+    if error:
+        return error
     db, now = g.db, int(clock())
+    # The region its League client named (from 0.4.1, which signs up only once it has found a client on China's servers,
+    # whose region is CHINA_REGION; earlier versions do not say, and their work and matches from other servers are
+    # refused instead).
+    region = body.get("region")
+    if region is not None and region != CHINA_REGION:
+        return fail(403, CHINA_ONLY % ("%.20s" % region))
     if not signups_open(db):
         return fail(403, "ArenaSweats is not taking new collectors right now")
     address = hashlib.sha256(("signup:" + client_address()).encode()).hexdigest()[:32]
@@ -1059,7 +1075,15 @@ def register():
 
 @app.get("/v1/policy")
 def policy():
-    return jsonify(get_policy(g.db))
+    platform = g.db.execute("SELECT platform FROM contributors WHERE id = ?", (g.contributor,)).fetchone()[0]
+    rules = get_policy(g.db)
+    return jsonify(china_only(rules, platform) if platform and not CHINA_PLATFORM_RE.fullmatch(platform) else rules)
+
+
+def china_only(rules, platform):
+    """The policy for a collector on a server that is not China's (up to 0.4.0 they collected on any server): it is
+    switched off, and told why."""
+    return {**rules, "enabled": False, "message": CHINA_ONLY % platform}
 
 
 @app.post("/v1/direct")
@@ -1490,8 +1514,11 @@ def games():
                 INSERT INTO players(platform, puuid, games, due_at) VALUES(?, ?, 1, ?)
                 ON CONFLICT(platform, puuid) DO UPDATE SET games = games + 1""",
                            [(platform, puuid, now) for puuid in players])
+    other = next((game["platformId"] for game in batch if isinstance(game, dict) and isinstance(game.get("platformId"), str)
+                  and PLATFORM_RE.fullmatch(game["platformId"]) and not CHINA_PLATFORM_RE.fullmatch(game["platformId"])),
+                 None)
     return jsonify({"accepted": accepted, "duplicates": duplicates, "skipped": skipped, "rejected": rejected,
-                    "policy": rules})
+                    "policy": china_only(rules, other) if other else rules})
 
 
 @app.post("/v1/work")
@@ -1505,6 +1532,14 @@ def work():
         return fail(400, "bad platform")
     if not isinstance(reports, list) or len(reports) > MAX_REPORTS:
         return fail(400, "bad reports")
+    if not CHINA_PLATFORM_RE.fullmatch(platform):
+        # Nothing is handed out or kept, and the collector is switched off. Its server is noted, so /v1/policy says the
+        # same. (Up to 0.4.0 collectors worked on any server; later ones never ask from one that is not China's.)
+        with g.db:
+            g.db.execute("UPDATE contributors SET platform = ? WHERE id = ? AND platform != ?",
+                         (platform, g.contributor, platform))
+        return jsonify({"games": [], "players": [], "wait": 600, "lease": LEASE_SECONDS,
+                        "policy": china_only(get_policy(g.db), platform)})
 
     now = int(clock())
     db = g.db

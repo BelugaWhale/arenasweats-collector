@@ -1,7 +1,8 @@
 # ArenaSweats collector
 
 A small, open-source program that pulls **Arena match data** from the League client on
-your computer and shares it with ArenaSweats.
+your computer and shares it with ArenaSweats. It works on China's servers only: on any other
+server it reads no matches and sends nothing.
 
 ## Download
 
