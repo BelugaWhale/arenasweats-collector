@@ -3160,17 +3160,23 @@ def relay_status(db, now):
     values = dict(db.execute("SELECT name, value FROM settings WHERE name LIKE 'relay_%'"))
     first = db.execute("SELECT g.received_at FROM outbox o JOIN games g ON g.platform = o.platform "
                        "AND g.game_id = o.game_id ORDER BY o.seq LIMIT 1").fetchone()
+    # Only from indexes: the matches themselves are far more than the server keeps in memory, and reading them all took
+    # minutes (9 Dec 2026, 1.6 million matches, 8 GB), longer than the health check and the rankings server wait.
+    hourly, senders = defaultdict(lambda: [0] * 24), defaultdict(lambda: (set(), set()))
+    for platform, received_at, contributor in db.execute(
+            "SELECT platform, received_at, contributor_id FROM games INDEXED BY games_by_arrival WHERE received_at > ?",
+            (now - 86400,)):
+        hourly[platform][min(23, max(0, (now - received_at) // 3600))] += 1     # (0: one that arrived since `now`)
+        senders[platform][1].add(contributor)
+        if received_at > now - 3600:
+            senders[platform][0].add(contributor)
     platforms = {}
-    for platform, held, newest in db.execute("SELECT platform, COUNT(*), MAX(received_at) FROM games GROUP BY platform"):
-        hourly = [0] * 24
-        for hours_ago, count in db.execute(
-                "SELECT (? - received_at) / 3600, COUNT(*) FROM games WHERE received_at > ? AND platform = ? "
-                "GROUP BY 1", (now, now - 86400, platform)):
-            hourly[min(23, int(hours_ago))] += count
-        senders = [db.execute("SELECT COUNT(DISTINCT contributor_id) FROM games WHERE received_at > ? AND platform = ?",
-                              (now - seconds, platform)).fetchone()[0] for seconds in (3600, 86400)]
-        platforms[platform] = {"held": held, "last_received_at": newest, "hourly_newest_first": hourly,
-                               "senders_last_hour": senders[0], "senders_last_day": senders[1]}
+    for platform, held in db.execute("SELECT platform, COUNT(*) FROM games GROUP BY platform").fetchall():
+        newest = db.execute("SELECT MAX(received_at) FROM games INDEXED BY games_by_arrival WHERE platform = ?",
+                            (platform,)).fetchone()[0]
+        platforms[platform] = {"held": held, "last_received_at": newest, "hourly_newest_first": hourly[platform],
+                               "senders_last_hour": len(senders[platform][0]),
+                               "senders_last_day": len(senders[platform][1])}
     # What list reads found: the last 7 days' counts; for each day played how many of its matches turned up in lists
     # read in those 7 days (at least SETTLED_SECONDS after they were played) and how many of those were held; and the
     # reads of those 7 days by how many places were asked for (see `sizes`).
