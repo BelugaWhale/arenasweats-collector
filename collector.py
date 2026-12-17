@@ -140,7 +140,7 @@ import zipfile
 import zlib
 from collections import Counter, deque, namedtuple
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 DEFAULT_SERVER = "https://arenasweats.lol/collector"   # where matches go unless told otherwise
 KEY_RE = re.compile(r"as_[A-Za-z0-9_-]{20,100}")
 
@@ -241,6 +241,9 @@ SGP_GAP = 2.0          # one at a time, each at least this many seconds after th
 SGP_REST = 60          # after an answer that says busy (429, 5xx) or none, the next waits this long (twice as long after
 PROBE_FAILURES = 3     # each such answer in a row); this many in a row end the test
 PROBE_EVERY = 6 * 3600     # a test once a run, and again at most this often
+MAX_LOOKUPS = 8            # players looked up at most in one go (see Lookup)
+LOOKUP_GAP = 2.0           # ... one request at a time, each this many seconds after the last one's answer
+LOOKUP_KEPT = 4000         # ... and of each answer this many characters are sent to ArenaSweats
 PROBE_WAIT = 600       # a test waits up to this long after connecting for a list ArenaSweats hands out (it reads a page
                        # of that player's too), then goes without
 SGP_SECONDS = 30       # longest wait for an answer
@@ -285,6 +288,7 @@ ARENA_MODES = {"CHERRY"}          # Riot's internal name for Arena
 # A player id may only contain these characters, so it is safe inside an address.
 PUUID = r"[0-9A-Za-z_-]{20,100}"
 PUUID_RE = re.compile(PUUID)
+RIOT_PART = r"[%0-9A-Za-z._~-]{1,200}"      # one part of a Riot ID, percent-encoded (so no & or = of its own)
 PLATFORM_RE = re.compile(r"[A-Z0-9_]{2,12}")        # a server name such as OC1 or HN1
 # The collector works on China's servers only (admin, 9 Dec 2026). A client on one of them says CHINA_REGION in
 # /riotclient/region-locale (all 70 fast-mode tests sent from 7 of them by 9 Dec 2026; OC1's says OC1), and its match
@@ -306,6 +310,13 @@ LCU_ALLOWED = [re.compile(p) for p in (
     r"/lol-client-config/v3/client-config/lol\.client_settings\.(league_edge|player_platform_edge)\.url",
     # Fast mode only (see DirectRead): whether a player's match history is public, before it is read from that server.
     r"/lol-summoner/v2/summoners/puuid/" + PUUID,
+    # Only for a lookup ArenaSweats asks for (see Lookup): the client's own player search, by Riot ID and by PUUID.
+    r"/lol-summoner/v1/summoners\?name=" + RIOT_PART,
+    r"/lol-summoner/v1/alias/lookup\?gameName=" + RIOT_PART + r"&tagLine=" + RIOT_PART,
+    r"/player-account/aliases/v1/lookup\?gameName=" + RIOT_PART + r"&tagLine=" + RIOT_PART,
+    r"/lol-summoner/v1/summoners-by-puuid-cached/" + PUUID,
+    r"/lol-summoner/v1/summoner-profile\?puuid=" + PUUID,
+    r"/lol-ranked/v1/ranked-stats/" + PUUID,
 )]
 # The ONLY request ever sent to the game's match-history server (GET): a page of up to 50 of one player's matches, all
 # of them or Arena only.
@@ -582,6 +593,64 @@ def in_background(work):
 
 class Busy(Exception):
     """A game, queue or champion select started: the test stops."""
+
+
+class Lookup:
+    """Players looked up the way the League client's own search does, because ArenaSweats asked this install to (with
+    its work; `ingest.py lookup`): whether the client finds an account by its Riot ID, and what it says of it by its
+    PUUID. A one-off test (17 Dec 2026: can a banned account be found?); collecting does not use it.
+
+    For each player: the client's searches by Riot ID (LCU_ALLOWED's three), then, with the PUUID ArenaSweats gave or
+    else one a search found, the account, its cached copy, its profile, its ranked numbers and its latest match. Each
+    answer's status, time and first LOOKUP_KEPT characters go to ArenaSweats (/v1/lookup). One request at a time,
+    LOOKUP_GAP after the last answer, never while a game, queue or champion select is on (it stops; the players not
+    done are asked for again later). It runs in a thread of its own and never raises."""
+
+    def __init__(self, lcu, players, busy=lambda: False, sleep=time.sleep):
+        self.lcu, self.players, self.busy, self.sleep = lcu, players, busy, sleep
+
+    def run(self):
+        result = {"version": VERSION, "lookups": [], "stopped": ""}
+        try:
+            for player in self.players:
+                result["lookups"].append(self.look_up(player))
+        except Busy:
+            result["stopped"] = "busy"
+        except ClientGone:
+            result["stopped"] = "client_gone"
+        except Exception as error:      # (a test only: whatever happens, collecting goes on)
+            log.exception("looking players up failed")
+            result["stopped"] = "error." + re.sub(r"[^a-z]", "", type(error).__name__.lower())[:32]
+        return result
+
+    def look_up(self, player):
+        name, tag = (urllib.parse.quote(part, safe="") for part in (player["name"], player["tag"]))
+        answers = [self.ask("/lol-summoner/v1/summoners?name=" + urllib.parse.quote(player["name"] + "#" + player["tag"],
+                                                                                   safe="")),
+                   self.ask("/lol-summoner/v1/alias/lookup?gameName=%s&tagLine=%s" % (name, tag)),
+                   self.ask("/player-account/aliases/v1/lookup?gameName=%s&tagLine=%s" % (name, tag))]
+        found = [answer["puuid"] for answer in answers if answer["puuid"]]
+        puuid = player["puuid"] or (found[0] if found else None)
+        if puuid:
+            for path in ("/lol-summoner/v2/summoners/puuid/%s", "/lol-summoner/v1/summoners-by-puuid-cached/%s",
+                         "/lol-summoner/v1/summoner-profile?puuid=%s", "/lol-ranked/v1/ranked-stats/%s",
+                         "/lol-match-history/v1/products/lol/%s/matches?begIndex=0&endIndex=1"):
+                answers.append(self.ask(path % puuid))
+        return {"job": player["job"], "riot_id": player["name"] + "#" + player["tag"],
+                "puuid": "given" if player["puuid"] else "found" if puuid else "none", "answers": answers}
+
+    def ask(self, path):
+        """One request: what it answered (status 0: no answer in time)."""
+        if self.busy():
+            raise Busy()
+        self.sleep(LOOKUP_GAP)
+        started = time.monotonic()
+        status, data = self.lcu.get(path, timeout=10)
+        found = data[0] if isinstance(data, list) and data else data
+        puuid = as_dict(found).get("puuid") if status == 200 else None
+        return {"path": path, "status": status, "seconds": round(time.monotonic() - started, 2),
+                "puuid": puuid if isinstance(puuid, str) and PUUID_RE.fullmatch(puuid) else None,
+                "body": None if data is None else json.dumps(data, ensure_ascii=False)[:LOOKUP_KEPT]}
 
 
 class Probe:
@@ -2674,6 +2743,9 @@ class Collector:
         self.probe_player = None           # a player ArenaSweats handed this collector to list (the test reads a page)
         self.probe_result = None           # a test's result, still to be sent to ArenaSweats
         self.probe_sending = False         # ... and on its way there
+        self.lookup_thread = None          # players ArenaSweats asked this install to look up (see Lookup), being looked up
+        self.lookup_result = None          # ... the answers, still to be sent to ArenaSweats
+        self.lookup_sending = False        # ... and on their way there
         # Fast mode's match lists from the game's match-history server (see DirectRead and direct_on)
         self.direct_read = None            # the list being read there (one at a time)
         self.direct_next = float("-inf")   # the earliest start of the next one
@@ -3143,6 +3215,7 @@ class Collector:
             self.gate()     # nothing is read or taken on while you play (a pause hands in first: see hand_in)
         self.check_memory()     # (the one list above is read all the same: without a server, nothing can be uploaded)
         self.maybe_probe()
+        self.send_lookups()
         if self.failures:
             self.heartbeat("client_failing")
         if self.now() - self.pace_at >= PACE_SECONDS and self.server.pace is None:
@@ -3165,6 +3238,35 @@ class Collector:
             self.pace["off"] += self.now() - began
         if self.fast and self.fast_allowed and self.now() < max(self.fast_rest_until, self.direct_rest_until):
             self.pace["rested"] += self.now() - began
+
+    def look_up(self, asked):
+        """Start looking up the players ArenaSweats asked for (see Lookup), unless a lookup is under way or not sent yet.
+        Each one: {"job", "name", "tag", "puuid" (or none)}; one that is not so is left out."""
+        players = []
+        for item in map(as_dict, as_list(asked)[:MAX_LOOKUPS]):
+            job, name, tag, puuid = item.get("job"), item.get("name"), item.get("tag"), item.get("puuid")
+            if (isinstance(job, str) and re.fullmatch(r"[0-9]{1,12}", job) and isinstance(name, str)
+                    and 1 <= len(name) <= 64 and isinstance(tag, str) and 1 <= len(tag) <= 16
+                    and (puuid is None or isinstance(puuid, str) and PUUID_RE.fullmatch(puuid))):
+                players.append({"job": job, "name": name, "tag": tag, "puuid": puuid})
+        if not players or not self.lcu or self.lookup_result is not None or self.lookup_sending or (
+                self.lookup_thread is not None and self.lookup_thread.is_alive()):
+            return
+        log.info("looking up %d players ArenaSweats asked about, in the background", len(players))
+        lookup = Lookup(self.lcu, players, busy=lambda: self.paused)
+        self.lookup_thread = in_background(lambda: setattr(self, "lookup_result", lookup.run()))
+
+    def send_lookups(self):
+        """Send what a finished lookup (see Lookup) found to ArenaSweats."""
+        if self.lookup_result is None or self.lookup_sending or not self.server:
+            return
+        result, self.lookup_result, self.lookup_sending = self.lookup_result, None, True
+        result["platform"] = self.platform
+        log.info("players looked up: %s", "; ".join("%s %s" % (entry["riot_id"], [answer["status"] for answer in
+                                                                                   entry["answers"]])
+                                                  for entry in result["lookups"]) + (
+            ", stopped: " + result["stopped"] if result["stopped"] else ""))
+        self.flights.start("lookup", lambda: self.server.call("POST", "/v1/lookup", result))
 
     def maybe_probe(self):
         """Fast mode's test of the game's match-history server (see Probe), in a thread of its own so that it never holds
@@ -3272,6 +3374,9 @@ class Collector:
         elif tag == "direct":
             self.probe_sending = False
             log.info("the test's result went to ArenaSweats: status %s", answer[0])
+        elif tag == "lookup":
+            self.lookup_sending = False
+            log.info("the players looked up went to ArenaSweats: status %s", answer[0])
         elif tag in self.flying:
             waiting = bool(self.todo) and self.choose() is None      # a request is waiting for a place to come free
             self.landed(self.flying.pop(tag), answer, waiting)
@@ -3612,7 +3717,9 @@ class Collector:
 
     def take_work(self, work):
         """Queue what ArenaSweats handed out: matches to fetch, then match lists to read. A piece that has
-        not been asked of the client when its time is nearly up is dropped (see skip_stale)."""
+        not been asked of the client when its time is nearly up is dropped (see skip_stale). Players to look up
+        (see Lookup) are started on in the background."""
+        self.look_up(work.get("lookups"))
         games = [i for i in as_list(work.get("games"))[:MAX_WORK_GAMES] if match_id({"gameId": i})]
         # (Lists handed out all the same while they are stopped are not taken on: see check_memory. With no matches,
         # the next request then waits as when there is nothing, so that no more and more of them are handed out.)

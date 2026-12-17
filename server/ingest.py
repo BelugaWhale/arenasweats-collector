@@ -73,6 +73,7 @@ CHINA_REGION = "TENCENT"         # what a League client on China's servers names
 MAX_DIRECT_BYTES = 32 * 1024     # one test of the game's match-history server (see `direct`): a full one is about 4 KB
 DIRECT_PER_INSTALL = 50          # ... an install's latest this many are kept,
 KEEP_DIRECT_DAYS = 30            # ... for this long
+MAX_LOOKUP_BYTES = 256 * 1024    # one install's answers to a lookup of players (see `lookup`): 8 players, ~12 KB each
 HISTORY_PER_INSTALL = 100        # an install's latest changes of state kept (see note_seen) ...
 HISTORY_DAYS = 30                # ... for this long
 COLLECTING_HOURS = 1             # newcomers: an install still collecting this long after it began did not give up early
@@ -404,6 +405,12 @@ CREATE TABLE IF NOT EXISTS direct_tests(
     contributor_id INTEGER NOT NULL, at INTEGER NOT NULL, version TEXT NOT NULL, platform TEXT NOT NULL,
     report TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS direct_tests_by_install ON direct_tests(contributor_id, at);
+-- Players to look up the way the League client's search does (0.4.2 on; see `lookup`): handed to one install with its
+-- work, and what its client answered kept as it was sent.
+CREATE TABLE IF NOT EXISTS lookups(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, contributor_id INTEGER NOT NULL, asked_at INTEGER NOT NULL,
+    platform TEXT NOT NULL, riot_id TEXT NOT NULL, puuid TEXT NOT NULL DEFAULT '', handed_at INTEGER NOT NULL DEFAULT 0,
+    answered_at INTEGER NOT NULL DEFAULT 0, report TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS games_by_arrival ON games(received_at, platform, contributor_id);
 -- Matches not passed on to the rankings server yet, in the order they arrived. A trigger on games fills it
 -- (see add_outbox), so every match is queued whatever version of this program received it. seq is never reused.
@@ -1715,7 +1722,44 @@ def work():
                 elif "count" in item:
                     count_size(db, platform, now, item["count"], handed=1)
     return jsonify({"games": fetch, "players": handed, "wait": 0 if fetch or handed else 60,
-                    "lease": LEASE_SECONDS, "policy": rules})
+                    "lease": LEASE_SECONDS, "policy": rules, "lookups": hand_lookups(db, platform, now)})
+
+
+def hand_lookups(db, platform, now):
+    """The players this install is asked to look up (see `lookup`) on the server its client is on now, and has not
+    answered for, unless handed out in the last LEASE_SECONDS. A collector before 0.4.2 leaves them, and they are
+    handed out again."""
+    rows = db.execute("SELECT id, riot_id, puuid FROM lookups WHERE contributor_id = ? AND platform = ? AND answered_at = 0 "
+                      "AND handed_at < ? ORDER BY id LIMIT 8", (g.contributor, platform, now - LEASE_SECONDS)).fetchall()
+    if rows:
+        with db:
+            db.executemany("UPDATE lookups SET handed_at = ? WHERE id = ?", [(now, row[0]) for row in rows])
+    return [{"job": str(number), "name": riot_id.rsplit("#", 1)[0], "tag": riot_id.rsplit("#", 1)[1],
+             "puuid": puuid or None} for number, riot_id, puuid in rows]
+
+
+@app.post("/v1/lookup")
+def lookup():
+    """What an install's League client answered when it looked players up (collector.py, Lookup; 0.4.2 on): each
+    player's answers kept as sent, for `ingest.py lookup --show`. Only the players handed to this install count."""
+    body, error = read_body()
+    if error:
+        return error
+    entries = body.get("lookups")
+    if not isinstance(entries, list) or len(entries) > 8:
+        return fail(400, "bad lookups")
+    now, db, kept = int(clock()), g.db, 0
+    with db:
+        for entry in map(as_dict, entries):
+            text = json.dumps({**entry, "version": body.get("version"), "platform": body.get("platform"),
+                               "stopped": body.get("stopped")}, ensure_ascii=False, sort_keys=True)
+            if len(text.encode()) > MAX_LOOKUP_BYTES:
+                return fail(413, "too large")
+            job = entry.get("job")
+            if isinstance(job, str) and job.isdigit():
+                kept += db.execute("UPDATE lookups SET answered_at = ?, report = ? WHERE id = ? AND contributor_id = ? "
+                                   "AND answered_at = 0", (now, text, int(job), g.contributor)).rowcount
+    return jsonify({"kept": kept})
 
 
 # Each names its index, so a missing one is an error at once and never a slow search of every player.
@@ -2664,6 +2708,44 @@ def plain(value, most=120):
     return "".join(c if c.isprintable() else "?" for c in text)[:most]
 
 
+def cmd_lookup(db, args):
+    """Ask one install to look players up by Riot ID, the way its League client's search does (and by PUUID, given
+    or found), or print what came back. A one-off test (17 Dec 2026: can the client find a banned account?)."""
+    if args.ask:
+        who = db.execute("SELECT id FROM contributors WHERE name = ? OR CAST(id AS TEXT) = ?",
+                         (args.install, args.install)).fetchone()
+        if who is None:
+            raise SystemExit("No such install: %s" % args.install)
+        puuids = args.puuid or []
+        if len(puuids) > len(args.ask) or any(not re.fullmatch(r"[0-9A-Za-z_-]{20,100}", p) for p in puuids):
+            raise SystemExit("--puuid: at most one for each --ask, in the same order")
+        for number, riot_id in enumerate(args.ask):
+            if not re.fullmatch(r"[^#]{1,64}#[^#]{1,16}", riot_id):
+                raise SystemExit("Not a Riot ID (name#tag): %s" % riot_id)
+        with db:
+            db.executemany("INSERT INTO lookups(contributor_id, asked_at, platform, riot_id, puuid) VALUES(?, ?, ?, ?, ?)",
+                           [(who[0], int(clock()), args.platform, riot_id, puuids[number] if number < len(puuids) else "")
+                            for number, riot_id in enumerate(args.ask)])
+        print("Asked install %s to look up %d players on %s with its next work there." % (who[0], len(args.ask),
+                                                                                        args.platform))
+        return
+    for number, install, asked, riot_id, handed, answered, text in db.execute(
+            "SELECT id, contributor_id, asked_at, riot_id, handed_at, answered_at, report FROM lookups ORDER BY id"):
+        when = lambda at: time.strftime("%Y-%m-%d %H:%M", time.gmtime(at)) + " UTC" if at else "-"
+        print("%d install %d %s: asked %s, handed %s, answered %s" % (number, install, riot_id, when(asked), when(handed),
+                                                                      when(answered)))
+        report = json.loads(text) if text else {}
+        if report:
+            print("    version %s, server %s, PUUID %s%s" % (plain(report.get("version")), plain(report.get("platform")),
+                                                           plain(report.get("puuid")),
+                                                           ", stopped: " + plain(report["stopped"])
+                                                           if report.get("stopped") else ""))
+        for answer in map(as_dict, as_list(report.get("answers"))):
+            print("    %s %s in %s s: %s" % (answer.get("status"), str(answer.get("path")).split("?")[0],
+                                             answer.get("seconds"), answer.get("body") if args.full else
+                                             plain(answer.get("body"), 300)))
+
+
 def cmd_direct(db, args):
     """Print the latest test of the game's match-history server (see `direct`) of each install and server in the last
     days, newest first, with how many it sent. Reads only (also a database made before tests were kept)."""
@@ -3307,6 +3389,13 @@ def main(argv=None):
     pace_parser.add_argument("--last", type=int, default=20, help="how many of the newest to show (default 20)")
     pcs_parser = commands.add_parser("pcs", help="how helpers' PCs and League clients are doing, and what to look at "
                                      "(only reads the database)")
+    lookup_parser = commands.add_parser("lookup", help="ask an install to look players up the way its League client's "
+                                        "search does (--ask), or print what came back")
+    lookup_parser.add_argument("install", nargs="?", help="the install's name or number (with --ask)")
+    lookup_parser.add_argument("--ask", action="append", metavar="NAME#TAG", help="a Riot ID to look up (repeat)")
+    lookup_parser.add_argument("--puuid", action="append", help="the PUUID of each --ask in turn, if known (repeat)")
+    lookup_parser.add_argument("--platform", default="HN1", help="the server the players are on (default HN1)")
+    lookup_parser.add_argument("--full", action="store_true", help="print the answers whole (as kept)")
     direct_parser = commands.add_parser("direct", help="the latest test of the game's match-history server of each "
                                         "install and server (only reads the database)")
     direct_parser.add_argument("--days", type=int, default=7, help="tests from the last N days (default 7)")
@@ -3367,6 +3456,7 @@ def main(argv=None):
     db = connect_read_only() if args.command in ("pcs", "direct") else connect()
     handlers = {"add-key": cmd_add_key, "keys": cmd_keys, "newcomers": cmd_newcomers, "purge": cmd_purge,
                 "stats": cmd_stats, "queues": cmd_queues, "pace": cmd_pace, "pcs": cmd_pcs, "direct": cmd_direct,
+                "lookup": cmd_lookup,
                 "policy": cmd_policy, "export": cmd_export, "relay": cmd_relay,
                 "disable-key": lambda d, a: cmd_set_key(d, a, 1), "enable-key": lambda d, a: cmd_set_key(d, a, 0)}
     try:
