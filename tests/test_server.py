@@ -1047,6 +1047,34 @@ class ListsInOneRequest(ServerCase):
         self.db.commit()
         self.assertEqual({item["count"] for item in again(block=1000)["players"]}, {200})
 
+    def test_the_lists_of_players_in_a_match_played_lately_are_read_before_the_overdue_ones(self):
+        # Why: if hot re-reads silently stop, China's matches go back to turning up a day late (HN1, Dec 2026).
+        hot, recent, *_ = ingest.human_players(self.played(1, 0))
+        old, bob = "o" * 36, self.add_key("bob")
+        alice = self.db.execute("SELECT id FROM contributors WHERE name = 'alice'").fetchone()[0]
+        now, day = int(self.now), self.DAY
+        for puuid, read, due in ((hot, now - day // 2, now + 5 * day),     # read by alice 12 h ago, not due for days
+                                 (recent, now - 3600, now + 5 * day),      # read an hour ago
+                                 (old, now - 40 * day, now - 30 * day)):   # a month overdue
+            self.db.execute("INSERT INTO players(platform, puuid, games, due_at, checked_at, read_to, back, pace, reader, "
+                            "reader_at) VALUES('WT1', ?, 3, ?, ?, ?, 2, 3600, ?, ?)", (puuid, due, read, read * 1000, alice, read))
+        self.db.commit()
+        hot_at = lambda puuid: self.db.execute("SELECT hot_at FROM players WHERE puuid = ?", (puuid,)).fetchone()[0]
+        self.post([self.played(9000, ingest.HOT_SECONDS + 60)])                 # played too long ago: nothing hot
+        self.assertEqual(hot_at(hot), 0)
+        self.post([self.played(9001, 3600)])                                    # played an hour ago
+        self.assertEqual((hot_at(hot), hot_at(recent)), (now - 3600, 0))        # (a list read lately is not hot)
+        # Never to the install that read it last within a day (its client may answer from its copy): alice gets the
+        # overdue list; bob gets the hot one first, read from the top for what came since (12 h at an hour a match).
+        alices = [item["puuid"] for item in self.work(block=200, lists=2)["players"]]
+        self.assertIn(old, alices)
+        self.assertNotIn(hot, alices)
+        item = self.work(key=bob, block=200, lists=2)["players"][0]
+        self.assertEqual((item["puuid"], item["count"], item["since"]), (hot, 40, (now - day // 2) * 1000))
+        self.read(item, ids=[9001, 9002, 9003], listed=13, oldest_days=0.5, key=bob)
+        self.assertEqual(hot_at(hot), 0)                                        # read: hot no more
+        self.assertEqual(self.db.execute("SELECT hot, hot_new FROM read_days").fetchone(), (1, 2))
+
     def test_only_a_read_that_got_there_counts_as_back_to_the_seasons_start(self):
         cases = {"reached the season's start": (dict(listed=200, oldest_days=60), 1),
                  "fewer than asked (the list's end? all the client gives?)": (dict(listed=137, oldest_days=9), 2),

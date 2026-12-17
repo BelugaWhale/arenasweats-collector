@@ -159,6 +159,8 @@ SAVED_COPY_PLACES = 10           # client's saved copy (measured: 0.02-0.15 s, a
 ANSWER_SECONDS = (1, 2, 5, 10, 20, 40, 80)      # size_days counts a client's answers by how long they took: up to these
 UNKNOWN_SPAN = 86400             # with no held match to tell when a list's matches were played, they count as a day's worth
 RETRY_SECONDS = 600              # first retry after a failed read; doubles each time
+HOT_SECONDS = 86400              # a match played this long ago or less makes its players' lists hot: read before the ones
+HOT_GAP = 6 * 3600               # due again (see work), unless the list was read this recently
 HIDDEN_SECONDS = 7 * 86400       # a list whose player hid their match history (0.3.15 on asks) is handed out again after this
 MAX_INDEX = 1000                 # the furthest place in a list a report may name
 SETTLED_SECONDS = 2 * 86400      # a match this old that turns up in a list should be held by now (see seen_days)
@@ -281,6 +283,8 @@ CREATE TABLE IF NOT EXISTS players(
     want INTEGER NOT NULL DEFAULT 0,           -- no longer used (it was for back 3)
     reader INTEGER NOT NULL DEFAULT 0,         -- the install whose League client read the list last (it may keep a copy) ...
     reader_at INTEGER NOT NULL DEFAULT 0,      -- ... and when
+    hot_at INTEGER NOT NULL DEFAULT 0,         -- when the latest match played in the last HOT_SECONDS that showed this
+                                               -- player was played (s; 0: none since the list's last read, see games)
     -- (the columns deep ... deep_fails, for the deeper windows, are made in add_columns)
     PRIMARY KEY(platform, puuid));
 -- The orders lists are handed out in (see `work`): lists read before, by when they are due again; and players
@@ -304,6 +308,8 @@ CREATE TABLE IF NOT EXISTS read_days(
     seen INTEGER NOT NULL DEFAULT 0,           -- Arena matches the reads showed that were new to their list ...
     held INTEGER NOT NULL DEFAULT 0,           -- ... of which were held already ...
     new INTEGER NOT NULL DEFAULT 0,            -- ... and of which no list had shown before
+    hot INTEGER NOT NULL DEFAULT 0,            -- hot lists handed out (see work) ...
+    hot_new INTEGER NOT NULL DEFAULT 0,        -- ... and the matches no list had shown before that their reads showed
     PRIMARY KEY(platform, day));
 -- The reads by collectors that ask for a list in one request, by how many places they asked for: this is where to
 -- see whether a server's clients give what is asked for.
@@ -523,13 +529,17 @@ def add_columns(db):
     db.execute("BEGIN IMMEDIATE")       # so two workers starting together do not both add them
     with db:
         have = {row[1] for row in db.execute("PRAGMA table_info(players)")}
-        for name in ("back", "depth", "pace", "want", "reader", "reader_at") + DEEP_COLUMNS:
+        for name in ("back", "depth", "pace", "want", "reader", "reader_at", "hot_at") + DEEP_COLUMNS:
             if name not in have:
                 db.execute("ALTER TABLE players ADD COLUMN %s INTEGER NOT NULL DEFAULT 0" % name)
         if "want" not in have:
             # Until then a read that went as far as it was asked to and no further was left at that (2). The ones
             # asked for less than collectors may ask for are read again in one request.
             read_again(db, depth_below=block_limit(db))
+        days = {row[1] for row in db.execute("PRAGMA table_info(read_days)")}
+        for name in ("hot", "hot_new"):
+            if name not in days:
+                db.execute("ALTER TABLE read_days ADD COLUMN %s INTEGER NOT NULL DEFAULT 0" % name)
         if "took_ms" not in {row[1] for row in db.execute("PRAGMA table_info(size_days)")}:
             db.execute("ALTER TABLE size_days ADD COLUMN took_ms INTEGER NOT NULL DEFAULT 0")
         if "instead" not in {row[1] for row in db.execute("PRAGMA table_info(repeat_trial)")}:
@@ -541,6 +551,7 @@ def add_columns(db):
         # (kept so that the version of 26 Nov can still run on this file; nothing here uses it now)
         db.execute("CREATE INDEX IF NOT EXISTS players_deeper ON players(platform, want) WHERE back = 3")
         db.execute("CREATE INDEX IF NOT EXISTS players_paced ON players(platform, games, pace) WHERE pace > 0")
+        db.execute("CREATE INDEX IF NOT EXISTS players_hot ON players(platform, hot_at) WHERE hot_at > 0")
         # Lists the version of 26 Nov left to be read further back (3): there is no further back than LIST_CAP. The
         # ones a request listed fewer of than that are read again in one request (by another install), the rest are
         # as far back as one request goes. (Found through their own index: no pass over every player.)
@@ -1521,6 +1532,14 @@ def games():
                 INSERT INTO players(platform, puuid, games, due_at) VALUES(?, ?, 1, ?)
                 ON CONFLICT(platform, puuid) DO UPDATE SET games = games + 1""",
                            [(platform, puuid, now) for puuid in players])
+            if created > (now - HOT_SECONDS) * 1000:
+                # Played lately: its players are likely to have played more since, which would otherwise be found only
+                # when their lists are due again. The lists read before that are read from the top for what is new go
+                # first (see work), unless one was read in the last HOT_GAP. (A list not read in one request yet is
+                # left to back_fill: that read is all one request gives, the season back.)
+                db.executemany("UPDATE players SET hot_at = MAX(hot_at, ?) WHERE platform = ? AND puuid = ? "
+                               "AND back IN (1, 2) AND checked_at > 0 AND checked_at < ?",
+                               [(created // 1000, platform, puuid, now - HOT_GAP) for puuid in players])
     other = next((game["platformId"] for game in batch if isinstance(game, dict) and isinstance(game.get("platformId"), str)
                   and PLATFORM_RE.fullmatch(game["platformId"]) and not CHINA_PLATFORM_RE.fullmatch(game["platformId"])),
                  None)
@@ -1692,6 +1711,19 @@ def work():
                 platform, now, now - URGENT_LIST_SECONDS, now, lists), top=True)
             db.executemany("UPDATE urgent_players SET handed_at = ? WHERE platform = ? AND puuid = ?",
                            [(now, platform, puuid) for puuid in urgent])
+            # 1b. Hot lists (see games): of players in matches played in the last HOT_SECONDS, the latest played first,
+            #     ahead of the lists due again: those are many on a busy server (on HN1 in Dec 2026, days overdue), and
+            #     a match played lately would otherwise wait for one of its players' lists to come round. At most half
+            #     of this answer's lists, so the lists due again keep moving. Never to the install that read the list
+            #     last within COPY_SECONDS, whose client may answer from its saved copy, unless it reads lists from the
+            #     game's match-history server ("direct"), which keeps no copy. Lists hot too long ago are hot no more.
+            db.execute("UPDATE players INDEXED BY players_hot SET hot_at = 0 WHERE platform = ? AND hot_at > 0 "
+                       "AND hot_at <= ?", (platform, now - HOT_SECONDS))
+            reader = -1 if body.get("direct") == 1 else g.contributor       # (-1: no install, so none is kept out)
+            hot = hand(pick(HOT, platform, now - HOT_SECONDS, now, reader, now - COPY_SECONDS,
+                            min(lists // 2, lists - len(handed))))
+            if hot:
+                count_reads(db, platform, now, hot=len(hot))
             # 2. Lists read before that are due again, the most overdue first. They show what was played since their
             #    last read, and the newest matches are fetched first: so new matches keep arriving while older ones
             #    are caught up on. One place is kept for a list of step 3. For a collector that can read a list further
@@ -1768,6 +1800,9 @@ DUE_AGAIN = ("SELECT " + COLUMNS + " FROM players INDEXED BY players_again WHERE
              "AND due_at <= ? AND leased_until < ? ORDER BY due_at LIMIT ?")
 DUE_TOP = ("SELECT " + COLUMNS + " FROM players INDEXED BY players_top WHERE platform = ? AND back IN (1, 2) "
            "AND due_at <= ? AND leased_until < ? ORDER BY due_at LIMIT ?")
+HOT = ("SELECT " + COLUMNS + " FROM players INDEXED BY players_hot WHERE platform = ? AND hot_at > 0 AND hot_at > ? "
+       "AND back IN (1, 2) AND fails = 0 AND leased_until < ? AND NOT (reader = ? AND reader_at > ?) "
+       "ORDER BY hot_at DESC LIMIT ?")
 FIRST_READS_OF = ("SELECT " + COLUMNS + " FROM players INDEXED BY players_back WHERE platform = ? AND back = 0 "
                   "AND games = ? AND (fails = 0 OR due_at <= ?) AND leased_until < ? AND NOT (reader = ? AND reader_at > ?) "
                   "ORDER BY rowid DESC LIMIT ?")
@@ -1994,8 +2029,8 @@ def take_report(db, platform, now, season, report, reader):
     # names them is not measured.)
     saved = (report["block"] and not failed and report["took"] < SAVED_COPY_SECONDS
              and (report["listed"] >= SAVED_COPY_PLACES or report["cached"]))
-    row = db.execute("SELECT job, read_to, checked_at, fails, back, depth FROM players WHERE platform = ? AND puuid = ?",
-                     where).fetchone()
+    row = db.execute("SELECT job, read_to, checked_at, fails, back, depth, hot_at FROM players WHERE platform = ? "
+                     "AND puuid = ?", where).fetchone()
     # A saved copy of a list nobody has read before is news all the same (a collector looks at its own list when it
     # starts): it counts as a read of what it shows. Of a list read before it shows nothing new, and is no read. (A copy
     # of other places than the ones asked for is never a read of them.)
@@ -2020,8 +2055,11 @@ def take_report(db, platform, now, season, report, reader):
 
     if row is None or row[0] is None or row[0] != report["job"]:
         return                          # not the read currently handed out: out of date
-    _, read_to, checked_at, fails, back, depth = row
-    db.execute("UPDATE players SET job = NULL, leased_until = 0 WHERE platform = ? AND puuid = ?", where)
+    _, read_to, checked_at, fails, back, depth, hot_at = row
+    # Read (or tried): hot no more, until a match played lately shows the player again (see games).
+    db.execute("UPDATE players SET job = NULL, leased_until = 0, hot_at = 0 WHERE platform = ? AND puuid = ?", where)
+    if hot_at and fresh:
+        count_reads(db, platform, now, hot_new=new)
 
     if not fresh:
         # Failed, or only the client's saved copy of a list read before: try again later, waiting longer each time
