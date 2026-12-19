@@ -37,7 +37,7 @@ import sys
 import threading
 import time
 import zlib
-from collections import defaultdict, deque
+from collections import defaultdict, deque, namedtuple
 
 from flask import Flask, g, jsonify, request
 
@@ -165,6 +165,32 @@ HIDDEN_SECONDS = 7 * 86400       # a list whose player hid their match history (
 MAX_INDEX = 1000                 # the furthest place in a list a report may name
 SETTLED_SECONDS = 2 * 86400      # a match this old that turns up in a list should be held by now (see seen_days)
 SEEN_MIN = 20                    # held_shares leaves out the days played that lists showed fewer matches of than this
+
+# ---- following players through a session of matches, server by server (see games, work and take_report). Measured on
+#      HN1 and HN10, 16-18 Dec 2026: an Arena match takes 22-30 min (p10-p90), and 66% of its players start another
+#      within 5 min of its end (runs of 3.6-3.8 matches on average). Teams are of 3: 36% were three who play together, 40%
+#      had two. On 17-18 Dec hot lists found 1.2 (HN10) and 1.9 (HN1) new matches a read, the other lists 0.1-0.4.
+Session = namedtuple("Session", "window after gap copy share quiet")
+# window: a match started this recently keeps its players' lists hot after a read (they may still be playing) ...
+# after:  ... and such a list goes out once that match started this long ago (it and the next one have ended by then) ...
+# gap:    ... and it was not read in this time (about one match). Lists hot from older matches (up to HOT_SECONDS) go
+#         out HOT_GAP after their last read, if not read since that match began. Of each team only one list is made hot,
+#         the same one each time (the lowest player id among its lists read in one request): three who play together
+#         would each show the same matches.
+# copy:   a hot list goes to the install that read it last only after this (not COPY_SECONDS): the trial's 44 reads of a
+#         list by the install that had read it 9.6-15 min before were all fetched afresh (HN1, HN10, Dec 2026). Below the
+#         gap, so it never holds a follow-up back; a copy shows only in answers of SAVED_COPY_PLACES or more.
+# share:  hot lists may take this share of the lists in an answer: they found several times more a read than the others.
+# quiet:  a list whose newest match is older than this is read again no sooner than that match's age: quiet players are
+#         read less often, never dropped (it spares 5-9% of the re-reads due on HN1 and HN10). 0: not used.
+OTHER_SERVERS = Session(window=0, after=0, gap=HOT_GAP, copy=COPY_SECONDS, share=1 / 2, quiet=0)    # as until Dec 2026
+SESSIONS = {platform: Session(window=2 * 3600, after=3600, gap=1800, copy=1200, share=2 / 3, quiet=2 * 86400)
+            for platform in ("HN1", "HN10")}
+
+
+def session(platform):
+    """The rules above for a server."""
+    return SESSIONS.get(platform, OTHER_SERVERS)
 
 # ---- deeper windows: the places of a list beyond what its first read listed (see take_window)
 MAX_DEPTH = 2000                 # no window starts further down a list than this (ten windows of 200 past the first read)
@@ -706,6 +732,18 @@ def validate_game(game, now):
 
 def human_players(game):
     return [i["player"]["puuid"] for i in game["participantIdentities"] if i["player"]["puuid"].strip("0-")]
+
+
+def teams(game):
+    """The human players of a match by team (Arena's playerSubteamId): lists of ids. One whose team is not said is a team
+    alone."""
+    team = {participant["participantId"]: participant["stats"].get("playerSubteamId") for participant in game["participants"]}
+    by = defaultdict(list)
+    for identity in game["participantIdentities"]:
+        puuid, number = identity["player"]["puuid"], team.get(identity["participantId"])
+        if puuid.strip("0-"):
+            by[number if is_int(number, 1, 64) else puuid].append(puuid)
+    return list(by.values())
 
 
 def clean_report(report, now):
@@ -1504,7 +1542,7 @@ def games():
             game_id = game.get("gameId") if isinstance(game, dict) else None
             rejected.append({"gameId": game_id if is_int(game_id, 0, 2 ** 53) else None, "reason": reason})
             continue
-        ready.append((game["platformId"], game["gameId"], game["gameCreation"], human_players(game),
+        ready.append((game["platformId"], game["gameId"], game["gameCreation"], human_players(game), teams(game),
                       zlib.compress(payload), queue_of(game)))
     db.execute("BEGIN IMMEDIATE")       # one writer at a time, one transaction for the whole batch
     with db:
@@ -1512,7 +1550,7 @@ def games():
                            (g.contributor, now - 86400)).fetchone()[0]
         if today + len(batch) > GAMES_PER_DAY:      # refuse the whole batch, so the collector keeps it and waits
             return fail(429, "daily limit reached", **{"Retry-After": "3600"})
-        for platform, game_id, created, players, packed, queue in ready:
+        for platform, game_id, created, players, sides, packed, queue in ready:
             key = (platform, game_id)
             db.execute("DELETE FROM wanted WHERE platform = ? AND game_id = ?", key)
             if created < rules["season_start"]:
@@ -1537,9 +1575,21 @@ def games():
                 # when their lists are due again. The lists read before that are read from the top for what is new go
                 # first (see work), unless one was read in the last HOT_GAP. (A list not read in one request yet is
                 # left to back_fill: that read is all one request gives, the season back.)
-                db.executemany("UPDATE players SET hot_at = MAX(hot_at, ?) WHERE platform = ? AND puuid = ? "
-                               "AND back IN (1, 2) AND checked_at > 0 AND checked_at < ?",
-                               [(created // 1000, platform, puuid, now - HOT_GAP) for puuid in players])
+                follow = session(platform)
+                if not follow.window:
+                    db.executemany("UPDATE players SET hot_at = MAX(hot_at, ?) WHERE platform = ? AND puuid = ? "
+                                   "AND back IN (1, 2) AND checked_at > 0 AND checked_at < ?",
+                                   [(created // 1000, platform, puuid, now - HOT_GAP) for puuid in players])
+                    continue
+                # A server that follows sessions (see Session): one list of each team, the same one each time (the
+                # lowest player id of the team's lists read in one request), and for a match started within the window
+                # however lately it was read: work holds it back until its follow-up is due.
+                lately = created > (now - follow.window) * 1000
+                for side in sides:
+                    db.execute("UPDATE players SET hot_at = MAX(hot_at, ?) WHERE platform = ? AND puuid = (SELECT puuid "
+                               "FROM players WHERE platform = ? AND puuid IN (%s) AND back IN (1, 2) AND checked_at > 0 "
+                               "AND checked_at < ? ORDER BY puuid LIMIT 1)" % ", ".join("?" * len(side)),
+                               (created // 1000, platform, platform, *side, now + 1 if lately else now - HOT_GAP))
     other = next((game["platformId"] for game in batch if isinstance(game, dict) and isinstance(game.get("platformId"), str)
                   and PLATFORM_RE.fullmatch(game["platformId"]) and not CHINA_PLATFORM_RE.fullmatch(game["platformId"])),
                  None)
@@ -1717,11 +1767,18 @@ def work():
             #     of this answer's lists, so the lists due again keep moving. Never to the install that read the list
             #     last within COPY_SECONDS, whose client may answer from its saved copy, unless it reads lists from the
             #     game's match-history server ("direct"), which keeps no copy. Lists hot too long ago are hot no more.
+            #     A server that follows sessions has its own share and wait for the last reader (see Session), and a
+            #     list hot from a match started within its window goes out only once that match started `after` ago
+            #     and the list was not read for `gap`; one hot from an older match HOT_GAP after its last read, and
+            #     only if not read since that match began. (There are far more of them than reads on HN1 and HN10, so
+            #     the latest first is what decides which go out.)
             db.execute("UPDATE players INDEXED BY players_hot SET hot_at = 0 WHERE platform = ? AND hot_at > 0 "
                        "AND hot_at <= ?", (platform, now - HOT_SECONDS))
             reader = -1 if body.get("direct") == 1 else g.contributor       # (-1: no install, so none is kept out)
-            hot = hand(pick(HOT, platform, now - HOT_SECONDS, now, reader, now - COPY_SECONDS,
-                            min(lists // 2, lists - len(handed))))
+            follow = session(platform)         # (not `rules`: that is the policy, sent with the answer)
+            hot = hand(pick(HOT, platform, now - HOT_SECONDS, now - follow.after, now, reader, now - follow.copy,
+                            now - follow.window, now - follow.gap, 0 if follow.window else HOT_SECONDS, now - HOT_GAP,
+                            min(int(lists * follow.share), lists - len(handed))))
             if hot:
                 count_reads(db, platform, now, hot=len(hot))
             # 2. Lists read before that are due again, the most overdue first. They show what was played since their
@@ -1800,9 +1857,12 @@ DUE_AGAIN = ("SELECT " + COLUMNS + " FROM players INDEXED BY players_again WHERE
              "AND due_at <= ? AND leased_until < ? ORDER BY due_at LIMIT ?")
 DUE_TOP = ("SELECT " + COLUMNS + " FROM players INDEXED BY players_top WHERE platform = ? AND back IN (1, 2) "
            "AND due_at <= ? AND leased_until < ? ORDER BY due_at LIMIT ?")
+# Hot lists (see work): within the hot time, not newer than the follow-up allows; then a list hot from a match within the
+# session window not read lately, or one hot from an older match not read since it began (on a server that does not
+# follow sessions every list hot is due: its match's hot time is never passed then) nor for HOT_GAP.
 HOT = ("SELECT " + COLUMNS + " FROM players INDEXED BY players_hot WHERE platform = ? AND hot_at > 0 AND hot_at > ? "
-       "AND back IN (1, 2) AND fails = 0 AND leased_until < ? AND NOT (reader = ? AND reader_at > ?) "
-       "ORDER BY hot_at DESC LIMIT ?")
+       "AND hot_at <= ? AND back IN (1, 2) AND fails = 0 AND leased_until < ? AND NOT (reader = ? AND reader_at > ?) "
+       "AND (hot_at > ? AND checked_at <= ? OR checked_at < hot_at + ? AND checked_at <= ?) ORDER BY hot_at DESC LIMIT ?")
 FIRST_READS_OF = ("SELECT " + COLUMNS + " FROM players INDEXED BY players_back WHERE platform = ? AND back = 0 "
                   "AND games = ? AND (fails = 0 OR due_at <= ?) AND leased_until < ? AND NOT (reader = ? AND reader_at > ?) "
                   "ORDER BY rowid DESC LIMIT ?")
@@ -2056,8 +2116,12 @@ def take_report(db, platform, now, season, report, reader):
     if row is None or row[0] is None or row[0] != report["job"]:
         return                          # not the read currently handed out: out of date
     _, read_to, checked_at, fails, back, depth, hot_at = row
-    # Read (or tried): hot no more, until a match played lately shows the player again (see games).
-    db.execute("UPDATE players SET job = NULL, leased_until = 0, hot_at = 0 WHERE platform = ? AND puuid = ?", where)
+    # Read (or tried): hot no more, until a match played lately shows the player again (see games). On a server that
+    # follows sessions, a list hot from a match started within the window stays hot: it is read again while that lasts
+    # (see work).
+    follow = session(platform)
+    db.execute("UPDATE players SET job = NULL, leased_until = 0, hot_at = CASE WHEN hot_at > ? THEN hot_at ELSE 0 END "
+               "WHERE platform = ? AND puuid = ?", (now - follow.window if follow.window else 2 ** 62,) + where)  # (else never)
     if hot_at and fresh:
         count_reads(db, platform, now, hot_new=new)
 
@@ -2128,6 +2192,11 @@ def take_report(db, platform, now, season, report, reader):
     else:
         elapsed = now - max(checked_at, season // 1000)
     interval = min(MAX_INTERVAL, max(MIN_INTERVAL, max(60, elapsed) * TARGET_SEEN / max(len(ids), 0.5)))
+    # A player whose newest match is long past is read again no sooner than its age, on a server with `quiet` (see
+    # Session): neither dropped nor read as often as an active one.
+    newest = max(read_to, report["newest"]) // 1000
+    if follow.quiet and newest and now - newest > follow.quiet:
+        interval = min(MAX_INTERVAL, max(interval, now - newest))
     db.execute("UPDATE players SET read_to = ?, checked_at = ?, due_at = ?, fails = 0, back = ?, depth = ?, "
                "pace = COALESCE(?, pace), reader = ?, reader_at = ? WHERE platform = ? AND puuid = ?",
                (max(read_to, report["newest"]), now, now + int(interval), back, depth, pace, reader, now) + where)

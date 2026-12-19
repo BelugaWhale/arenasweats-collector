@@ -1365,6 +1365,155 @@ class ListsInOneRequest(ServerCase):
         self.assertEqual(self.player(self.PLAYER)[2], int(self.now))
 
 
+class Sessions(ServerCase):
+    """HN1 and HN10 follow players through a session of matches (ingest.Session): a list hot from a match started in the
+    last 2 hours goes out an hour after that match began and again every half hour or more while that lasts, one list a
+    team; hot lists may fill two thirds of an answer; quiet lists wait as long as they have been quiet. Elsewhere the
+    rules of before (Work's test of hot lists)."""
+
+    DAY, HOUR, MINUTE = 86400, 3600, 60
+    SERVER = "HN1"
+
+    def setUp(self):
+        super().setUp()
+        self.now = float(int(self.now))
+        self.bob = self.add_key("bob")
+        self.alice = self.db.execute("SELECT id FROM contributors WHERE name = 'alice'").fetchone()[0]
+
+    def lists(self, read_ago, *puuids, back=2, newest_ago=None, server=None):
+        """Lists read in one request `read_ago` seconds ago (by alice), not due for days."""
+        now = int(self.now)
+        newest = now - (read_ago if newest_ago is None else newest_ago)
+        self.db.executemany(
+            "INSERT INTO players(platform, puuid, games, due_at, checked_at, read_to, back, pace, reader, reader_at) "
+            "VALUES(?, ?, 3, ?, ?, ?, ?, 3600, ?, ?)",
+            [(server or self.SERVER, puuid, now + 5 * self.DAY, now - read_ago, newest * 1000, back, self.alice,
+              now - read_ago) for puuid in puuids])
+        self.db.commit()
+
+    def match(self, game_id, ago, *sides, server=None, also=()):
+        """Send an Arena match on the server, started `ago` seconds ago, of these teams (with the matches `also`)."""
+        answer = self.post([self.game(game_id, ago, *sides, server=server), *also]).get_json()
+        self.assertEqual((answer["accepted"], answer["policy"]["season_start"]), (1 + len(also), self.season))
+        return int(self.now) - ago
+
+    def game(self, game_id, ago, *sides, server=None):
+        """An Arena match on the server, started `ago` seconds ago, of these teams."""
+        game = copy.deepcopy(self.games[0])
+        game.update(gameId=game_id, gameCreation=int((self.now - ago) * 1000), platformId=server or self.SERVER)
+        seats = [(number, puuid) for number, side in enumerate(sides, start=1) for puuid in side]
+        game["participantIdentities"] = [{"participantId": seat, "player": dict(game["participantIdentities"][0]["player"],
+                                                                                 puuid=puuid)}
+                                         for seat, (_, puuid) in enumerate(seats, start=1)]
+        game["participants"] = [dict(game["participants"][0], participantId=seat,
+                                     stats=dict(game["participants"][0]["stats"], playerSubteamId=team))
+                                for seat, (team, _) in enumerate(seats, start=1)]
+        return game
+
+    def hot_at(self, puuid):
+        return self.db.execute("SELECT hot_at FROM players WHERE puuid = ?", (puuid,)).fetchone()[0]
+
+    def ask(self, key=None, lists=10, server=None):
+        """The lists an install is handed now, released again unread."""
+        answer = self.work(platform=server or self.SERVER, block=200, lists=lists, key=key or self.bob)
+        self.assertEqual(answer["policy"]["season_start"], self.season)          # (the policy, as everywhere)
+        handed = [item["puuid"] for item in answer["players"]]
+        self.db.executemany("UPDATE players SET leased_until = 0, job = NULL WHERE puuid = ?", [(p,) for p in handed])
+        self.db.commit()
+        return handed
+
+    def take(self, puuid, key=None, server=None):
+        """Hand out `puuid`'s list alone (due now, the others held back for this one request)."""
+        now = int(self.now)
+        self.db.execute("UPDATE players SET due_at = 0, leased_until = 0 WHERE puuid = ?", (puuid,))
+        others = [other for other, in self.db.execute("SELECT puuid FROM players WHERE puuid != ? AND leased_until < ?",
+                                                      (puuid, now))]
+        self.db.executemany("UPDATE players SET leased_until = ? WHERE puuid = ?", [(now + 5, other) for other in others])
+        self.db.commit()
+        item = self.item(self.work(platform=server or self.SERVER, block=200, key=key), puuid)
+        self.db.executemany("UPDATE players SET leased_until = 0 WHERE puuid = ?", [(other,) for other in others])
+        self.db.commit()
+        return item
+
+    def read(self, puuid, key=None, ids=(), server=None):
+        """Hand out `puuid`'s list alone and report a read of it, fetched afresh: 5 matches listed, `ids` new."""
+        server = server or self.SERVER
+        item = self.take(puuid, key=key, server=server)
+        report = {"puuid": puuid, "job": item["job"], "ids": list(ids), "failed": False, "next": 0, "begin": 0,
+                  "newest": int(self.now * 1000) - 60000 if ids else 0, "asked": item["count"], "listed": 5,
+                  "oldest": int((self.now - 3 * self.DAY) * 1000), "took": 3.0}
+        self.work([report], platform=server, more=False, block=200, key=key)
+        self.db.execute("UPDATE players SET due_at = ? WHERE puuid = ?", (int(self.now) + 5 * self.DAY, puuid))
+        self.db.commit()
+
+    def test_a_player_in_a_match_of_the_last_two_hours_is_read_again_while_the_session_lasts(self):
+        # Why: matches were found 2-3 hours after they began (HN10, Dec 2026); most of a match's players go straight on
+        # to another, which a read an hour after the first began shows. One list a team: three who play together show
+        # the same matches.
+        a1, a2, b1, b2, c1 = ("%s%035d" % (letter, n) for letter, n in (("a", 1), ("a", 2), ("b", 1), ("b", 2), ("c", 1)))
+        self.lists(3 * self.DAY, a1, a2, c1)                      # read days ago
+        self.lists(60, b1)                                          # read a minute ago (its read found the match)
+        self.lists(0, b2, back=0)                                   # not read in one request yet: left to first reads
+        self.db.execute("UPDATE players SET checked_at = 0, fails = 1 WHERE puuid = ?", (b2,))   # (none here)
+        self.db.commit()
+        started = self.match(9001, 40 * self.MINUTE, [a1, a2], [b1, b2], [c1])
+        self.assertEqual([self.hot_at(p) for p in (a1, a2, b1, b2, c1)], [started, 0, started, 0, started])
+        self.assertEqual(self.ask(), [])                            # 40 min in: the match and the next have not ended
+        self.now += 25 * self.MINUTE                                # 65 min in: the ones not read for half an hour
+        self.assertEqual(sorted(self.ask()), [a1, c1])
+        self.read(a1)
+        self.read(c1, ids=[7001])
+        self.assertEqual((self.hot_at(a1), self.hot_at(c1)), (started, started))   # read, and still hot
+        self.now += 5 * self.MINUTE
+        self.assertEqual(self.ask(), [b1])                          # b1 half an hour after its read
+        self.now += 30 * self.MINUTE                                # 100 min in: a1 and c1 half an hour after theirs,
+        self.assertEqual(sorted(self.ask(key=self.key)), [a1, b1, c1])     # to alice too, who read them last
+        self.read(a1, key=self.key)
+        self.now += 30 * self.MINUTE                                # 130 min in: the window is over, and they were read
+        self.assertEqual(self.ask(), [])                            # since the match began
+        later = self.match(9002, 30 * self.MINUTE, [a2, a1])        # the team again: a1's list, as before
+        self.assertEqual((self.hot_at(a1), self.hot_at(a2)), (later, 0))
+        self.assertEqual(self.ask(), [])
+        self.now += 30 * self.MINUTE
+        self.assertEqual(self.ask(), [a1])
+        self.read(a1)
+        self.now += 3 * self.HOUR                                   # its last read is past the window: hot no more
+        self.read(a1)
+        self.assertEqual(self.hot_at(a1), 0)
+
+    def test_a_list_hot_from_an_older_match_keeps_the_six_hours_and_is_read_once(self):
+        old, recent, read_since = "o" * 36, "r" * 36, "s" * 36
+        self.lists(7 * self.HOUR, old)
+        self.lists(4 * self.HOUR, recent)
+        self.lists(7 * self.HOUR, read_since)
+        earlier = self.game(9000, 9 * self.DAY, [recent], [old])    # (one of several matches sent together)
+        started = self.match(9001, 5 * self.HOUR, [old], [recent], also=[earlier])
+        self.assertEqual((self.hot_at(old), self.hot_at(recent)), (started, 0))      # read in the last HOT_GAP: not hot
+        self.match(9002, 10 * self.HOUR, [read_since], [recent])    # hot, but read since that match began
+        self.assertEqual(self.ask(), [old])
+        self.read(old)
+        self.assertEqual(self.hot_at(old), 0)
+
+    def test_hot_lists_may_fill_two_thirds_of_an_answer_there_and_half_elsewhere(self):
+        for server, most in (("HN10", 4), ("WT1", 3)):
+            players = ["%s%032d" % (server, n) for n in range(8)]
+            self.lists(3 * self.DAY, *players, server=server)
+            self.match(9100 + most, 70 * self.MINUTE, *([puuid] for puuid in players), server=server)
+            self.assertEqual(len(self.ask(lists=6, server=server)), most, server)
+
+    def test_a_quiet_player_is_read_again_no_sooner_than_they_have_been_quiet(self):
+        # Why: most lists due again belong to players whose newest match is days old (HN1, Dec 2026).
+        for server, due in (("HN1", 4 * self.DAY), ("WT1", 20 * 2 * self.HOUR)):
+            puuid = "%s%032d" % (server, 1)
+            self.lists(2 * self.HOUR, puuid, newest_ago=4 * self.DAY, server=server)
+            item = self.take(puuid, server=server)
+            report = {"puuid": puuid, "job": item["job"], "ids": [], "failed": False, "next": 0, "begin": 0,
+                      "newest": 0, "asked": item["count"], "listed": 5, "oldest": int((self.now - 6 * self.DAY) * 1000),
+                      "took": 3.0}
+            self.work([report], platform=server, more=False, block=200)
+            self.assertEqual(self.player(puuid)[3] - int(self.now), due, server)     # (20 x the 2 h since its last read)
+
+
 class DeeperWindows(ServerCase):
     """Deeper windows (collectors from 0.3.11 on): the places of a list after what its first read in one request
     listed. A client lists 200 at most, but its first request for a player may start at any place, and every later

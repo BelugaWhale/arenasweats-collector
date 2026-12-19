@@ -127,6 +127,34 @@ Live at `https://arenasweats.lol/collector/` on the website server.
      any other list, each every 10 minutes, until the game is held. Only the rankings
      server's relay key can name these games (`relay urgent`, below); collectors cannot.
   1. Matches on the wanted list go out first, newest first.
+     Then hot lists: of players in a match played in the last day that a held match shows, the
+     latest played first, at most half of the lists of a request; not read in the last 6 hours
+     (`HOT_GAP`), nor by the install that read the list last within a day (unless it reads from
+     the game's match-history server, which keeps no copy).
+     **HN1 and HN10 follow players through a session** (`SESSIONS`; the other servers keep the
+     rules above). Measured there on 16-18 Dec 2026: an Arena match takes 22-30 minutes, 66% of
+     its players start another within 5 minutes of its end, and teams are of 3 (36% three who
+     play together, 40% two). So:
+     - a held match started in the last 2 hours makes one list of each team hot (the lowest player
+       id among the team's lists read in one request: the same one each time), however lately it
+       was read; it goes out once that match started an hour ago (it and the next one have ended)
+       and the list was not read for half an hour, and stays hot after a read while those 2 hours
+       last. A match the read shows makes it hot again, so a player who plays on is followed;
+     - a list hot from an older match goes out 6 hours after its last read, and only if it was not
+       read since that match began;
+     - hot lists may fill two thirds of the lists of a request (they found 1.2-1.9 new matches a
+       read on 17-18 Dec, the others 0.1-0.4), and may go back to the install that read them last
+       after 20 minutes: 44 of 44 reads of the repeat trial, 9.6-15 minutes after the same
+       install's read, were fetched afresh;
+     - a list whose newest match is more than 2 days old is due again no sooner than that match's
+       age (step 4), so quiet players are read less often, never dropped.
+     There are far more hot lists on these servers than reads (HN1 reads 300-650 lists an hour;
+     its new matches bring about 2,300 players' places an hour), so these rules order the reads
+     rather than promise each list its half hour. A replay of the held matches of 16-18 Dec
+     (lists read as on those days, same number of reads) put the median from a match's start to
+     its arrival at 47 minutes on HN1 (96 before) and 98 on HN10 (130 before); with a fifth fewer
+     reads, 83 and 110. The replay leaves out much (outages within an hour, failed reads, the
+     matches never held): what was seen on those days was longer (122 and 201 minutes).
   2. Then lists read before that are due again, the most overdue first. They show what was
      played since their last read, so with step 1 new matches keep arriving while older
      ones are caught up on. One place of the 10 handed out per request is kept for step 3,
