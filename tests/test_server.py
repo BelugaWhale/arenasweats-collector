@@ -3458,7 +3458,7 @@ class DirectWithServer(WithServer):
         self.sgp = FakeSgp(self.fake)
         self.addCleanup(self.sgp.close)
         for name, value in (("Sgp", PlainSgp), ("SGP_HOSTS", {"WT1": "127.0.0.1"}), ("SGP_PORT", self.sgp.port),
-                            ("SGP_GAP", 0.0), ("in_background", lambda work: work())):
+                            ("SGP_GAP", 0.0), ("BRAVERY_READS", 1), ("in_background", lambda work: work())):
             self.addCleanup(setattr, collector, name, getattr(collector, name))
             setattr(collector, name, value)
         self.fake.edges = {"league_edge": "https://127.0.0.1:%d" % self.sgp.port}

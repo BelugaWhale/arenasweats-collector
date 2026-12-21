@@ -140,7 +140,7 @@ import zipfile
 import zlib
 from collections import Counter, deque, namedtuple
 
-VERSION = "0.4.2"
+VERSION = "0.4.3"
 DEFAULT_SERVER = "https://arenasweats.lol/collector"   # where matches go unless told otherwise
 KEY_RE = re.compile(r"as_[A-Za-z0-9_-]{20,100}")
 
@@ -231,6 +231,9 @@ SGP_TEST_HOST = ("OC1", "apse1-red.pp.sgp.pvp.net", 443)   # --sgp-test-host (hi
 SGP_PAGE = 50          # the most matches asked for in one request
 ARENA_QUEUES = (1750, 1740)     # Arena's queue since patch 16.20 (6 teams of 3) and Arena Bravery's (Wednesdays): the
                        # server lists one queue at a time (tag q_1750). (1700, the earlier Arena, gave none on HN10.)
+BRAVERY_READS = 50     # Arena Bravery's list is asked for in about one list read in this many, only to notice if it starts
+                       # on China's servers: none of about 174,000 lists read from 8 to 21 Dec 2026 had a match of it newer
+                       # than the season's start.
 DIRECT_PAGES = 20      # the most pages one match list read from there takes (1,000 Arena matches)
 DIRECT_REST = 300      # fast mode goes at the normal pace, through the League client, for this long after the client
                        # gave no login or version or did not say whether a history is public, or 3 reads in a row
@@ -874,7 +877,7 @@ class DirectRead:
     none of League's memory (3 Dec 2026). The matches it finds are fetched from there too, one by one (see sgp_match).
 
     First it asks the client whether the player's match history is public, and reads nothing of one that is hidden or
-    when the client does not say. Then the list of each of ARENA_QUEUES (Arena, Arena Bravery), a page of SGP_PAGE at a
+    when the client does not say. Then Arena's list (and Arena Bravery's, see BRAVERY_READS), a page of SGP_PAGE at a
     time from the latest, until a match as old as the read's `since`, the end of that list, or DIRECT_PAGES pages. One
     request at a time, each SGP_GAP after the last answer. Never while a game, queue or champion select is on: then it
     stops, and the list waits.
@@ -927,7 +930,7 @@ class DirectRead:
         if privacy != "PUBLIC":
             return "hidden"
         down = []                       # how far down each list was read (ms); 0: to its end
-        for queue in ARENA_QUEUES:
+        for queue in ARENA_QUEUES if random.randrange(BRAVERY_READS) == 0 else ARENA_QUEUES[:1]:
             oldest = 0
             for number in range(DIRECT_PAGES):
                 games, outcome = self.page(result, queue, number * SGP_PAGE)
